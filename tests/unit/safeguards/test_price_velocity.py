@@ -649,3 +649,98 @@ class TestPriceVelocityCircuitBreaker:
 
         await bot_fail._update_quotes(None, 54)
         bot_fail.om.place_order.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pause_exit_two_cancelled_orders_fill_delivered_during_status_await_ask_and_bid(self, monkeypatch):
+        """
+        Concurrency guard across _verify_pause_exit_inventory / _unsettled_cancelled_exit_exposure:
+        Two cancelled exit orders are reserved while local_inv=3 and stale REST=3 (actual exchange=1).
+        While awaiting get_order_status for the first order, a delayed 2-contract fill for the second
+        order is delivered to InventoryManager. The exposure loop must detect the raced _fill_count,
+        preserve all reservations without discarding the second order, fail closed (no oversized 3-lot
+        placement), and only allow the remaining 1 contract on the subsequent consistent tick.
+        Verifies both ASK (long) and BID (short) paths.
+        """
+        mono = [100.0]
+        monkeypatch.setattr("strategy.market_maker.time.monotonic", lambda: mono[0])
+
+        # --- 1. Long ASK path ---
+        bot_ask = AvellanedaStoikovBot(ticker="KXTEST-RACE-ASK", gamma=0.5, min_spread=4, order_size=5)
+        bot_ask._pause_accumulating_side = True
+        bot_ask.inv_manager.balance_cents = 10000
+        bot_ask.inv_manager.positions["KXTEST-RACE-ASK"] = 3
+        bot_ask._record_unsettled_cancel("ask", "ask-r1", 1, kalshi_order_id="k-ask-r1")
+        bot_ask._record_unsettled_cancel("ask", "ask-r2", 2, kalshi_order_id="k-ask-r2")
+        mono[0] += bot_ask._pause_exit_settle_seconds + 0.5
+
+        bot_ask.inv_manager._fetch_ticker_positions = MagicMock(return_value={0: Decimal("3")})  # Stale REST
+        bot_ask.om.place_order = AsyncMock(return_value="ask-safe")
+
+        race_delivered = [False]
+
+        async def mock_status_ask(order_id):
+            if order_id == "k-ask-r1":
+                if not race_delivered[0]:
+                    race_delivered[0] = True
+                    # Delayed 2-contract fill for k-ask-r2 lands during first status await
+                    bot_ask.inv_manager._handle_fill({
+                        "market_ticker": "KXTEST-RACE-ASK", "order_id": "k-ask-r2", "client_order_id": "ask-r2",
+                        "action": "sell", "side": "yes", "count": 2, "price": 55, "fee": 0.0,
+                    })
+                return {"status": "canceled", "remaining_count": 0, "fill_count": 0}
+            return {"status": "canceled", "remaining_count": 0, "fill_count": 2}
+
+        bot_ask.om.get_order_status = AsyncMock(side_effect=mock_status_ask)
+
+        # Tick 1: race happens mid-check -> defer without placing 3-lot ASK and preserve reservations
+        await bot_ask._update_quotes(None, 54)
+        bot_ask.om.place_order.assert_not_called()
+        assert "ask-r1" in bot_ask._unsettled_cancelled_asks
+        assert "ask-r2" in bot_ask._unsettled_cancelled_asks
+
+        # Tick 2: consistent snapshot now has local_inv=1, reservations settle cleanly, places only 1
+        assert bot_ask.inv_manager.get_position("KXTEST-RACE-ASK") == 1
+        await bot_ask._update_quotes(None, 54)
+        bot_ask.om.place_order.assert_awaited_once()
+        assert bot_ask.om.place_order.call_args.kwargs["action"] == "sell"
+        assert bot_ask.om.place_order.call_args.kwargs["count"] == 1
+
+        # --- 2. Short BID path ---
+        bot_bid = AvellanedaStoikovBot(ticker="KXTEST-RACE-BID", gamma=0.5, min_spread=4, order_size=5)
+        bot_bid._pause_accumulating_side = True
+        bot_bid.inv_manager.balance_cents = 10000
+        bot_bid.inv_manager.positions["KXTEST-RACE-BID"] = -3
+        bot_bid._record_unsettled_cancel("bid", "bid-r1", 1, kalshi_order_id="k-bid-r1")
+        bot_bid._record_unsettled_cancel("bid", "bid-r2", 2, kalshi_order_id="k-bid-r2")
+        mono[0] += bot_bid._pause_exit_settle_seconds + 0.5
+
+        bot_bid.inv_manager._fetch_ticker_positions = MagicMock(return_value={0: Decimal("-3")})  # Stale REST
+        bot_bid.om.place_order = AsyncMock(return_value="bid-safe")
+
+        race_delivered_bid = [False]
+
+        async def mock_status_bid(order_id):
+            if order_id == "k-bid-r1":
+                if not race_delivered_bid[0]:
+                    race_delivered_bid[0] = True
+                    bot_bid.inv_manager._handle_fill({
+                        "market_ticker": "KXTEST-RACE-BID", "order_id": "k-bid-r2", "client_order_id": "bid-r2",
+                        "action": "buy", "side": "yes", "count": 2, "price": 45, "fee": 0.0,
+                    })
+                return {"status": "canceled", "remaining_count": 0, "fill_count": 0}
+            return {"status": "canceled", "remaining_count": 0, "fill_count": 2}
+
+        bot_bid.om.get_order_status = AsyncMock(side_effect=mock_status_bid)
+
+        # Tick 1: raced -> fail closed and keep both BID reservations intact
+        await bot_bid._update_quotes(46, None)
+        bot_bid.om.place_order.assert_not_called()
+        assert "bid-r1" in bot_bid._unsettled_cancelled_bids
+        assert "bid-r2" in bot_bid._unsettled_cancelled_bids
+
+        # Tick 2: consistent snapshot has local_inv=-1 -> places only 1
+        assert bot_bid.inv_manager.get_position("KXTEST-RACE-BID") == -1
+        await bot_bid._update_quotes(46, None)
+        bot_bid.om.place_order.assert_awaited_once()
+        assert bot_bid.om.place_order.call_args.kwargs["action"] == "buy"
+        assert bot_bid.om.place_order.call_args.kwargs["count"] == 1

@@ -688,3 +688,144 @@ def test_fetch_daily_metrics_excludes_pre_session_orders_from_order_conversion()
     assert "3 fills (25.0% session order conversion across 1/4 quoted orders, 75.0% executions per quoted order)" in obs
     assert "50.0% order conversion" not in obs
 
+
+def test_fetch_daily_metrics_real_sql_handles_mixed_ids_and_pre_session_cohort():
+    """
+    Database-backed SQL test executing fetch_daily_metrics against an in-memory SQLite DB
+    with real `orders` and `kalshi_fills` schemas:
+    1. Pre-session order filling during target_date resolves session_order_id=None (excluded from conversion).
+    2. Four session orders placed during target_date (`total_orders=4`), where one order has two partial
+       fills carrying mixed identifiers (one with order_id only, one with client_order_id only).
+    Verifies real SQL collapses both partial fills to the single canonical `session_order_id` (`25.0%`
+    conversion across `1/4` quoted orders, `3` total fills, `75.0%` executions per quoted order).
+    """
+    import sqlite3
+
+    class _SQLiteDictCursor:
+        def __init__(self, sqlite_conn: sqlite3.Connection):
+            self._cur = sqlite_conn.cursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            self._cur.close()
+            return False
+
+        @staticmethod
+        def _normalize_param(p):
+            if isinstance(p, datetime.datetime):
+                return p.astimezone(datetime.timezone.utc).isoformat()
+            return p
+
+        def execute(self, sql, params=None):
+            sqlite_sql = sql.replace("%s", "?")
+            sqlite_params = tuple(self._normalize_param(p) for p in (params or ()))
+            return self._cur.execute(sqlite_sql, sqlite_params)
+
+        def fetchone(self):
+            row = self._cur.fetchone()
+            return dict(row) if row is not None else None
+
+        def fetchall(self):
+            return [dict(row) for row in self._cur.fetchall()]
+
+    class _SQLiteDBConn:
+        def __init__(self):
+            self.conn = sqlite3.connect(":memory:")
+            self.conn.row_factory = sqlite3.Row
+
+        def cursor(self, cursor_factory=None):
+            return _SQLiteDictCursor(self.conn)
+
+    db = _SQLiteDBConn()
+    raw = db.conn
+    raw.executescript(
+        """
+        CREATE TABLE pnl_attribution (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            timestamp TEXT,
+            realized_pnl_cents REAL NOT NULL,
+            unrealized_pnl_cents REAL NOT NULL,
+            total_fees_cents REAL DEFAULT 0,
+            inventory_at_snapshot INTEGER NOT NULL,
+            rotation_session_id TEXT NOT NULL
+        );
+        CREATE TABLE orders (
+            client_order_id TEXT PRIMARY KEY,
+            kalshi_order_id TEXT,
+            ticker TEXT,
+            action TEXT,
+            side TEXT,
+            price INTEGER,
+            count REAL,
+            status TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            exchange_index INTEGER
+        );
+        CREATE TABLE kalshi_fills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fill_id TEXT UNIQUE,
+            trade_id TEXT,
+            order_id TEXT,
+            client_order_id TEXT,
+            market_ticker TEXT,
+            side TEXT,
+            action TEXT,
+            is_taker INTEGER,
+            quantity REAL,
+            yes_price_dollars REAL,
+            no_price_dollars REAL,
+            price_dollars REAL,
+            fee_dollars REAL,
+            created_time TEXT,
+            ts REAL,
+            ts_ms REAL
+        );
+        """
+    )
+
+    pre_session_dt = datetime.datetime(2026, 10, 26, 18, 0, 0, tzinfo=datetime.timezone.utc).isoformat()
+    sess_dt_1 = datetime.datetime(2026, 10, 27, 18, 0, 0, tzinfo=datetime.timezone.utc).isoformat()
+    sess_dt_2 = datetime.datetime(2026, 10, 27, 18, 5, 0, tzinfo=datetime.timezone.utc).isoformat()
+    sess_dt_3 = datetime.datetime(2026, 10, 27, 18, 10, 0, tzinfo=datetime.timezone.utc).isoformat()
+    sess_dt_4 = datetime.datetime(2026, 10, 27, 18, 15, 0, tzinfo=datetime.timezone.utc).isoformat()
+
+    # Pre-session order + 4 session orders
+    raw.executemany(
+        "INSERT INTO orders (client_order_id, kalshi_order_id, ticker, action, side, price, count, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("c-pre", "k-pre", "KXSQL-COHORT", "buy", "yes", 40, 1, "resting", pre_session_dt),
+            ("c-s1", "k-s1", "KXSQL-COHORT", "sell", "yes", 46, 2, "verified_executed", sess_dt_1),
+            ("c-s2", "k-s2", "KXSQL-COHORT", "buy", "yes", 44, 1, "cancelled", sess_dt_2),
+            ("c-s3", "k-s3", "KXSQL-COHORT", "sell", "yes", 48, 1, "cancelled", sess_dt_3),
+            ("c-s4", "k-s4", "KXSQL-COHORT", "buy", "yes", 42, 1, "cancelled", sess_dt_4),
+        ],
+    )
+
+    fill_t0 = datetime.datetime(2026, 10, 27, 19, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+    # Fills during target_date: 1 from pre-session order + 2 partial fills from c-s1 with mixed IDs
+    raw.executemany(
+        "INSERT INTO kalshi_fills (fill_id, order_id, client_order_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("f-pre", "k-pre", "c-pre", "KXSQL-COHORT", "yes", "buy", 0, 1, 0.40, 0.0, fill_t0),
+            ("f-s1-a", "k-s1", None, "KXSQL-COHORT", "yes", "sell", 0, 1, 0.46, 0.0, fill_t0 + 10),
+            ("f-s1-b", None, "c-s1", "KXSQL-COHORT", "yes", "sell", 0, 1, 0.46, 0.0, fill_t0 + 15),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 10, 27))
+
+    t = metrics["tickers"]["KXSQL-COHORT"]
+    assert t["total_orders"] == 4
+    assert t["fills"] == 3
+    assert t["filled_orders"] == 1
+    assert metrics["totals"]["total_filled_orders"] == 1
+
+    obs = " ".join(generate_observations(metrics))
+    assert "3 fills (25.0% session order conversion across 1/4 quoted orders, 75.0% executions per quoted order)" in obs
+    assert "50.0% order conversion" not in obs
+

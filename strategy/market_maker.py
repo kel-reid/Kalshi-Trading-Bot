@@ -839,35 +839,57 @@ class AvellanedaStoikovBot:
             pass
         return Decimal("0")
 
-    async def _unsettled_cancelled_exit_exposure(self, exit_action: str) -> Decimal:
+    def _fill_state_counters(self) -> tuple[int, int]:
+        """Returns sanitized (fill_count, pending_fills) counters from InventoryManager."""
+        raw_fc = getattr(self.inv_manager, "_fill_count", 0)
+        fc = raw_fc if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) else 0
+        raw_pending = getattr(self.inv_manager, "_pending_fills", 0)
+        pending = raw_pending if isinstance(raw_pending, int) and not isinstance(raw_pending, bool) else 0
+        return fc, pending
+
+    async def _unsettled_cancelled_exit_exposure(
+        self,
+        exit_action: str,
+        expected_fill_count: Optional[int] = None,
+    ) -> Optional[Decimal]:
         """Returns conservative unaccounted fill quantity from cancelled exit-side orders.
 
-        Entries remain reserved for at least ``_pause_exit_settle_seconds`` (or while fills are
-        in flight). Once settled, terminal ``fill_count`` from ``get_order_status`` is reconciled
-        against per-order locally delivered quantity (``max(0, remote_filled - delivered_qty)``);
-        entries whose terminal status cannot be verified fail closed and keep their unaccounted
-        cancelled size reserved rather than clearing on global ``_fill_count`` changes.
+        Snapshots all per-order delivered fill quantities synchronously before any async
+        ``get_order_status`` calls, performs all status checks without mutating reservations,
+        and only commits reservation reductions/removals if neither ``_fill_count`` nor
+        ``_pending_fills`` changed across the async window. Returns ``None`` if a concurrent
+        fill races verification so callers fail closed without discarding reservations.
         """
+        start_fc, pending_fills = self._fill_state_counters()
+        if pending_fills > 0 or (expected_fill_count is not None and start_fc != expected_fill_count):
+            return None
+
         target_map = self._unsettled_cancelled_asks if exit_action == "sell" else self._unsettled_cancelled_bids
         if not target_map:
             return Decimal("0")
 
-        raw_pending = getattr(self.inv_manager, "_pending_fills", 0)
-        pending_fills = raw_pending if isinstance(raw_pending, int) and not isinstance(raw_pending, bool) else 0
         now_mono = time.monotonic()
-
-        total_exposure = Decimal("0")
+        snapshot_entries = []
         for cid, entry in list(target_map.items()):
             kalshi_id = entry.get("kalshi_id")
             delivered_qty = self._get_order_delivered_qty(kalshi_id, cid)
             unaccounted = max(Decimal("0"), entry["qty"] - delivered_qty)
+            snapshot_entries.append((cid, entry, kalshi_id, delivered_qty, unaccounted))
+
+        total_exposure = Decimal("0")
+        staged_qty_updates: list[tuple[str, Decimal]] = []
+        staged_pops: list[str] = []
+        get_status = getattr(getattr(self, "om", None), "get_order_status", None)
+
+        for cid, entry, kalshi_id, delivered_qty, unaccounted in snapshot_entries:
             if unaccounted == 0:
-                target_map.pop(cid, None)
+                staged_pops.append(cid)
                 continue
 
             elapsed = now_mono - entry["cancelled_at"]
-            if pending_fills == 0 and elapsed >= self._pause_exit_settle_seconds:
-                get_status = getattr(getattr(self, "om", None), "get_order_status", None)
+            new_qty = entry["qty"]
+            new_unaccounted = unaccounted
+            if elapsed >= self._pause_exit_settle_seconds:
                 query_id = kalshi_id or cid
                 if query_id and callable(get_status):
                     try:
@@ -883,26 +905,52 @@ class AvellanedaStoikovBot:
                                 remote_filled = Decimal(str(raw_filled))
                             except (InvalidOperation, ValueError, TypeError):
                                 remote_filled = entry["qty"]
-                            entry["qty"] = max(Decimal("0"), min(entry["qty"], remote_filled))
-                            unaccounted = max(Decimal("0"), entry["qty"] - delivered_qty)
-                            if unaccounted == 0:
-                                target_map.pop(cid, None)
-                                continue
-            total_exposure += unaccounted
+                            new_qty = max(Decimal("0"), min(entry["qty"], remote_filled))
+                            new_unaccounted = max(Decimal("0"), new_qty - delivered_qty)
+
+            if new_unaccounted == 0:
+                staged_pops.append(cid)
+            else:
+                if new_qty != entry["qty"]:
+                    staged_qty_updates.append((cid, new_qty))
+                total_exposure += new_unaccounted
+
+        end_fc, end_pending = self._fill_state_counters()
+        if end_fc != start_fc or end_pending > 0:
+            logger.warning(
+                f"Fill raced during unsettled pause-exit check on {self.ticker} "
+                f"(fill_count: {start_fc}->{end_fc}, pending: {end_pending}); preserving reservations and deferring."
+            )
+            return None
+
+        for cid, updated_qty in staged_qty_updates:
+            if cid in target_map:
+                target_map[cid]["qty"] = updated_qty
+        for cid in staged_pops:
+            target_map.pop(cid, None)
+
         return total_exposure
 
     async def _verify_pause_exit_inventory(
         self,
         local_inv: Union[int, float],
         exit_action: str,
+        start_fill_count: Optional[int] = None,
     ) -> Optional[Union[int, float]]:
         """Verifies live exchange inventory and deducts unsettled cancelled-exit exposure.
 
-        Because Kalshi rejects ``reduce_only`` on resting GTC orders and ``GET /portfolio/positions``
-        does not guarantee immediate read-after-write consistency post-cancellation, subtracting
-        still-unsettled cancelled exit orders guarantees a pause-mode exit cannot reverse the
-        position even when both WebSocket fills and REST position reads are stale.
+        Keeps local inventory, REST position checks, delivered-fill snapshots, and status
+        requests atomic with respect to ``_fill_count`` and ``_pending_fills``; any fill
+        arriving during async verification fails closed (returns ``None``) without losing
+        cancelled-order reservations.
         """
+        entry_fc, entry_pending = self._fill_state_counters()
+        if entry_pending > 0 or (start_fill_count is not None and entry_fc != start_fill_count):
+            logger.warning(
+                f"Fill raced before pause-exit verification on {self.ticker}; deferring quote update."
+            )
+            return None
+
         positions = await self._verified_ticker_positions(self.ticker)
         if positions is None:
             logger.warning(
@@ -933,7 +981,18 @@ class AvellanedaStoikovBot:
                 return None
             conservative_abs = min(abs(local_dec), abs(exchange_inv))
 
-        unsettled_qty = await self._unsettled_cancelled_exit_exposure(exit_action)
+        unsettled_qty = await self._unsettled_cancelled_exit_exposure(exit_action, expected_fill_count=entry_fc)
+        if unsettled_qty is None:
+            return None
+
+        end_fc, end_pending = self._fill_state_counters()
+        if end_fc != entry_fc or end_pending > 0:
+            logger.warning(
+                f"Fill raced after pause-exit verification on {self.ticker} "
+                f"(fill_count: {entry_fc}->{end_fc}, pending: {end_pending}); deferring quote update."
+            )
+            return None
+
         safe_abs = conservative_abs - unsettled_qty
         if safe_abs < Decimal("0.01"):
             logger.info(
@@ -2112,6 +2171,7 @@ class AvellanedaStoikovBot:
             return
 
         # Re-sample inventory post-cancellation to safeguard against fills that arrived while cancels were in flight
+        pre_verify_fill_count, _ = self._fill_state_counters()
         current_inv = self.inv_manager.get_position(self.ticker)
         is_hedge = (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
         is_reduce_only = getattr(self, "_is_reduce_only", False) or (
@@ -2141,7 +2201,9 @@ class AvellanedaStoikovBot:
                     )
                 else:
                     if is_pause_exit and is_hedge and not is_exit_bid:
-                        verified_inv = await self._verify_pause_exit_inventory(current_inv, "buy")
+                        verified_inv = await self._verify_pause_exit_inventory(
+                            current_inv, "buy", start_fill_count=pre_verify_fill_count
+                        )
                         if verified_inv is None:
                             target_bid_size = None
                         else:
@@ -2236,7 +2298,9 @@ class AvellanedaStoikovBot:
                     )
                 else:
                     if is_pause_exit and is_hedge and not is_exit_ask:
-                        verified_inv = await self._verify_pause_exit_inventory(current_inv, "sell")
+                        verified_inv = await self._verify_pause_exit_inventory(
+                            current_inv, "sell", start_fill_count=pre_verify_fill_count
+                        )
                         if verified_inv is None:
                             target_ask_size = None
                         else:
