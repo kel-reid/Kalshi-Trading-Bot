@@ -89,7 +89,10 @@ MIN_SPREAD = int(os.getenv("MIN_SPREAD", "7"))
 ORDER_SIZE = int(os.getenv("ORDER_SIZE", "1"))
 ORDER_DOLLARS = max(1.0, _get_float_env("ORDER_DOLLARS", 3.0))
 MAX_ORDER_CONTRACTS = _get_int_env("MAX_ORDER_CONTRACTS", 100)
-MAX_HEDGE_INVENTORY = _get_int_env("MAX_HEDGE_INVENTORY", 250)
+MAX_HEDGE_INVENTORY = _get_int_env("MAX_HEDGE_INVENTORY", 10)
+# Soft passive inventory ceiling (0 disables): halts accumulating-side quotes without
+# forcing taker spread crosses until abs(inventory) reaches MAX_HEDGE_INVENTORY.
+MAX_POSITION_CONTRACTS = _get_int_env("MAX_POSITION_CONTRACTS", 5, allow_zero=True)
 
 # Collateral-Constrained Sizing Ceiling on Low-Price Contracts
 # Prevents excessive contract sizing on low-price contracts (< 35c) where short leg requires heavy NO collateral
@@ -192,8 +195,8 @@ MAX_EXPIRATION_DAYS = _get_float_env("MAX_EXPIRATION_DAYS", 8.0) # Rolling windo
 # Prevents entering toxic inventory traps during late-game blowouts and extreme collar approaches.
 BLACKOUT_ENABLED = os.getenv("BLACKOUT_ENABLED", "true").lower() in ("true", "1", "yes")
 EXPIRATION_BLACKOUT_SECONDS = _get_int_env("EXPIRATION_BLACKOUT_SECONDS", 1800, allow_zero=True)
-BLACKOUT_DANGER_PRICE_LOW = _get_int_env("BLACKOUT_DANGER_PRICE_LOW", 20, allow_zero=True)
-BLACKOUT_DANGER_PRICE_HIGH = _get_int_env("BLACKOUT_DANGER_PRICE_HIGH", 80, allow_zero=True)
+BLACKOUT_DANGER_PRICE_LOW = _get_int_env("BLACKOUT_DANGER_PRICE_LOW", 25, allow_zero=True)
+BLACKOUT_DANGER_PRICE_HIGH = _get_int_env("BLACKOUT_DANGER_PRICE_HIGH", 75, allow_zero=True)
 
 # Late-Session Dynamic Inventory Tapering Safeguards
 # Progressively steps down order sizes and position limits ahead of expiration blackout,

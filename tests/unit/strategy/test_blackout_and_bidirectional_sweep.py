@@ -891,3 +891,58 @@ async def test_stop_skips_sweep_if_quotes_not_cancelled():
 
     bot.sweep_shard_to_shard0.assert_not_called()
 
+
+@pytest.mark.asyncio
+async def test_danger_zone_blackout_suppresses_quote_prices_entering_danger_zone():
+    """
+    Even when mid_price is strictly above blackout_danger_price_low (e.g. 26.5c > 25c),
+    if optimal_bid falls into the danger zone (<= 25c), BUY YES must be suppressed for flat/long inventory.
+    Symmetrically for SELL YES when optimal_ask >= blackout_danger_price_high (75c).
+    When carrying opposing inventory (short near low danger zone), exit BID must stay active.
+    """
+    bot = AvellanedaStoikovBot(
+        ticker="KXTEST-QUOTE-DANGER",
+        gamma=0.5,
+        min_spread=8,
+        order_size=5,
+        min_mid_price=15,
+        max_mid_price=85,
+        blackout_enabled=True,
+        blackout_danger_price_low=25,
+        blackout_danger_price_high=75,
+        max_position_contracts=0,
+    )
+    bot.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot._update_quotes = AsyncMock()
+
+    # 1. Flat at Mid=26.5c (> 25c), half-spread=4 -> Bid=22c <= 25c -> suppress Bid
+    bot.inv_manager.get_position = MagicMock(return_value=0)
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(25, 10))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(28, 10))
+    await bot._tick()
+    bid_low, ask_low = bot._update_quotes.call_args[0]
+    assert bid_low is None
+    assert ask_low is not None
+
+    # 2. Short -2 at Mid=26.5c -> exit BID <= 25c remains allowed to unwind short
+    bot._update_quotes.reset_mock()
+    bot._mid_price_history.clear()
+    bot._fast_market_until = 0.0
+    bot.inv_manager.get_position = MagicMock(return_value=-2)
+    await bot._tick()
+    bid_cover, _ = bot._update_quotes.call_args[0]
+    assert bid_cover is not None
+
+    # 3. Flat at Mid=73.5c (< 75c), half-spread=4 -> Ask=78c >= 75c -> suppress Ask
+    bot._update_quotes.reset_mock()
+    bot._mid_price_history.clear()
+    bot._fast_market_until = 0.0
+    bot.inv_manager.get_position = MagicMock(return_value=0)
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(72, 10))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(75, 10))
+    await bot._tick()
+    bid_high, ask_high = bot._update_quotes.call_args[0]
+    assert bid_high is not None
+    assert ask_high is None
+
+

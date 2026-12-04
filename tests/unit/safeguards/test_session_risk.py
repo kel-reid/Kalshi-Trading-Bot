@@ -369,3 +369,53 @@ class TestSessionRiskSafeguards:
             assert bot._market_inactive is True
             mock_alert.assert_awaited_once()
             assert f"Safeguard liquidation failed after session_stop_loss on {ticker}" in mock_alert.await_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_global_stop_loss_halts_permanently_across_market_rotations(self, monkeypatch):
+        """
+        Cumulative session losses across rotated markets must enforce max_session_loss_cents
+        globally and permanently halt quoting without rotating into additional markets.
+        """
+        bot = AvellanedaStoikovBot(
+            ticker="KXMKT-2",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            auto_rotate=True,
+            max_session_loss_cents=389,
+            max_session_fees_cents=1000,
+        )
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 10))
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+
+        # Lose -250c on MKT-1, rotate (reset_market_session for MKT-2), lose -150c on MKT-2.
+        # Global total = -400c <= -389c even though MKT-2 alone is only -150c.
+        mkt1 = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-1")
+        mkt1.realized_pnl_cents = -250.0
+        bot.inv_manager.pnl_tracker.reset_market_session("KXMKT-2")
+        mkt2 = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-2")
+        mkt2.realized_pnl_cents = -150.0
+
+        bot._cancel_all_quotes = AsyncMock(return_value=True)
+        bot.rotate_market = AsyncMock(return_value=True)
+        bot.liquidate_inventory = AsyncMock(return_value=True)
+        mock_discover = AsyncMock(return_value="KXMKT-3")
+        monkeypatch.setattr("strategy.market_maker.discover_active_market_async", mock_discover)
+
+        with patch("strategy.market_maker.send_alert", new_callable=AsyncMock) as mock_alert:
+            await bot._tick()
+
+            assert bot._global_stop_loss_triggered is True
+            assert bot._market_inactive is True
+            bot._cancel_all_quotes.assert_awaited_once()
+            bot.rotate_market.assert_not_awaited()
+            mock_discover.assert_not_awaited()
+            mock_alert.assert_awaited()
+
+            # Subsequent inactive retry must remain halted and never auto-rotate
+            bot._last_inactive_retry = 0.0
+            await bot._tick()
+            bot.rotate_market.assert_not_awaited()
+            mock_discover.assert_not_awaited()

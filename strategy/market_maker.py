@@ -49,6 +49,7 @@ from config import (
     ORDER_DOLLARS,
     MAX_ORDER_CONTRACTS,
     MAX_HEDGE_INVENTORY,
+    MAX_POSITION_CONTRACTS,
     MIN_MID_PRICE,
     MAX_MID_PRICE,
     MIN_TIME_TO_CLOSE_SECONDS,
@@ -118,6 +119,7 @@ class AvellanedaStoikovBot:
         order_dollars: float = None,  # Target dollar notional per order (min $1.00).
         max_order_contracts: int = None,  # Hard ceiling on contracts per single order.
         max_hedge_inventory: int = None,  # Hard ceiling on inventory hedge threshold.
+        max_position_contracts: Optional[int] = None,  # Soft passive inventory cap before halting accumulating-side quotes.
         target_preference: Optional[str] = None,
         auto_rotate: bool = True,
         starvation_timeout: float = 900.0, # 15 minutes
@@ -159,6 +161,11 @@ class AvellanedaStoikovBot:
         self.order_size = order_size if order_size is not None else ORDER_SIZE
         self.max_order_contracts = max(1, int(max_order_contracts)) if max_order_contracts is not None else MAX_ORDER_CONTRACTS
         self.max_hedge_inventory = max(5, int(max_hedge_inventory)) if max_hedge_inventory is not None else MAX_HEDGE_INVENTORY
+        self.max_position_contracts = (
+            max(0, int(max_position_contracts))
+            if max_position_contracts is not None
+            else MAX_POSITION_CONTRACTS
+        )
         self.target_preference = target_preference if target_preference is not None else ticker
         self.auto_rotate = auto_rotate
         self.starvation_timeout = starvation_timeout
@@ -384,6 +391,7 @@ class AvellanedaStoikovBot:
         self._mid_price_history: deque = deque()
         self._fast_market_until: float = 0.0
         self._current_hedge_threshold: int = 5
+        self._global_stop_loss_triggered: bool = False
         self._unsettled_cancelled_asks: dict[str, dict[str, Any]] = {}
         self._unsettled_cancelled_bids: dict[str, dict[str, Any]] = {}
         self._pause_exit_settle_seconds: float = 2.0
@@ -1311,25 +1319,26 @@ class AvellanedaStoikovBot:
 
             if now - self._last_inactive_retry >= self._inactive_retry_interval:
                 self._last_inactive_retry = now
-                logger.warning(f"Retrying liquidation for inactive market {self.ticker}...")
-                if not await self.liquidate_inventory(self.ticker):
-                    hydrated = False
-                    try:
-                        hydrated = await self.inv_manager.hydrate(is_startup=False)
-                    except Exception as e_hyd:
-                        logger.error(f"Failed to hydrate inventory on inactive retry for {self.ticker}: {e_hyd}")
-                    if not hydrated:
-                        await send_alert(
-                            f"⚠️ Inactive market liquidation could not be confirmed for {self.ticker}; "
-                            "position state is unknown after inventory hydration failed."
-                        )
-                    elif not self._is_inventory_flat():
-                        await send_alert(
-                            f"⚠️ Inactive market liquidation retry failed for {self.ticker} "
-                            f"(position={self.inv_manager.get_position(self.ticker)})."
-                        )
+                if not (self._global_stop_loss_triggered and self._is_inventory_flat()):
+                    logger.warning(f"Retrying liquidation for inactive market {self.ticker}...")
+                    if not await self.liquidate_inventory(self.ticker):
+                        hydrated = False
+                        try:
+                            hydrated = await self.inv_manager.hydrate(is_startup=False)
+                        except Exception as e_hyd:
+                            logger.error(f"Failed to hydrate inventory on inactive retry for {self.ticker}: {e_hyd}")
+                        if not hydrated:
+                            await send_alert(
+                                f"⚠️ Inactive market liquidation could not be confirmed for {self.ticker}; "
+                                "position state is unknown after inventory hydration failed."
+                            )
+                        elif not self._is_inventory_flat():
+                            await send_alert(
+                                f"⚠️ Inactive market liquidation retry failed for {self.ticker} "
+                                f"(position={self.inv_manager.get_position(self.ticker)})."
+                            )
 
-                if self.auto_rotate:
+                if self.auto_rotate and not self._global_stop_loss_triggered:
                     logger.info(f"Retrying market discovery for inactive market {self.ticker}...")
                     replacement = await discover_active_market_async(
                         target_preference=self.target_preference,
@@ -1591,17 +1600,36 @@ class AvellanedaStoikovBot:
         else:
             hedge_threshold = min(self.max_hedge_inventory, base_hedge_threshold)
 
-        # 2b. Session Risk Safeguards (Fee Churn Circuit Breaker & Max Loss Stop-Loss)
+        # 2b. Session Risk Safeguards (Fee Churn Circuit Breaker & Per-Market / Global Max Loss Stop-Loss)
         pnl_summary = self.inv_manager.get_pnl_summary(self.ticker)
         session_fees = pnl_summary.get("session_fees_cents", pnl_summary.get("total_fees_cents", 0.0))
         session_net_pnl = pnl_summary.get("session_realized_pnl_cents", pnl_summary.get("realized_pnl_cents", 0.0)) + pnl_summary.get("unrealized_pnl_cents", 0.0)
 
-        if session_fees >= self.max_session_fees_cents or session_net_pnl <= -self.max_session_loss_cents:
-            reason = "fee_churn" if session_fees >= self.max_session_fees_cents else "session_stop_loss"
+        global_summary = None
+        get_global_summary = getattr(self.inv_manager, "get_global_pnl_summary", None)
+        if callable(get_global_summary):
+            candidate_global = get_global_summary()
+            if isinstance(candidate_global, dict):
+                global_summary = candidate_global
+        global_net_pnl = float(global_summary.get("total_pnl_cents", 0.0)) if global_summary else 0.0
+        global_stop_loss_hit = (
+            self._global_stop_loss_triggered
+            or (global_summary is not None and global_net_pnl <= -self.max_session_loss_cents)
+        )
+
+        if session_fees >= self.max_session_fees_cents or session_net_pnl <= -self.max_session_loss_cents or global_stop_loss_hit:
+            if global_stop_loss_hit:
+                self._global_stop_loss_triggered = True
+                reason = "global_stop_loss"
+            elif session_fees >= self.max_session_fees_cents:
+                reason = "fee_churn"
+            else:
+                reason = "session_stop_loss"
             logger.warning(
                 f"[{reason.upper()} TRIGGERED] Market {self.ticker} session metrics: "
                 f"fees={session_fees:.1f}c (limit: {self.max_session_fees_cents}c), "
-                f"net_pnl={session_net_pnl:.1f}c (loss limit: -{self.max_session_loss_cents}c)."
+                f"market_net_pnl={session_net_pnl:.1f}c, global_net_pnl={global_net_pnl:.1f}c "
+                f"(loss limit: -{self.max_session_loss_cents}c)."
             )
             try:
                 SAFEGUARD_EVENTS_TOTAL.labels(safeguard=reason, ticker=self.ticker).inc()
@@ -1643,7 +1671,7 @@ class AvellanedaStoikovBot:
 
             # Otherwise (inventory below hedge threshold), cancel all active quotes and rotate/quiesce.
             await self._cancel_all_quotes()
-            if self.auto_rotate:
+            if self.auto_rotate and not global_stop_loss_hit:
                 replacement = await discover_active_market_async(
                     target_preference=self.target_preference,
                     exclude_tickers=self._get_rotation_exclude_tickers(exclude_event=True),
@@ -1668,6 +1696,11 @@ class AvellanedaStoikovBot:
                 if not self._is_inventory_flat():
                     if not await self.liquidate_inventory(self.ticker):
                         await send_alert(f"⚠️ Safeguard liquidation failed after {reason} on {self.ticker}; open position remains unhedged.")
+                if global_stop_loss_hit:
+                    await send_alert(
+                        f"🛑 Global Session Stop-Loss Hit ({global_net_pnl:.1f}c <= -{self.max_session_loss_cents}c). "
+                        f"Halting quoting on {self.ticker} without rotating."
+                    )
                 self._market_inactive = True
                 self._last_inactive_retry = now
             return
@@ -1910,13 +1943,12 @@ class AvellanedaStoikovBot:
                 optimal_bid = max(1, min(best_ask[0], 98)) # Match the best ask to fill immediately
 
         # Danger-Zone Blackout Safeguard (Binary Collar Approach Protection):
-        # In live binary sporting events, when mid_price <= blackout_danger_price_low (e.g. 20c),
-        # the probability of settling to $0 is extreme. Suppress BUY YES quotes to prevent
-        # accumulating inventory into a blowout wipeout.
-        if self.blackout_enabled and mid_price <= self.blackout_danger_price_low and inventory >= 0:
-            if optimal_bid is not None:
+        # Suppress BUY YES quotes when mid_price or the resulting bid quote enters the low danger zone,
+        # preventing resting bids from getting filled immediately prior to collar liquidation.
+        if self.blackout_enabled and inventory >= 0 and optimal_bid is not None:
+            if mid_price <= self.blackout_danger_price_low or optimal_bid <= self.blackout_danger_price_low:
                 logger.info(
-                    f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c <= {self.blackout_danger_price_low}c. "
+                    f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c / Bid {optimal_bid}c <= {self.blackout_danger_price_low}c. "
                     f"Suppressing BUY YES quote to prevent adverse accumulation."
                 )
                 optimal_bid = None
@@ -1925,12 +1957,11 @@ class AvellanedaStoikovBot:
                 except Exception:
                     pass
 
-        # Similarly, when mid_price >= blackout_danger_price_high (e.g. 80c),
-        # suppress SELL YES quotes to prevent adverse short/NO accumulation.
-        if self.blackout_enabled and mid_price >= self.blackout_danger_price_high and inventory <= 0:
-            if optimal_ask is not None:
+        # Similarly, suppress SELL YES quotes when mid_price or the resulting ask quote enters the high danger zone.
+        if self.blackout_enabled and inventory <= 0 and optimal_ask is not None:
+            if mid_price >= self.blackout_danger_price_high or optimal_ask >= self.blackout_danger_price_high:
                 logger.info(
-                    f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c >= {self.blackout_danger_price_high}c. "
+                    f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c / Ask {optimal_ask}c >= {self.blackout_danger_price_high}c. "
                     f"Suppressing SELL YES quote to prevent adverse short accumulation."
                 )
                 optimal_ask = None
@@ -1976,6 +2007,43 @@ class AvellanedaStoikovBot:
         # Determine target quote sizes for both sides
         target_bid_size = quote_size
         target_ask_size = quote_size
+
+        # Soft Passive Position Cap (max_position_contracts > 0):
+        # Halts same-side accumulation passively without forcing a taker spread cross,
+        # and bounds both bid and ask sizes so fills cannot overshoot [-cap, +cap].
+        if self.max_position_contracts > 0:
+            if taper_factor < 1.0:
+                effective_max_position = max(1, math.ceil(self.max_position_contracts * taper_factor))
+            else:
+                effective_max_position = self.max_position_contracts
+
+            bid_headroom = max(0, int(math.floor(float(effective_max_position - inventory))))
+            ask_headroom = max(0, int(math.floor(float(effective_max_position + inventory))))
+
+            if inventory >= effective_max_position or bid_headroom <= 0:
+                if optimal_bid is not None:
+                    logger.info(
+                        f"[POSITION CAP] Long inventory {inventory} >= {effective_max_position}. "
+                        f"Suppressing BID while maintaining passive ASK unwind."
+                    )
+                    optimal_bid = None
+            else:
+                target_bid_size = min(target_bid_size, bid_headroom)
+
+            if inventory <= -effective_max_position or ask_headroom <= 0:
+                if optimal_ask is not None:
+                    logger.info(
+                        f"[POSITION CAP] Short inventory {inventory} <= -{effective_max_position}. "
+                        f"Suppressing ASK while maintaining passive BID unwind."
+                    )
+                    optimal_ask = None
+            else:
+                target_ask_size = min(target_ask_size, ask_headroom)
+
+            if inventory >= effective_max_position:
+                target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, inventory)
+            elif inventory <= -effective_max_position:
+                target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, inventory)
 
         # In late-session reduce-only, active hedging, or paused exit continuity, cap surviving quote size
         # at open inventory so fills cannot overshoot and flip the position into the opposite direction.
