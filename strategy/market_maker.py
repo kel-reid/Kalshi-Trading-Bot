@@ -1566,6 +1566,27 @@ class AvellanedaStoikovBot:
         best_ask = self.ob_manager.get_best_ask(self.ticker)
         
         if not best_bid or not best_ask:
+            # If global stop-loss is latched, cancel quotes and unwind open exposure immediately
+            # rather than early-returning into starvation sleep while opposing liquidity exists.
+            if self._global_stop_loss_triggered:
+                if self.current_bid_id or self.current_ask_id:
+                    if not await self._cancel_all_quotes():
+                        self._maybe_schedule_pnl_snapshot(now, inventory)
+                        return
+                if not self._is_inventory_flat():
+                    if now - self._last_inactive_retry >= self._inactive_retry_interval:
+                        self._last_inactive_retry = now
+                        if not await self.liquidate_inventory(self.ticker):
+                            await send_alert(
+                                f"⚠️ Global stop-loss liquidation failed for {self.ticker} "
+                                f"on one-sided book (position={self.inv_manager.get_position(self.ticker)})."
+                            )
+                if self._is_inventory_flat() and not (self.current_bid_id or self.current_ask_id):
+                    self._market_inactive = True
+                    self._last_inactive_retry = now
+                self._maybe_schedule_pnl_snapshot(now, inventory)
+                return
+
             # Orderbook is empty. Normally we withdraw, but for testing (min_spread 0), we force a quote.
             if self.min_spread == 0:
                 mid_price = 50.0

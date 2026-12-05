@@ -452,7 +452,12 @@ class TestSessionRiskSafeguards:
         mkt.realized_pnl_cents = -350.0
 
         bot._update_quotes = AsyncMock()
-        bot._cancel_all_quotes = AsyncMock(return_value=True)
+        async def mock_cancel():
+            bot.current_bid_id = None
+            bot.current_ask_id = None
+            return True
+
+        bot._cancel_all_quotes = AsyncMock(side_effect=mock_cancel)
         bot.liquidate_inventory = AsyncMock(return_value=True)
         bot.rotate_market = AsyncMock(return_value=True)
         mock_discover = AsyncMock(return_value="KXMKT-NEXT")
@@ -492,3 +497,87 @@ class TestSessionRiskSafeguards:
         # 4. Direct rotate_market call while latched also fails closed
         # Call real rotate_market directly via class method since bot.rotate_market is mocked
         assert await AvellanedaStoikovBot.rotate_market(bot, "KXMKT-NEXT") is False
+
+    @pytest.mark.asyncio
+    async def test_global_stop_loss_latch_liquidates_on_one_sided_book(self, monkeypatch):
+        """
+        If global_stop_loss latches while inventory >= hedge_threshold and the book then becomes
+        one-sided while the market stays active, _tick() must cancel quotes and liquidate immediately
+        when opposing liquidity exists, and retry after _inactive_retry_interval if initially unavailable.
+        """
+        bot = AvellanedaStoikovBot(
+            ticker="KXMKT-ONE-SIDED",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            auto_rotate=True,
+            starvation_timeout=900.0,
+            max_session_loss_cents=300,
+            max_session_fees_cents=1000,
+            max_hedge_inventory=5,
+            max_position_contracts=0,
+        )
+        pos = 6
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 10))
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(side_effect=lambda t: pos)
+
+        mkt = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-ONE-SIDED")
+        mkt.realized_pnl_cents = -350.0
+
+        bot._update_quotes = AsyncMock()
+        async def mock_cancel():
+            bot.current_bid_id = None
+            bot.current_ask_id = None
+            return True
+
+        bot._cancel_all_quotes = AsyncMock(side_effect=mock_cancel)
+        bot.rotate_market = AsyncMock(return_value=True)
+        mock_discover = AsyncMock(return_value="KXMKT-NEXT")
+        monkeypatch.setattr("strategy.market_maker.discover_active_market_async", mock_discover)
+
+        # 1. Stop latches with long inventory=6 >= hedge_threshold=5 without setting _market_inactive
+        await bot._tick()
+        assert bot._global_stop_loss_triggered is True
+        assert bot._market_inactive is False
+
+        # 2. Book goes one-sided: ask disappears while best_bid=(45, 10) remains available;
+        # first tick fails liquidation (simulating transient error/absent liquidity), then retries after interval.
+        bot.ob_manager.get_best_bid = MagicMock(return_value=None)
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(55, 10))
+        bot.current_ask_id = "hedge-ask-1"
+
+        async def mock_liquidate(ticker):
+            nonlocal pos
+            if bot.ob_manager.get_best_bid(ticker) is None:
+                return False
+            pos = 0
+            return True
+
+        bot.liquidate_inventory = AsyncMock(side_effect=mock_liquidate)
+
+        with patch("strategy.market_maker.send_alert", new_callable=AsyncMock) as mock_alert:
+            await bot._tick()
+            bot._cancel_all_quotes.assert_awaited()
+            bot.liquidate_inventory.assert_awaited_once_with("KXMKT-ONE-SIDED")
+            mock_alert.assert_awaited_once()
+            assert bot._market_inactive is False  # Still carrying inventory=6
+
+            # Within _inactive_retry_interval, retry is throttled
+            await bot._tick()
+            assert bot.liquidate_inventory.await_count == 1
+
+            # Once best_bid returns (book still one-sided: best_ask=None) and retry interval elapses,
+            # liquidation retries and flattens the long position, latching _market_inactive=True.
+            bot.ob_manager.get_best_bid = MagicMock(return_value=(45, 10))
+            bot.ob_manager.get_best_ask = MagicMock(return_value=None)
+            bot._last_inactive_retry = 0.0
+            await bot._tick()
+
+            assert bot.liquidate_inventory.await_count == 2
+            assert pos == 0
+            assert bot._market_inactive is True
+            bot.rotate_market.assert_not_awaited()
+            mock_discover.assert_not_awaited()
+
