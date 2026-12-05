@@ -369,3 +369,215 @@ class TestSessionRiskSafeguards:
             assert bot._market_inactive is True
             mock_alert.assert_awaited_once()
             assert f"Safeguard liquidation failed after session_stop_loss on {ticker}" in mock_alert.await_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_global_stop_loss_halts_permanently_across_market_rotations(self, monkeypatch):
+        """
+        Cumulative session losses across rotated markets must enforce max_session_loss_cents
+        globally and permanently halt quoting without rotating into additional markets.
+        """
+        bot = AvellanedaStoikovBot(
+            ticker="KXMKT-2",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            auto_rotate=True,
+            max_session_loss_cents=389,
+            max_session_fees_cents=1000,
+        )
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 10))
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+
+        # Lose -250c on MKT-1, rotate (reset_market_session for MKT-2), lose -150c on MKT-2.
+        # Global total = -400c <= -389c even though MKT-2 alone is only -150c.
+        mkt1 = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-1")
+        mkt1.realized_pnl_cents = -250.0
+        bot.inv_manager.pnl_tracker.reset_market_session("KXMKT-2")
+        mkt2 = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-2")
+        mkt2.realized_pnl_cents = -150.0
+
+        bot._cancel_all_quotes = AsyncMock(return_value=True)
+        bot.rotate_market = AsyncMock(return_value=True)
+        bot.liquidate_inventory = AsyncMock(return_value=True)
+        mock_discover = AsyncMock(return_value="KXMKT-3")
+        monkeypatch.setattr("strategy.market_maker.discover_active_market_async", mock_discover)
+
+        with patch("strategy.market_maker.send_alert", new_callable=AsyncMock) as mock_alert:
+            await bot._tick()
+
+            assert bot._global_stop_loss_triggered is True
+            assert bot._market_inactive is True
+            bot._cancel_all_quotes.assert_awaited_once()
+            bot.rotate_market.assert_not_awaited()
+            mock_discover.assert_not_awaited()
+            mock_alert.assert_awaited()
+
+            # Subsequent inactive retry must remain halted and never auto-rotate
+            bot._last_inactive_retry = 0.0
+            await bot._tick()
+            bot.rotate_market.assert_not_awaited()
+            mock_discover.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_global_stop_loss_latch_prevents_rotation_across_inactive_collar_and_blackout(self, monkeypatch):
+        """
+        If global_stop_loss latches while inventory >= hedge_threshold (before _market_inactive is set),
+        subsequent inactive-market, expiration-blackout, and collar-breach paths must never rotate.
+        """
+        import datetime
+
+        bot = AvellanedaStoikovBot(
+            ticker="KXMKT-STOP-LATCH",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            auto_rotate=True,
+            max_session_loss_cents=300,
+            max_session_fees_cents=1000,
+            max_hedge_inventory=5,
+            max_position_contracts=0,
+            min_mid_price=20,
+            max_mid_price=80,
+            blackout_enabled=True,
+            expiration_blackout_seconds=1800,
+        )
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 10))
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(return_value=6)
+
+        mkt = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-STOP-LATCH")
+        mkt.realized_pnl_cents = -350.0
+
+        bot._update_quotes = AsyncMock()
+        async def mock_cancel():
+            bot.current_bid_id = None
+            bot.current_ask_id = None
+            return True
+
+        bot._cancel_all_quotes = AsyncMock(side_effect=mock_cancel)
+        bot.liquidate_inventory = AsyncMock(return_value=True)
+        bot.rotate_market = AsyncMock(return_value=True)
+        mock_discover = AsyncMock(return_value="KXMKT-NEXT")
+        monkeypatch.setattr("strategy.market_maker.discover_active_market_async", mock_discover)
+
+        # 1. Global stop triggers while inventory >= hedge_threshold (5): latches flag, runs exit hedge only
+        await bot._tick()
+        assert bot._global_stop_loss_triggered is True
+        assert bot._market_inactive is False
+        bot._update_quotes.assert_awaited_once_with(None, 48)
+
+        # 2. Inventory unwinds flat and market becomes inactive before next tick -> must NOT rotate
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+        bot._last_market_status_check = 0.0
+        monkeypatch.setattr("strategy.market_maker.is_market_active_async", AsyncMock(return_value=False))
+        await bot._tick()
+        bot.rotate_market.assert_not_awaited()
+        mock_discover.assert_not_awaited()
+        assert bot._market_inactive is True
+
+        # 3. Reset _market_inactive and simulate collar breach + expiration blackout -> still never rotates
+        bot._market_inactive = False
+        bot._last_market_status_check = 1e12
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(14, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(16, 10))
+        await bot._tick()
+        bot.rotate_market.assert_not_awaited()
+        mock_discover.assert_not_awaited()
+
+        bot._market_inactive = False
+        bot._market_close_time = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)
+        bot.inv_manager._fetch_ticker_positions = MagicMock(return_value={})
+        await bot._tick()
+        bot.rotate_market.assert_not_awaited()
+        mock_discover.assert_not_awaited()
+
+        # 4. Direct rotate_market call while latched also fails closed
+        # Call real rotate_market directly via class method since bot.rotate_market is mocked
+        assert await AvellanedaStoikovBot.rotate_market(bot, "KXMKT-NEXT") is False
+
+    @pytest.mark.asyncio
+    async def test_global_stop_loss_latch_liquidates_on_one_sided_book(self, monkeypatch):
+        """
+        If global_stop_loss latches while inventory >= hedge_threshold and the book then becomes
+        one-sided while the market stays active, _tick() must cancel quotes and liquidate immediately
+        when opposing liquidity exists, and retry after _inactive_retry_interval if initially unavailable.
+        """
+        bot = AvellanedaStoikovBot(
+            ticker="KXMKT-ONE-SIDED",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            auto_rotate=True,
+            starvation_timeout=900.0,
+            max_session_loss_cents=300,
+            max_session_fees_cents=1000,
+            max_hedge_inventory=5,
+            max_position_contracts=0,
+        )
+        pos = 6
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 10))
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(side_effect=lambda t: pos)
+
+        mkt = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-ONE-SIDED")
+        mkt.realized_pnl_cents = -350.0
+
+        bot._update_quotes = AsyncMock()
+        async def mock_cancel():
+            bot.current_bid_id = None
+            bot.current_ask_id = None
+            return True
+
+        bot._cancel_all_quotes = AsyncMock(side_effect=mock_cancel)
+        bot.rotate_market = AsyncMock(return_value=True)
+        mock_discover = AsyncMock(return_value="KXMKT-NEXT")
+        monkeypatch.setattr("strategy.market_maker.discover_active_market_async", mock_discover)
+
+        # 1. Stop latches with long inventory=6 >= hedge_threshold=5 without setting _market_inactive
+        await bot._tick()
+        assert bot._global_stop_loss_triggered is True
+        assert bot._market_inactive is False
+
+        # 2. Book goes one-sided: ask disappears while best_bid=(45, 10) remains available;
+        # first tick fails liquidation (simulating transient error/absent liquidity), then retries after interval.
+        bot.ob_manager.get_best_bid = MagicMock(return_value=None)
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(55, 10))
+        bot.current_ask_id = "hedge-ask-1"
+
+        async def mock_liquidate(ticker):
+            nonlocal pos
+            if bot.ob_manager.get_best_bid(ticker) is None:
+                return False
+            pos = 0
+            return True
+
+        bot.liquidate_inventory = AsyncMock(side_effect=mock_liquidate)
+
+        with patch("strategy.market_maker.send_alert", new_callable=AsyncMock) as mock_alert:
+            await bot._tick()
+            bot._cancel_all_quotes.assert_awaited()
+            bot.liquidate_inventory.assert_awaited_once_with("KXMKT-ONE-SIDED")
+            mock_alert.assert_awaited_once()
+            assert bot._market_inactive is False  # Still carrying inventory=6
+
+            # Within _inactive_retry_interval, retry is throttled
+            await bot._tick()
+            assert bot.liquidate_inventory.await_count == 1
+
+            # Once best_bid returns (book still one-sided: best_ask=None) and retry interval elapses,
+            # liquidation retries and flattens the long position, latching _market_inactive=True.
+            bot.ob_manager.get_best_bid = MagicMock(return_value=(45, 10))
+            bot.ob_manager.get_best_ask = MagicMock(return_value=None)
+            bot._last_inactive_retry = 0.0
+            await bot._tick()
+
+            assert bot.liquidate_inventory.await_count == 2
+            assert pos == 0
+            assert bot._market_inactive is True
+            bot.rotate_market.assert_not_awaited()
+            mock_discover.assert_not_awaited()
+

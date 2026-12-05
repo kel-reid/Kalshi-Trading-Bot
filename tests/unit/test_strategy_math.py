@@ -250,7 +250,17 @@ def test_dynamic_order_size_calculation_examples():
 @pytest.mark.asyncio
 async def test_dynamic_order_size_execution_and_normalization():
     """Verify dynamic order sizing integrates into _tick, reservation price math, and order placement."""
-    bot = AvellanedaStoikovBot(ticker="MOCK_TICKER", gamma=0.5, min_spread=4, order_dollars=1.0, min_mid_price=1, max_mid_price=99)
+    bot = AvellanedaStoikovBot(
+        ticker="MOCK_TICKER",
+        gamma=0.5,
+        min_spread=4,
+        order_dollars=1.0,
+        min_mid_price=1,
+        max_mid_price=99,
+        blackout_enabled=False,
+        max_hedge_inventory=250,
+        max_position_contracts=0,
+    )
 
     # Book with mid-price = 3.0c (best_bid=2, best_ask=4)
     bot.ob_manager.get_best_bid = MagicMock(return_value=(2, 10))
@@ -284,7 +294,17 @@ async def test_dynamic_order_size_execution_and_normalization():
 @pytest.mark.asyncio
 async def test_dynamic_order_size_scaled_hedge_threshold():
     """Verify that hedge threshold scales with dynamic quote size."""
-    bot = AvellanedaStoikovBot(ticker="MOCK_TICKER", gamma=0.5, min_spread=4, order_dollars=1.0, min_mid_price=1, max_mid_price=99)
+    bot = AvellanedaStoikovBot(
+        ticker="MOCK_TICKER",
+        gamma=0.5,
+        min_spread=4,
+        order_dollars=1.0,
+        max_hedge_inventory=250,
+        max_position_contracts=0,
+        blackout_enabled=False,
+        min_mid_price=1,
+        max_mid_price=99,
+    )
 
     bot.ob_manager.get_best_bid = MagicMock(return_value=(2, 10))
     bot.ob_manager.get_best_ask = MagicMock(return_value=(4, 10))
@@ -507,7 +527,17 @@ async def test_max_hedge_inventory_ceiling():
     (addresses CodeRabbit Concern 1).
     """
     # Configure bot with max_hedge_inventory capped at 100 contracts
-    bot = AvellanedaStoikovBot(ticker="MOCK", gamma=0.5, min_spread=4, order_dollars=1.0, max_hedge_inventory=100, min_mid_price=1, max_mid_price=99)
+    bot = AvellanedaStoikovBot(
+        ticker="MOCK",
+        gamma=0.5,
+        min_spread=4,
+        order_dollars=1.0,
+        max_hedge_inventory=100,
+        max_position_contracts=0,
+        blackout_enabled=False,
+        min_mid_price=1,
+        max_mid_price=99,
+    )
 
     # Mid = 3c -> quote_size = 34. Base 5-unit threshold = 5 * 34 = 170.
     # Capped by max_hedge_inventory = 100.
@@ -529,6 +559,190 @@ async def test_max_hedge_inventory_ceiling():
     bot.inv_manager.get_position = MagicMock(return_value=100)
     await bot._tick()
     bot._update_quotes.assert_called_once_with(None, 2)
+
+
+@pytest.mark.asyncio
+async def test_max_position_contracts_caps_accumulating_side_passively():
+    """
+    Verify max_position_contracts halts accumulating-side quotes at the soft cap without
+    forcing a taker spread cross, and trims same-side quote sizes after partial fills.
+    """
+    bot = AvellanedaStoikovBot(
+        ticker="MOCK_POS_CAP",
+        gamma=0.5,
+        min_spread=6,
+        order_dollars=2.5,
+        max_hedge_inventory=10,
+        max_position_contracts=5,
+        passive_maker_clamp_enabled=True,
+    )
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
+    bot.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot._update_quotes = AsyncMock()
+
+    # 1. Partial long fill (+2 < 5): BID size trimmed from 5 -> 3 so new bid cannot overshoot 5
+    bot.inv_manager.get_position = MagicMock(return_value=2)
+    await bot._tick()
+    bid_p, ask_p = bot._update_quotes.call_args[0]
+    assert bid_p is not None and ask_p is not None
+    assert bot._current_bid_quote_size == 3
+    assert bot._current_ask_quote_size == 5
+
+    # 2. Long at soft cap (+5 == 5 < 10 hedge_threshold): BID suppressed, ASK stays PASSIVE (> best_bid 47)
+    bot._update_quotes.reset_mock()
+    bot.inv_manager.get_position = MagicMock(return_value=5)
+    await bot._tick()
+    bid_cap, ask_cap = bot._update_quotes.call_args[0]
+    assert bid_cap is None
+    assert ask_cap is not None and ask_cap > 47
+    assert bot._current_ask_quote_size == 5
+
+    # 3. Partial short fill (-2 > -5): ASK size trimmed from 5 -> 3
+    bot._update_quotes.reset_mock()
+    bot._mid_price_history.clear()
+    bot.inv_manager.get_position = MagicMock(return_value=-2)
+    await bot._tick()
+    bid_sp, ask_sp = bot._update_quotes.call_args[0]
+    assert bid_sp is not None and ask_sp is not None
+    assert bot._current_ask_quote_size == 3
+    assert bot._current_bid_quote_size == 5
+
+    # 4. Short at soft cap (-5 == -5 > -10): ASK suppressed, BID stays PASSIVE (< best_ask 53)
+    bot._update_quotes.reset_mock()
+    bot.inv_manager.get_position = MagicMock(return_value=-5)
+    await bot._tick()
+    bid_scap, ask_scap = bot._update_quotes.call_args[0]
+    assert ask_scap is None
+    assert bid_scap is not None and bid_scap < 53
+    assert bot._current_bid_quote_size == 5
+
+    # 5. Flat (0) when computed quote_size (e.g. order_dollars=4.0 -> 8 contracts) exceeds cap (5):
+    # both bid and ask sizes are bounded to 5 so initial fills cannot overshoot max_position_contracts.
+    bot_large = AvellanedaStoikovBot(
+        ticker="MOCK_POS_CAP_FLAT",
+        gamma=0.5,
+        min_spread=6,
+        order_dollars=4.0,
+        max_hedge_inventory=10,
+        max_position_contracts=5,
+    )
+    bot_large.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
+    bot_large.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
+    bot_large.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot_large.inv_manager.get_position = MagicMock(return_value=0)
+    bot_large._update_quotes = AsyncMock()
+    await bot_large._tick()
+    assert bot_large._current_quote_size == 8
+    assert bot_large._current_bid_quote_size == 5
+    assert bot_large._current_ask_quote_size == 5
+
+
+@pytest.mark.asyncio
+async def test_post_cancel_position_cap_headroom_prevents_overshoot():
+    """
+    If a resting order fills while _update_quotes cancels quotes, post-cancel inventory must
+    be re-checked against max_position_contracts before placing replacement BID or ASK orders.
+    """
+    # 1. BID path: inventory starts at 2 (headroom=3 under cap=5); resting bid fills +3 during cancel -> inv=5
+    bot_bid = AvellanedaStoikovBot(
+        ticker="MOCK_POST_CANCEL_BID",
+        gamma=0.5,
+        min_spread=6,
+        order_dollars=2.5,
+        max_hedge_inventory=10,
+        max_position_contracts=5,
+    )
+    bot_bid.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
+    bot_bid.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
+    bot_bid.inv_manager.get_balance = MagicMock(return_value=10000)
+
+    pos_bid = 2
+    bot_bid.inv_manager.get_position = MagicMock(side_effect=lambda t: pos_bid)
+    bot_bid.current_bid_id = "old-bid"
+    bot_bid.current_bid_price = 45
+    bot_bid.current_bid_size = 3
+
+    async def fill_to_cap_on_cancel(cid):
+        nonlocal pos_bid
+        pos_bid = 5
+        return True
+
+    bot_bid.om.cancel_order = AsyncMock(side_effect=fill_to_cap_on_cancel)
+    bot_bid.om.place_order = AsyncMock(return_value="new-order")
+    await bot_bid._tick()
+    buy_calls = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    assert buy_calls == []
+    assert bot_bid.current_bid_id is None
+
+    # Partial headroom trim: inventory fills +2 during cancel (2 -> 4, headroom=1) -> places count=1
+    pos_bid = 2
+    bot_bid.om.place_order.reset_mock()
+    bot_bid.current_bid_id = "old-bid-2"
+    bot_bid.current_bid_price = 45
+    bot_bid.current_bid_size = 3
+
+    async def fill_partial_on_cancel(cid):
+        nonlocal pos_bid
+        pos_bid = 4
+        return True
+
+    bot_bid.om.cancel_order = AsyncMock(side_effect=fill_partial_on_cancel)
+    await bot_bid._tick()
+    buy_calls_partial = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    assert len(buy_calls_partial) == 1
+    assert buy_calls_partial[0].kwargs["count"] == 1
+
+    # 2. ASK path: inventory starts at -2 (headroom=3); resting ask fills -3 during cancel -> inv=-5
+    bot_ask = AvellanedaStoikovBot(
+        ticker="MOCK_POST_CANCEL_ASK",
+        gamma=0.5,
+        min_spread=6,
+        order_dollars=2.5,
+        max_hedge_inventory=10,
+        max_position_contracts=5,
+    )
+    bot_ask.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
+    bot_ask.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
+    bot_ask.inv_manager.get_balance = MagicMock(return_value=10000)
+
+    pos_ask = -2
+    bot_ask.inv_manager.get_position = MagicMock(side_effect=lambda t: pos_ask)
+    bot_ask.current_ask_id = "old-ask"
+    bot_ask.current_ask_price = 55
+    bot_ask.current_ask_size = 3
+
+    async def fill_short_to_cap_on_cancel(cid):
+        nonlocal pos_ask
+        pos_ask = -5
+        return True
+
+    bot_ask.om.cancel_order = AsyncMock(side_effect=fill_short_to_cap_on_cancel)
+    bot_ask.om.place_order = AsyncMock(return_value="new-order")
+    await bot_ask._tick()
+    sell_calls = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    assert sell_calls == []
+    assert bot_ask.current_ask_id is None
+
+    # Partial short headroom trim: -2 -> -4 (headroom=1) -> places count=1
+    pos_ask = -2
+    bot_ask.om.place_order.reset_mock()
+    bot_ask.current_ask_id = "old-ask-2"
+    bot_ask.current_ask_price = 55
+    bot_ask.current_ask_size = 3
+
+    async def fill_short_partial_on_cancel(cid):
+        nonlocal pos_ask
+        pos_ask = -4
+        return True
+
+    bot_ask.om.cancel_order = AsyncMock(side_effect=fill_short_partial_on_cancel)
+    await bot_ask._tick()
+    sell_calls_partial = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    assert len(sell_calls_partial) == 1
+    assert sell_calls_partial[0].kwargs["count"] == 1
+
+
 
 
 
