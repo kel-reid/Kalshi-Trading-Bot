@@ -638,6 +638,112 @@ async def test_max_position_contracts_caps_accumulating_side_passively():
     assert bot_large._current_ask_quote_size == 5
 
 
+@pytest.mark.asyncio
+async def test_post_cancel_position_cap_headroom_prevents_overshoot():
+    """
+    If a resting order fills while _update_quotes cancels quotes, post-cancel inventory must
+    be re-checked against max_position_contracts before placing replacement BID or ASK orders.
+    """
+    # 1. BID path: inventory starts at 2 (headroom=3 under cap=5); resting bid fills +3 during cancel -> inv=5
+    bot_bid = AvellanedaStoikovBot(
+        ticker="MOCK_POST_CANCEL_BID",
+        gamma=0.5,
+        min_spread=6,
+        order_dollars=2.5,
+        max_hedge_inventory=10,
+        max_position_contracts=5,
+    )
+    bot_bid.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
+    bot_bid.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
+    bot_bid.inv_manager.get_balance = MagicMock(return_value=10000)
+
+    pos_bid = 2
+    bot_bid.inv_manager.get_position = MagicMock(side_effect=lambda t: pos_bid)
+    bot_bid.current_bid_id = "old-bid"
+    bot_bid.current_bid_price = 45
+    bot_bid.current_bid_size = 3
+
+    async def fill_to_cap_on_cancel(cid):
+        nonlocal pos_bid
+        pos_bid = 5
+        return True
+
+    bot_bid.om.cancel_order = AsyncMock(side_effect=fill_to_cap_on_cancel)
+    bot_bid.om.place_order = AsyncMock(return_value="new-order")
+    await bot_bid._tick()
+    buy_calls = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    assert buy_calls == []
+    assert bot_bid.current_bid_id is None
+
+    # Partial headroom trim: inventory fills +2 during cancel (2 -> 4, headroom=1) -> places count=1
+    pos_bid = 2
+    bot_bid.om.place_order.reset_mock()
+    bot_bid.current_bid_id = "old-bid-2"
+    bot_bid.current_bid_price = 45
+    bot_bid.current_bid_size = 3
+
+    async def fill_partial_on_cancel(cid):
+        nonlocal pos_bid
+        pos_bid = 4
+        return True
+
+    bot_bid.om.cancel_order = AsyncMock(side_effect=fill_partial_on_cancel)
+    await bot_bid._tick()
+    buy_calls_partial = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    assert len(buy_calls_partial) == 1
+    assert buy_calls_partial[0].kwargs["count"] == 1
+
+    # 2. ASK path: inventory starts at -2 (headroom=3); resting ask fills -3 during cancel -> inv=-5
+    bot_ask = AvellanedaStoikovBot(
+        ticker="MOCK_POST_CANCEL_ASK",
+        gamma=0.5,
+        min_spread=6,
+        order_dollars=2.5,
+        max_hedge_inventory=10,
+        max_position_contracts=5,
+    )
+    bot_ask.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
+    bot_ask.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
+    bot_ask.inv_manager.get_balance = MagicMock(return_value=10000)
+
+    pos_ask = -2
+    bot_ask.inv_manager.get_position = MagicMock(side_effect=lambda t: pos_ask)
+    bot_ask.current_ask_id = "old-ask"
+    bot_ask.current_ask_price = 55
+    bot_ask.current_ask_size = 3
+
+    async def fill_short_to_cap_on_cancel(cid):
+        nonlocal pos_ask
+        pos_ask = -5
+        return True
+
+    bot_ask.om.cancel_order = AsyncMock(side_effect=fill_short_to_cap_on_cancel)
+    bot_ask.om.place_order = AsyncMock(return_value="new-order")
+    await bot_ask._tick()
+    sell_calls = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    assert sell_calls == []
+    assert bot_ask.current_ask_id is None
+
+    # Partial short headroom trim: -2 -> -4 (headroom=1) -> places count=1
+    pos_ask = -2
+    bot_ask.om.place_order.reset_mock()
+    bot_ask.current_ask_id = "old-ask-2"
+    bot_ask.current_ask_price = 55
+    bot_ask.current_ask_size = 3
+
+    async def fill_short_partial_on_cancel(cid):
+        nonlocal pos_ask
+        pos_ask = -4
+        return True
+
+    bot_ask.om.cancel_order = AsyncMock(side_effect=fill_short_partial_on_cancel)
+    await bot_ask._tick()
+    sell_calls_partial = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    assert len(sell_calls_partial) == 1
+    assert sell_calls_partial[0].kwargs["count"] == 1
+
+
+
 
 
 

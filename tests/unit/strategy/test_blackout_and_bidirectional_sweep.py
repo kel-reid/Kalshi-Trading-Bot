@@ -946,3 +946,110 @@ async def test_danger_zone_blackout_suppresses_quote_prices_entering_danger_zone
     assert ask_high is None
 
 
+@pytest.mark.asyncio
+async def test_post_clamp_danger_zone_check_suppresses_shifted_quotes_preserving_exits():
+    """
+    If top-of-book moves into the danger zone while old quotes are being cancelled so that
+    _clamp_passive_prices shifts exec_bid_price <= danger_low or exec_ask_price >= danger_high,
+    _update_quotes must suppress accumulating quotes while still allowing opposite-inventory exits.
+    """
+    # 1. BID path: safe 28/32 book shifts to 23/25 during cancel -> clamp pushes 28 -> 24 <= 25
+    bot_bid = AvellanedaStoikovBot(
+        ticker="KXTEST-POST-CLAMP-BID",
+        gamma=0.5,
+        min_spread=4,
+        order_size=5,
+        min_mid_price=15,
+        max_mid_price=85,
+        blackout_enabled=True,
+        blackout_danger_price_low=25,
+        blackout_danger_price_high=75,
+        max_position_contracts=0,
+        passive_maker_clamp_enabled=True,
+    )
+    bot_bid.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot_bid.inv_manager.get_position = MagicMock(return_value=0)
+    bot_bid.current_bid_id = "old-bid"
+    bot_bid.current_bid_price = 27
+    bot_bid.current_bid_size = 5
+    bot_bid.ob_manager.get_best_bid = MagicMock(return_value=(28, 10))
+    bot_bid.ob_manager.get_best_ask = MagicMock(return_value=(32, 10))
+
+    async def shift_to_low_danger(cid):
+        bot_bid.ob_manager.get_best_bid = MagicMock(return_value=(23, 10))
+        bot_bid.ob_manager.get_best_ask = MagicMock(return_value=(25, 10))
+        return True
+
+    bot_bid.om.cancel_order = AsyncMock(side_effect=shift_to_low_danger)
+    bot_bid.om.place_order = AsyncMock(return_value="new-order")
+    await bot_bid._tick()
+    buy_calls = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    sell_calls = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    assert buy_calls == []
+    assert len(sell_calls) == 1
+
+    # Short inventory (-2) on the same shifted 23/25 book MUST still place cover BID at 24c
+    bot_bid.om.place_order.reset_mock()
+    bot_bid._mid_price_history.clear()
+    bot_bid._fast_market_until = 0.0
+    bot_bid.current_bid_id = None
+    bot_bid.current_bid_price = None
+    bot_bid.current_ask_id = None
+    bot_bid.current_ask_price = None
+    bot_bid.inv_manager.get_position = MagicMock(return_value=-2)
+    await bot_bid._tick()
+    cover_buys = [c for c in bot_bid.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    assert len(cover_buys) == 1
+    assert cover_buys[0].kwargs["price"] <= 25
+
+    # 2. ASK path: safe 68/72 book shifts to 76/78 during cancel -> clamp pushes 72 -> 77 >= 75
+    bot_ask = AvellanedaStoikovBot(
+        ticker="KXTEST-POST-CLAMP-ASK",
+        gamma=0.5,
+        min_spread=4,
+        order_size=5,
+        min_mid_price=15,
+        max_mid_price=85,
+        blackout_enabled=True,
+        blackout_danger_price_low=25,
+        blackout_danger_price_high=75,
+        max_position_contracts=0,
+        passive_maker_clamp_enabled=True,
+    )
+    bot_ask.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot_ask.inv_manager.get_position = MagicMock(return_value=0)
+    bot_ask.current_ask_id = "old-ask"
+    bot_ask.current_ask_price = 73
+    bot_ask.current_ask_size = 5
+    bot_ask.ob_manager.get_best_bid = MagicMock(return_value=(68, 10))
+    bot_ask.ob_manager.get_best_ask = MagicMock(return_value=(72, 10))
+
+    async def shift_to_high_danger(cid):
+        bot_ask.ob_manager.get_best_bid = MagicMock(return_value=(76, 10))
+        bot_ask.ob_manager.get_best_ask = MagicMock(return_value=(78, 10))
+        return True
+
+    bot_ask.om.cancel_order = AsyncMock(side_effect=shift_to_high_danger)
+    bot_ask.om.place_order = AsyncMock(return_value="new-order")
+    await bot_ask._tick()
+    sell_calls_high = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    buy_calls_high = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "buy"]
+    assert sell_calls_high == []
+    assert len(buy_calls_high) == 1
+
+    # Long inventory (+2) on shifted 76/78 book MUST still place liquidation ASK at 77c
+    bot_ask.om.place_order.reset_mock()
+    bot_ask._mid_price_history.clear()
+    bot_ask._fast_market_until = 0.0
+    bot_ask.current_bid_id = None
+    bot_ask.current_bid_price = None
+    bot_ask.current_ask_id = None
+    bot_ask.current_ask_price = None
+    bot_ask.inv_manager.get_position = MagicMock(return_value=2)
+    await bot_ask._tick()
+    exit_sells = [c for c in bot_ask.om.place_order.await_args_list if c.kwargs.get("action") == "sell"]
+    assert len(exit_sells) == 1
+    assert exit_sells[0].kwargs["price"] >= 75
+
+
+

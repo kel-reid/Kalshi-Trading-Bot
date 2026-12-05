@@ -419,3 +419,76 @@ class TestSessionRiskSafeguards:
             await bot._tick()
             bot.rotate_market.assert_not_awaited()
             mock_discover.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_global_stop_loss_latch_prevents_rotation_across_inactive_collar_and_blackout(self, monkeypatch):
+        """
+        If global_stop_loss latches while inventory >= hedge_threshold (before _market_inactive is set),
+        subsequent inactive-market, expiration-blackout, and collar-breach paths must never rotate.
+        """
+        import datetime
+
+        bot = AvellanedaStoikovBot(
+            ticker="KXMKT-STOP-LATCH",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            auto_rotate=True,
+            max_session_loss_cents=300,
+            max_session_fees_cents=1000,
+            max_hedge_inventory=5,
+            max_position_contracts=0,
+            min_mid_price=20,
+            max_mid_price=80,
+            blackout_enabled=True,
+            expiration_blackout_seconds=1800,
+        )
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 10))
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(return_value=6)
+
+        mkt = bot.inv_manager.pnl_tracker.get_or_create_market("KXMKT-STOP-LATCH")
+        mkt.realized_pnl_cents = -350.0
+
+        bot._update_quotes = AsyncMock()
+        bot._cancel_all_quotes = AsyncMock(return_value=True)
+        bot.liquidate_inventory = AsyncMock(return_value=True)
+        bot.rotate_market = AsyncMock(return_value=True)
+        mock_discover = AsyncMock(return_value="KXMKT-NEXT")
+        monkeypatch.setattr("strategy.market_maker.discover_active_market_async", mock_discover)
+
+        # 1. Global stop triggers while inventory >= hedge_threshold (5): latches flag, runs exit hedge only
+        await bot._tick()
+        assert bot._global_stop_loss_triggered is True
+        assert bot._market_inactive is False
+        bot._update_quotes.assert_awaited_once_with(None, 48)
+
+        # 2. Inventory unwinds flat and market becomes inactive before next tick -> must NOT rotate
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+        bot._last_market_status_check = 0.0
+        monkeypatch.setattr("strategy.market_maker.is_market_active_async", AsyncMock(return_value=False))
+        await bot._tick()
+        bot.rotate_market.assert_not_awaited()
+        mock_discover.assert_not_awaited()
+        assert bot._market_inactive is True
+
+        # 3. Reset _market_inactive and simulate collar breach + expiration blackout -> still never rotates
+        bot._market_inactive = False
+        bot._last_market_status_check = 1e12
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(14, 10))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(16, 10))
+        await bot._tick()
+        bot.rotate_market.assert_not_awaited()
+        mock_discover.assert_not_awaited()
+
+        bot._market_inactive = False
+        bot._market_close_time = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)
+        bot.inv_manager._fetch_ticker_positions = MagicMock(return_value={})
+        await bot._tick()
+        bot.rotate_market.assert_not_awaited()
+        mock_discover.assert_not_awaited()
+
+        # 4. Direct rotate_market call while latched also fails closed
+        # Call real rotate_market directly via class method since bot.rotate_market is mocked
+        assert await AvellanedaStoikovBot.rotate_market(bot, "KXMKT-NEXT") is False
