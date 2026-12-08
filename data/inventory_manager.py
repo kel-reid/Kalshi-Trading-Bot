@@ -1367,6 +1367,10 @@ class InventoryManager:
         """Returns a comprehensive PnL and trade attribution summary."""
         return self.pnl_tracker.get_market_summary(ticker)
 
+    def get_global_pnl_summary(self) -> Dict[str, float]:
+        """Returns cumulative realized, unrealized, total PnL, and fees across all markets in this session."""
+        return self.pnl_tracker.get_global_summary()
+
     def get_position(self, ticker: str) -> int:
         """Returns the net inventory position for a given ticker (+ for YES, - for NO)."""
         return self.positions.get(ticker, 0)

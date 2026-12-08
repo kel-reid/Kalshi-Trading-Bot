@@ -563,3 +563,15 @@ class PnLTracker:
             "rotation_session_id": market.rotation_session_id,
             "last_mid_price": market.last_mid_price,
         }
+
+    def get_global_summary(self) -> Dict[str, float]:
+        """Returns aggregate realized, unrealized, total PnL, and fees across all tracked markets."""
+        realized = sum(m.realized_pnl_cents for m in self.markets.values())
+        unrealized = sum(m.unrealized_pnl_cents for m in self.markets.values())
+        fees = sum(m.total_fees_cents for m in self.markets.values())
+        return {
+            "realized_pnl_cents": round(realized, 4),
+            "unrealized_pnl_cents": round(unrealized, 4),
+            "total_pnl_cents": round(realized + unrealized, 4),
+            "total_fees_cents": round(fees, 4),
+        }

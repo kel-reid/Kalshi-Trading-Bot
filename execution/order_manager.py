@@ -19,7 +19,7 @@ import psycopg2
 from psycopg2 import pool
 import datetime
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Dict, Any, List, Optional, Union
 from utils.rate_limiter import RateLimiter
 from utils.metrics import measure_latency, ORDERS_PLACED_TOTAL, ORDER_ERRORS_TOTAL
@@ -41,6 +41,7 @@ class OrderManager:
         # Maps client_order_id -> Order Dict
         self.active_orders: Dict[str, Dict[str, Any]] = {}
         self._ioc_order_ids: Dict[str, str] = {}
+        self._ioc_terminal_statuses: Dict[str, Dict[str, Any]] = {}
         # In-flight client_order_ids currently undergoing placement POST requests
         self._pending_client_ids: set[str] = set()
         # Recently cancelled/executed order IDs -> monotonic timestamp to avoid Kalshi read-replica 404 loops
@@ -442,6 +443,31 @@ class OrderManager:
                         if time_in_force in ("immediate_or_cancel", "fill_or_kill"):
                             if kalshi_order_id:
                                 self._ioc_order_ids[client_order_id] = kalshi_order_id
+                            order_payload = resp_json.get("order", resp_json) if isinstance(resp_json, dict) else {}
+                            if isinstance(order_payload, dict):
+                                raw_fill = order_payload.get("fill_count_fp", order_payload.get("fill_count"))
+                                raw_rem = order_payload.get("remaining_count_fp", order_payload.get("remaining_count"))
+                                if (
+                                    raw_fill is not None
+                                    and raw_rem is not None
+                                    and not isinstance(raw_fill, bool)
+                                    and not isinstance(raw_rem, bool)
+                                ):
+                                    try:
+                                        fill_dec = Decimal(str(raw_fill))
+                                        rem_dec = Decimal(str(raw_rem))
+                                        if fill_dec.is_finite() and rem_dec.is_finite() and fill_dec >= 0 and rem_dec == 0:
+                                            if len(self._ioc_terminal_statuses) >= 1000:
+                                                self._ioc_terminal_statuses.pop(next(iter(self._ioc_terminal_statuses)))
+                                            self._ioc_terminal_statuses[client_order_id] = {
+                                                "order_id": kalshi_order_id,
+                                                "client_order_id": client_order_id,
+                                                "status": "executed" if fill_dec > 0 else "canceled",
+                                                "fill_count_fp": str(fill_dec),
+                                                "remaining_count_fp": "0",
+                                            }
+                                    except (InvalidOperation, ValueError, TypeError):
+                                        pass
                             self._mark_order_cleared(client_order_id, kalshi_order_id)
                         else:
                             self.active_orders[client_order_id] = order_record
@@ -771,20 +797,29 @@ class OrderManager:
                 if resp.status_code == 200:
                     data = resp.json()
                     return data.get("order", data)
-                elif resp.status_code == 404 and kalshi_id != order_id:
-                    alt_path = f"/trade-api/v2/portfolio/orders/{order_id}"
-                    headers_alt = get_auth_headers(method="GET", sign_path=alt_path)
-                    with measure_latency("GET", "/trade-api/v2/portfolio/orders"):
-                        resp_alt = await asyncio.to_thread(
-                            requests.get,
-                            BASE_URL + alt_path,
-                            headers=headers_alt,
-                            timeout=10,
-                            verify=certifi.where()
+                elif resp.status_code == 404:
+                    final_status_code = resp.status_code
+                    if kalshi_id != order_id:
+                        alt_path = f"/trade-api/v2/portfolio/orders/{order_id}"
+                        headers_alt = get_auth_headers(method="GET", sign_path=alt_path)
+                        with measure_latency("GET", "/trade-api/v2/portfolio/orders"):
+                            resp_alt = await asyncio.to_thread(
+                                requests.get,
+                                BASE_URL + alt_path,
+                                headers=headers_alt,
+                                timeout=10,
+                                verify=certifi.where()
+                            )
+                        if resp_alt.status_code == 200:
+                            data = resp_alt.json()
+                            return data.get("order", data)
+                        final_status_code = resp_alt.status_code
+                    if final_status_code == 404 and order_id in self._ioc_terminal_statuses:
+                        logger.info(
+                            f"Order {order_id} returned 404 on status lookup; "
+                            f"using terminal IOC/FOK snapshot from placement response."
                         )
-                    if resp_alt.status_code == 200:
-                        data = resp_alt.json()
-                        return data.get("order", data)
+                        return dict(self._ioc_terminal_statuses[order_id])
                 elif resp.status_code == 429:
                     if attempt < max_retries:
                         await asyncio.sleep(base_delay * (2 ** attempt))

@@ -675,3 +675,86 @@ async def test_liquidate_inventory_refuses_when_opposing_book_is_empty():
     success_short = await bot.liquidate_inventory(ticker="TEST-TICKER")
     assert success_short is False
     bot.om.place_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ioc_terminal_status_fallback_on_404():
+    """
+    When an IOC /portfolio/events/orders POST returns terminal remaining_count='0.00'
+    and REST GET /orders/{id} later returns 404, OrderManager falls back to the cached
+    terminal execution snapshot so shutdown/liquidation confirmation succeeds.
+    """
+    from execution.order_manager import OrderManager
+
+    om = OrderManager()
+    om.rate_limiter.acquire = AsyncMock()
+    om._update_db_order_status = MagicMock()
+
+    post_resp = MagicMock(status_code=201)
+    post_resp.json.return_value = {
+        "client_order_id": "cli-ioc-1",
+        "order_id": "kalshi-ioc-1",
+        "fill_count": "1.00",
+        "remaining_count": "0.00",
+        "exchange_index": 3,
+    }
+    om._post_request = MagicMock(return_value=post_resp)
+
+    cid = await om.place_order(
+        ticker="TEST-TICKER",
+        side="yes",
+        action="buy",
+        count=1,
+        price=65,
+        reduce_only=True,
+        time_in_force="immediate_or_cancel",
+        exchange_index=3,
+    )
+
+    not_found_resp = MagicMock(status_code=404, text='{"error":{"code":"not_found"}}')
+    with patch("execution.order_manager.requests.get", return_value=not_found_resp), \
+         patch("execution.order_manager.get_auth_headers", return_value={}):
+        status = await om.get_order_status(cid)
+
+    assert status is not None
+    assert status["status"] == "executed"
+    assert status["fill_count_fp"] == "1.00"
+    assert status["remaining_count_fp"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_ioc_non_terminal_404_still_fails_closed():
+    """
+    If the IOC POST response did not report terminal remaining_count == 0,
+    a 404 on get_order_status must still return None (fail closed).
+    """
+    from execution.order_manager import OrderManager
+
+    om = OrderManager()
+    om.rate_limiter.acquire = AsyncMock()
+    om._update_db_order_status = MagicMock()
+
+    post_resp = MagicMock(status_code=201)
+    post_resp.json.return_value = {
+        "order_id": "kalshi-ioc-open",
+        "fill_count": "0.00",
+        "remaining_count": "1.00",
+    }
+    om._post_request = MagicMock(return_value=post_resp)
+
+    cid = await om.place_order(
+        ticker="TEST-TICKER",
+        side="yes",
+        action="buy",
+        count=1,
+        price=65,
+        reduce_only=True,
+        time_in_force="immediate_or_cancel",
+    )
+
+    not_found_resp = MagicMock(status_code=404, text='{"error":{"code":"not_found"}}')
+    with patch("execution.order_manager.requests.get", return_value=not_found_resp), \
+         patch("execution.order_manager.get_auth_headers", return_value={}):
+        status = await om.get_order_status(cid)
+
+    assert status is None
