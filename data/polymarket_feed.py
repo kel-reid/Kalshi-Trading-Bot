@@ -62,6 +62,7 @@ class PolymarketTopOfBook:
     best_ask_size: float = 0.0
     last_trade_cents: Optional[float] = None
     updated_at: float = 0.0
+    last_trade_updated_at: float = 0.0
 
     @property
     def mid_cents(self) -> Optional[float]:
@@ -104,6 +105,9 @@ class PolymarketFeed:
     Read-only Polymarket CLOB orderbook feed maintaining top-of-book snapshots per token_id.
     """
 
+    HEARTBEAT_INTERVAL_SECONDS = 10.0
+    MIN_STABLE_CONNECTION_SECONDS = 15.0
+
     def __init__(
         self,
         ws_url: str = POLYMARKET_CLOB_WS_URL,
@@ -112,18 +116,31 @@ class PolymarketFeed:
         self.ws_url = ws_url
         self.rest_url = rest_url
         self.subscribed_tokens: Set[str] = set()
+        self._unsubscribed_tokens: Set[str] = set()
+        self._token_generations: Dict[str, int] = {}
         self.books: Dict[str, PolymarketTopOfBook] = {}
         self.ws_connection = None
         self.is_connected = False
         self._stop_requested = False
+        self._stop_event: Optional[asyncio.Event] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _bump_generation(self, token_id: str) -> int:
+        next_gen = self._token_generations.get(token_id, 0) + 1
+        self._token_generations[token_id] = next_gen
+        return next_gen
 
     def subscribe_token(self, token_id: str) -> None:
         if token_id:
             self.subscribed_tokens.add(token_id)
+            self._unsubscribed_tokens.discard(token_id)
 
     def unsubscribe_token(self, token_id: str) -> None:
         self.subscribed_tokens.discard(token_id)
         self.books.pop(token_id, None)
+        if token_id:
+            self._unsubscribed_tokens.add(token_id)
+            self._bump_generation(token_id)
 
     def get_top_of_book(self, token_id: str) -> Optional[PolymarketTopOfBook]:
         return self.books.get(token_id)
@@ -163,7 +180,7 @@ class PolymarketFeed:
 
         if event_type == "book":
             token_id = str(event.get("asset_id") or "")
-            if not token_id:
+            if not token_id or token_id in self._unsubscribed_tokens:
                 return
             bid_c, bid_sz = self._extract_best_level(event.get("bids"), is_bid=True)
             ask_c, ask_sz = self._extract_best_level(event.get("asks"), is_bid=False)
@@ -176,21 +193,30 @@ class PolymarketFeed:
                 best_ask_size=ask_sz,
                 last_trade_cents=prev.last_trade_cents if prev else None,
                 updated_at=ts,
+                last_trade_updated_at=prev.last_trade_updated_at if prev else 0.0,
             )
+            self._bump_generation(token_id)
             return
 
         if event_type == "best_bid_ask":
             token_id = str(event.get("asset_id") or "")
-            if not token_id:
+            if not token_id or token_id in self._unsubscribed_tokens:
                 return
             bid_c = _parse_price_cents(event.get("best_bid"))
             ask_c = _parse_price_cents(event.get("best_ask"))
+            if bid_c is None and ask_c is None:
+                return
             entry = self.books.setdefault(token_id, PolymarketTopOfBook(token_id=token_id))
             if bid_c is not None:
+                if entry.best_bid_cents != bid_c:
+                    entry.best_bid_size = 0.0
                 entry.best_bid_cents = bid_c
             if ask_c is not None:
+                if entry.best_ask_cents != ask_c:
+                    entry.best_ask_size = 0.0
                 entry.best_ask_cents = ask_c
             entry.updated_at = ts
+            self._bump_generation(token_id)
             return
 
         if event_type == "price_change":
@@ -200,27 +226,40 @@ class PolymarketFeed:
                     if not isinstance(change, dict):
                         continue
                     token_id = str(change.get("asset_id") or "")
-                    if not token_id:
+                    if not token_id or token_id in self._unsubscribed_tokens:
                         continue
                     bid_c = _parse_price_cents(change.get("best_bid"))
                     ask_c = _parse_price_cents(change.get("best_ask"))
                     if bid_c is None and ask_c is None:
                         continue
+                    side = str(change.get("side") or "").upper()
+                    change_price = _parse_price_cents(change.get("price"))
+                    change_size = _parse_size(change.get("size"))
                     entry = self.books.setdefault(token_id, PolymarketTopOfBook(token_id=token_id))
                     if bid_c is not None:
+                        if side == "BUY" and change_price == bid_c:
+                            entry.best_bid_size = change_size
+                        elif entry.best_bid_cents != bid_c:
+                            entry.best_bid_size = 0.0
                         entry.best_bid_cents = bid_c
                     if ask_c is not None:
+                        if side == "SELL" and change_price == ask_c:
+                            entry.best_ask_size = change_size
+                        elif entry.best_ask_cents != ask_c:
+                            entry.best_ask_size = 0.0
                         entry.best_ask_cents = ask_c
                     entry.updated_at = ts
+                    self._bump_generation(token_id)
             return
 
         if event_type == "last_trade_price":
             token_id = str(event.get("asset_id") or "")
             trade_c = _parse_price_cents(event.get("price"))
-            if token_id and trade_c is not None:
+            if token_id and token_id not in self._unsubscribed_tokens and trade_c is not None:
                 entry = self.books.setdefault(token_id, PolymarketTopOfBook(token_id=token_id))
                 entry.last_trade_cents = trade_c
-                entry.updated_at = ts
+                entry.last_trade_updated_at = ts
+                self._bump_generation(token_id)
 
     def process_message(
         self,
@@ -243,8 +282,9 @@ class PolymarketFeed:
 
     def fetch_rest_book(self, token_id: str, timeout: float = 10.0) -> Optional[PolymarketTopOfBook]:
         """Synchronously hydrates top-of-book from Polymarket REST /book endpoint."""
-        if not token_id:
+        if not token_id or token_id in self._unsubscribed_tokens:
             return None
+        start_gen = self._token_generations.get(token_id, 0)
         try:
             resp = requests.get(
                 f"{self.rest_url}/book",
@@ -257,6 +297,10 @@ class PolymarketFeed:
             data = resp.json()
             if not isinstance(data, dict):
                 return None
+            if token_id in self._unsubscribed_tokens:
+                return None
+            if self._token_generations.get(token_id, 0) != start_gen:
+                return self.books.get(token_id)
             bid_c, bid_sz = self._extract_best_level(data.get("bids"), is_bid=True)
             ask_c, ask_sz = self._extract_best_level(data.get("asks"), is_bid=False)
             last_trade = _parse_price_cents(data.get("last_trade_price"))
@@ -279,23 +323,67 @@ class PolymarketFeed:
         """Async wrapper around fetch_rest_book."""
         return await asyncio.to_thread(self.fetch_rest_book, token_id, timeout=timeout)
 
-    async def send_subscription(self, token_ids: Iterable[str]) -> None:
+    async def send_subscription(self, token_ids: Iterable[str], initial: bool = False) -> None:
         tokens = [t for t in token_ids if t]
         for t in tokens:
-            self.subscribed_tokens.add(t)
+            self.subscribe_token(t)
         if self.ws_connection is not None and self.is_connected and tokens:
-            await self.ws_connection.send(json.dumps({"assets_ids": tokens, "type": "market"}))
+            payload = (
+                {"assets_ids": tokens, "type": "market"}
+                if initial
+                else {"assets_ids": tokens, "operation": "subscribe"}
+            )
+            await self.ws_connection.send(json.dumps(payload))
+
+    @staticmethod
+    async def _close_ws_safely(ws: Any) -> None:
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._stop_requested = True
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            if self._stop_event is not None:
+                loop.call_soon_threadsafe(self._stop_event.set)
+            ws = self.ws_connection
+            if ws is not None:
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(self._close_ws_safely(ws)))
+
+    async def _heartbeat_loop(self, websocket: Any) -> None:
+        """Sends Polymarket CLOB market-channel application heartbeat ('PING' text every 10s)."""
+        while not self._stop_requested:
+            if self._stop_event is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(),
+                        timeout=self.HEARTBEAT_INTERVAL_SECONDS,
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(self.HEARTBEAT_INTERVAL_SECONDS)
+            if self._stop_requested:
+                break
+            await websocket.send("PING")
 
     async def connect(self) -> None:
         """Maintains a supervised read-only WebSocket connection with exponential backoff."""
         ssl_context = ssl.create_default_context(cafile=certifi.where())
         reconnect_delay = 1
         max_reconnect_delay = 60
+        self._loop = asyncio.get_running_loop()
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        if self._stop_requested:
+            self._stop_event.set()
 
         while not self._stop_requested:
+            connected_at: Optional[float] = None
+            heartbeat_task: Optional[asyncio.Task] = None
             try:
                 async with websockets.connect(
                     self.ws_url,
@@ -305,9 +393,10 @@ class PolymarketFeed:
                 ) as websocket:
                     self.ws_connection = websocket
                     self.is_connected = True
-                    reconnect_delay = 1
+                    connected_at = time.monotonic()
                     if self.subscribed_tokens:
-                        await self.send_subscription(self.subscribed_tokens)
+                        await self.send_subscription(self.subscribed_tokens, initial=True)
+                    heartbeat_task = asyncio.create_task(self._heartbeat_loop(websocket))
                     async for message in websocket:
                         if self._stop_requested:
                             break
@@ -317,9 +406,18 @@ class PolymarketFeed:
             except Exception as exc:
                 logger.warning(f"Polymarket CLOB WS disconnected: {exc}")
             finally:
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
                 self.is_connected = False
                 self.ws_connection = None
+                if connected_at is not None and (time.monotonic() - connected_at) >= self.MIN_STABLE_CONNECTION_SECONDS:
+                    reconnect_delay = 1
 
             if not self._stop_requested:
-                await asyncio.sleep(reconnect_delay)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=reconnect_delay)
+                    break
+                except asyncio.TimeoutError:
+                    pass
                 reconnect_delay = min(reconnect_delay * 2, max_reconnect_delay)

@@ -26,63 +26,114 @@ _MONTH_MAP = {
     "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
 }
 
-# Canonical Kalshi team abbreviation -> matching aliases in Polymarket outcomes/questions.
-TEAM_ALIASES: Dict[str, Tuple[str, ...]] = {
+# Canonical (league, Kalshi team abbreviation) -> matching aliases in Polymarket outcomes/questions.
+TEAM_ALIASES: Dict[Tuple[str, str], Tuple[str, ...]] = {
     # NFL
-    "ARI": ("cardinals", "arizona"),
-    "ATL": ("falcons", "atlanta"),
-    "BAL": ("ravens", "baltimore"),
-    "BUF": ("bills", "buffalo"),
-    "CAR": ("panthers", "carolina"),
-    "CHI": ("bears", "chicago"),
-    "CIN": ("bengals", "cincinnati"),
-    "CLE": ("browns", "cleveland"),
-    "DAL": ("cowboys", "dallas"),
-    "DEN": ("broncos", "denver"),
-    "DET": ("lions", "detroit"),
-    "GB": ("packers", "green bay"),
-    "HOU": ("texans", "houston"),
-    "IND": ("colts", "indianapolis"),
-    "JAC": ("jaguars", "jacksonville"),
-    "JAX": ("jaguars", "jacksonville"),
-    "KC": ("chiefs", "kansas city"),
-    "LA": ("rams", "los angeles rams"),
-    "LAC": ("chargers", "los angeles chargers"),
-    "LAR": ("rams", "los angeles rams"),
-    "LV": ("raiders", "las vegas"),
-    "MIA": ("dolphins", "miami"),
-    "MIN": ("vikings", "minnesota"),
-    "NE": ("patriots", "new england"),
-    "NO": ("saints", "new orleans"),
-    "NYG": ("giants", "new york giants"),
-    "NYJ": ("jets", "new york jets"),
-    "PHI": ("eagles", "philadelphia"),
-    "PIT": ("steelers", "pittsburgh"),
-    "SEA": ("seahawks", "seattle"),
-    "SF": ("49ers", "san francisco"),
-    "TB": ("buccaneers", "tampa bay"),
-    "TEN": ("titans", "tennessee"),
-    "WAS": ("commanders", "washington"),
+    ("nfl", "ARI"): ("cardinals", "arizona"),
+    ("nfl", "ATL"): ("falcons", "atlanta"),
+    ("nfl", "BAL"): ("ravens", "baltimore"),
+    ("nfl", "BUF"): ("bills", "buffalo"),
+    ("nfl", "CAR"): ("panthers", "carolina"),
+    ("nfl", "CHI"): ("bears", "chicago"),
+    ("nfl", "CIN"): ("bengals", "cincinnati"),
+    ("nfl", "CLE"): ("browns", "cleveland"),
+    ("nfl", "DAL"): ("cowboys", "dallas"),
+    ("nfl", "DEN"): ("broncos", "denver"),
+    ("nfl", "DET"): ("lions", "detroit"),
+    ("nfl", "GB"): ("packers", "green bay"),
+    ("nfl", "HOU"): ("texans", "houston"),
+    ("nfl", "IND"): ("colts", "indianapolis"),
+    ("nfl", "JAC"): ("jaguars", "jacksonville"),
+    ("nfl", "JAX"): ("jaguars", "jacksonville"),
+    ("nfl", "KC"): ("chiefs", "kansas city"),
+    ("nfl", "LA"): ("rams", "los angeles rams"),
+    ("nfl", "LAC"): ("chargers", "los angeles chargers"),
+    ("nfl", "LAR"): ("rams", "los angeles rams"),
+    ("nfl", "LV"): ("raiders", "las vegas"),
+    ("nfl", "MIA"): ("dolphins", "miami"),
+    ("nfl", "MIN"): ("vikings", "minnesota"),
+    ("nfl", "NE"): ("patriots", "new england"),
+    ("nfl", "NO"): ("saints", "new orleans"),
+    ("nfl", "NYG"): ("giants", "new york giants"),
+    ("nfl", "NYJ"): ("jets", "new york jets"),
+    ("nfl", "PHI"): ("eagles", "philadelphia"),
+    ("nfl", "PIT"): ("steelers", "pittsburgh"),
+    ("nfl", "SEA"): ("seahawks", "seattle"),
+    ("nfl", "SF"): ("49ers", "san francisco"),
+    ("nfl", "TB"): ("buccaneers", "tampa bay"),
+    ("nfl", "TEN"): ("titans", "tennessee"),
+    ("nfl", "WAS"): ("commanders", "washington"),
     # NBA
-    "BKN": ("nets", "brooklyn"),
-    "BOS": ("celtics", "boston"),
-    "CHA": ("hornets", "charlotte"),
-    "GSW": ("warriors", "golden state"),
-    "GS": ("warriors", "golden state"),
-    "LAL": ("lakers", "los angeles lakers"),
-    "MEM": ("grizzlies", "memphis"),
-    "MIL": ("bucks", "milwaukee"),
-    "NOP": ("pelicans", "new orleans"),
-    "NYK": ("knicks", "new york knicks"),
-    "OKC": ("thunder", "oklahoma city"),
-    "ORL": ("magic", "orlando"),
-    "PHX": ("suns", "phoenix"),
-    "POR": ("trail blazers", "blazers", "portland"),
-    "SAC": ("kings", "sacramento"),
-    "SAS": ("spurs", "san antonio"),
-    "SA": ("spurs", "san antonio"),
-    "TOR": ("raptors", "toronto"),
-    "UTA": ("jazz", "utah"),
+    ("nba", "ATL"): ("hawks", "atlanta"),
+    ("nba", "BKN"): ("nets", "brooklyn"),
+    ("nba", "BRK"): ("nets", "brooklyn"),
+    ("nba", "BOS"): ("celtics", "boston"),
+    ("nba", "CHA"): ("hornets", "charlotte"),
+    ("nba", "CHI"): ("bulls", "chicago"),
+    ("nba", "CLE"): ("cavaliers", "cavs", "cleveland"),
+    ("nba", "DAL"): ("mavericks", "mavs", "dallas"),
+    ("nba", "DEN"): ("nuggets", "denver"),
+    ("nba", "DET"): ("pistons", "detroit"),
+    ("nba", "GSW"): ("warriors", "golden state"),
+    ("nba", "GS"): ("warriors", "golden state"),
+    ("nba", "HOU"): ("rockets", "houston"),
+    ("nba", "IND"): ("pacers", "indiana"),
+    ("nba", "LAC"): ("clippers", "los angeles clippers", "la clippers"),
+    ("nba", "LAL"): ("lakers", "los angeles lakers", "la lakers"),
+    ("nba", "MEM"): ("grizzlies", "memphis"),
+    ("nba", "MIA"): ("heat", "miami"),
+    ("nba", "MIL"): ("bucks", "milwaukee"),
+    ("nba", "MIN"): ("timberwolves", "wolves", "minnesota"),
+    ("nba", "NOP"): ("pelicans", "new orleans"),
+    ("nba", "NO"): ("pelicans", "new orleans"),
+    ("nba", "NYK"): ("knicks", "new york knicks"),
+    ("nba", "OKC"): ("thunder", "oklahoma city"),
+    ("nba", "ORL"): ("magic", "orlando"),
+    ("nba", "PHI"): ("76ers", "sixers", "philadelphia"),
+    ("nba", "PHX"): ("suns", "phoenix"),
+    ("nba", "PHO"): ("suns", "phoenix"),
+    ("nba", "POR"): ("trail blazers", "blazers", "portland"),
+    ("nba", "SAC"): ("kings", "sacramento"),
+    ("nba", "SAS"): ("spurs", "san antonio"),
+    ("nba", "SA"): ("spurs", "san antonio"),
+    ("nba", "TOR"): ("raptors", "toronto"),
+    ("nba", "UTA"): ("jazz", "utah"),
+    ("nba", "WAS"): ("wizards", "washington"),
+    # MLB
+    ("mlb", "ARI"): ("diamondbacks", "d-backs", "arizona"),
+    ("mlb", "AZ"): ("diamondbacks", "d-backs", "arizona"),
+    ("mlb", "ATL"): ("braves", "atlanta"),
+    ("mlb", "BAL"): ("orioles", "baltimore"),
+    ("mlb", "BOS"): ("red sox", "boston"),
+    ("mlb", "CHC"): ("cubs", "chicago cubs"),
+    ("mlb", "CWS"): ("white sox", "chicago white sox"),
+    ("mlb", "CHW"): ("white sox", "chicago white sox"),
+    ("mlb", "CIN"): ("reds", "cincinnati"),
+    ("mlb", "CLE"): ("guardians", "cleveland"),
+    ("mlb", "COL"): ("rockies", "colorado"),
+    ("mlb", "DET"): ("tigers", "detroit"),
+    ("mlb", "HOU"): ("astros", "houston"),
+    ("mlb", "KC"): ("royals", "kansas city"),
+    ("mlb", "LAA"): ("angels", "los angeles angels", "la angels"),
+    ("mlb", "LAD"): ("dodgers", "los angeles dodgers", "la dodgers"),
+    ("mlb", "MIA"): ("marlins", "miami"),
+    ("mlb", "MIL"): ("brewers", "milwaukee"),
+    ("mlb", "MIN"): ("twins", "minnesota"),
+    ("mlb", "NYM"): ("mets", "new york mets"),
+    ("mlb", "NYY"): ("yankees", "new york yankees"),
+    ("mlb", "ATH"): ("athletics", "a's", "sacramento", "oakland"),
+    ("mlb", "OAK"): ("athletics", "a's", "oakland"),
+    ("mlb", "PHI"): ("phillies", "philadelphia"),
+    ("mlb", "PIT"): ("pirates", "pittsburgh"),
+    ("mlb", "SD"): ("padres", "san diego"),
+    ("mlb", "SEA"): ("mariners", "seattle"),
+    ("mlb", "SF"): ("giants", "san francisco"),
+    ("mlb", "STL"): ("cardinals", "st. louis", "st louis"),
+    ("mlb", "TB"): ("rays", "tampa bay"),
+    ("mlb", "TEX"): ("rangers", "texas"),
+    ("mlb", "TOR"): ("blue jays", "toronto"),
+    ("mlb", "WAS"): ("nationals", "washington"),
+    ("mlb", "WSH"): ("nationals", "washington"),
 }
 
 _LEAGUE_PREFIXES = {
@@ -199,12 +250,21 @@ def parse_kalshi_sports_ticker(ticker: str) -> Optional[KalshiSportsTicker]:
     )
 
 
-def _outcome_matches_team(outcome: str, team_code: str) -> bool:
+def _outcome_matches_team(outcome: str, team_code: str, league: Optional[str] = None) -> bool:
     """Checks whether a Polymarket outcome string matches a Kalshi team code."""
     norm = outcome.strip().lower()
     if not norm:
         return False
-    aliases = TEAM_ALIASES.get(team_code.upper(), ())
+    code_upper = team_code.upper()
+    if league is not None:
+        aliases = TEAM_ALIASES.get((league.lower(), code_upper), ())
+    else:
+        aliases = tuple(
+            alias
+            for (lg, code), vals in TEAM_ALIASES.items()
+            if code == code_upper
+            for alias in vals
+        )
     for alias in aliases:
         if re.search(rf"\b{re.escape(alias)}\b", norm):
             return True
@@ -221,9 +281,10 @@ def match_kalshi_to_polymarket(
     and unambiguous matching of both teams to prevent YES/NO outcome inversion.
     """
     parsed = parse_kalshi_sports_ticker(kalshi_ticker)
-    if parsed is None or not parsed.opposing_team_code:
+    if parsed is None or not parsed.opposing_team_code or parsed.game_date is None:
         return None
 
+    candidates: List[PolymarketMatch] = []
     for market in markets:
         if not isinstance(market, dict):
             continue
@@ -245,35 +306,44 @@ def match_kalshi_to_polymarket(
         if {o.strip().lower() for o in outcomes} == {"yes", "no"}:
             continue
 
-        target_hits = [i for i, o in enumerate(outcomes) if _outcome_matches_team(o, parsed.target_team_code)]
-        opp_hits = [i for i, o in enumerate(outcomes) if _outcome_matches_team(o, parsed.opposing_team_code)]
+        target_hits = [
+            i for i, o in enumerate(outcomes)
+            if _outcome_matches_team(o, parsed.target_team_code, league=parsed.league)
+        ]
+        opp_hits = [
+            i for i, o in enumerate(outcomes)
+            if _outcome_matches_team(o, parsed.opposing_team_code, league=parsed.league)
+        ]
         if len(target_hits) != 1 or len(opp_hits) != 1 or target_hits[0] == opp_hits[0]:
             continue
 
         game_start = _parse_iso_datetime(market.get("gameStartTime"))
         end_date = _parse_iso_datetime(market.get("endDate"))
         ref_dt = game_start or end_date
-        if parsed.game_date is not None and ref_dt is not None:
-            if abs((ref_dt.date() - parsed.game_date).days) > 1:
-                continue
+        if ref_dt is None or abs((ref_dt.date() - parsed.game_date).days) > 1:
+            continue
 
         target_idx = target_hits[0]
         opp_idx = opp_hits[0]
-        return PolymarketMatch(
-            kalshi_ticker=parsed.ticker,
-            condition_id=str(market.get("conditionId") or ""),
-            question=str(market.get("question") or ""),
-            slug=slug,
-            target_outcome=outcomes[target_idx],
-            opposing_outcome=outcomes[opp_idx],
-            target_token_id=token_ids[target_idx],
-            opposing_token_id=token_ids[opp_idx],
-            game_start_time=game_start,
-            end_date=end_date,
-            sports_market_type=str(sports_type) if sports_type is not None else None,
+        candidates.append(
+            PolymarketMatch(
+                kalshi_ticker=parsed.ticker,
+                condition_id=str(market.get("conditionId") or ""),
+                question=str(market.get("question") or ""),
+                slug=slug,
+                target_outcome=outcomes[target_idx],
+                opposing_outcome=outcomes[opp_idx],
+                target_token_id=token_ids[target_idx],
+                opposing_token_id=token_ids[opp_idx],
+                game_start_time=game_start,
+                end_date=end_date,
+                sports_market_type=str(sports_type) if sports_type is not None else None,
+            )
         )
 
-    return None
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
 
 
 def _fetch_league_tag_id(league: str, timeout: float = 10.0) -> Optional[int]:

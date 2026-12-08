@@ -4,9 +4,10 @@ Unit tests for Stage 1 Polymarket read-only integration:
 2. Read-only CLOB WebSocket / REST top-of-book feed & freshness tracking
 """
 
+import asyncio
 import datetime
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -197,3 +198,303 @@ def test_polymarket_feed_rest_book_hydration():
     assert tob.best_ask_cents == 65.0
     assert tob.mid_cents == 63.0
     assert tob.last_trade_cents == 63.0
+
+
+def test_unsubscribe_blocks_queued_ws_events_until_resubscribed():
+    feed = PolymarketFeed()
+    feed.subscribe_token("tok-1")
+    feed.process_message(
+        {
+            "event_type": "best_bid_ask",
+            "asset_id": "tok-1",
+            "best_bid": "0.45",
+            "best_ask": "0.55",
+        },
+        now=100.0,
+    )
+    assert feed.get_top_of_book("tok-1") is not None
+
+    feed.unsubscribe_token("tok-1")
+    assert feed.get_top_of_book("tok-1") is None
+
+    # Queued WS events for unsubscribed token must not recreate book entry
+    feed.process_message(
+        {
+            "event_type": "best_bid_ask",
+            "asset_id": "tok-1",
+            "best_bid": "0.46",
+            "best_ask": "0.54",
+        },
+        now=101.0,
+    )
+    assert feed.get_top_of_book("tok-1") is None
+
+    # Resubscribing re-enables updates
+    feed.subscribe_token("tok-1")
+    feed.process_message(
+        {
+            "event_type": "best_bid_ask",
+            "asset_id": "tok-1",
+            "best_bid": "0.47",
+            "best_ask": "0.53",
+        },
+        now=102.0,
+    )
+    assert feed.get_top_of_book("tok-1") is not None
+    assert feed.get_top_of_book("tok-1").best_bid_cents == 47.0
+
+
+def test_invalid_best_bid_ask_and_last_trade_do_not_refresh_quote_age():
+    feed = PolymarketFeed()
+    feed.subscribe_token("tok-1")
+    feed.process_message(
+        {
+            "event_type": "best_bid_ask",
+            "asset_id": "tok-1",
+            "best_bid": "0.45",
+            "best_ask": "0.55",
+        },
+        now=100.0,
+    )
+
+    # Invalid best_bid_ask and last_trade_price at t=105 must not refresh quote freshness
+    feed.process_message({"event_type": "best_bid_ask", "asset_id": "tok-1", "best_bid": "nan"}, now=105.0)
+    feed.process_message({"event_type": "last_trade_price", "asset_id": "tok-1", "price": "0.50"}, now=105.5)
+
+    assert feed.is_fresh("tok-1", max_age_seconds=3.0, now=106.0) is False
+    assert feed.get_top_of_book("tok-1").last_trade_cents == 50.0
+
+
+def test_price_change_updates_or_invalidates_depth_for_microprice():
+    feed = PolymarketFeed()
+    feed.subscribe_token("tok-1")
+    feed.process_message(
+        {
+            "event_type": "book",
+            "asset_id": "tok-1",
+            "bids": [{"price": "0.40", "size": "100"}],
+            "asks": [{"price": "0.50", "size": "10"}],
+        },
+        now=100.0,
+    )
+    # Price changes to 0.44 with explicit BUY size=20
+    feed.process_message(
+        {
+            "event_type": "price_change",
+            "price_changes": [
+                {
+                    "asset_id": "tok-1",
+                    "side": "BUY",
+                    "price": "0.44",
+                    "size": "20",
+                    "best_bid": "0.44",
+                    "best_ask": "0.50",
+                }
+            ],
+        },
+        now=101.0,
+    )
+    tob = feed.get_top_of_book("tok-1")
+    assert tob.best_bid_cents == 44.0
+    assert tob.best_bid_size == 20.0
+
+    # Price changes to 0.46 without matching depth -> resets stale size to 0.0
+    feed.process_message(
+        {
+            "event_type": "price_change",
+            "price_changes": [{"asset_id": "tok-1", "best_bid": "0.46", "best_ask": "0.52"}],
+        },
+        now=102.0,
+    )
+    tob = feed.get_top_of_book("tok-1")
+    assert tob.best_bid_size == 0.0
+    assert tob.best_ask_size == 0.0
+    assert tob.microprice_cents == tob.mid_cents == 49.0
+
+
+def test_rest_hydration_does_not_overwrite_newer_ws_book():
+    feed = PolymarketFeed()
+    feed.subscribe_token("tok-race")
+
+    def fake_get(*args, **kwargs):
+        # Simulate newer WS book arriving while REST request is in flight
+        feed.process_message(
+            {
+                "event_type": "book",
+                "asset_id": "tok-race",
+                "bids": [{"price": "0.45", "size": "10"}],
+                "asks": [{"price": "0.55", "size": "10"}],
+            },
+            now=200.0,
+        )
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "bids": [{"price": "0.40", "size": "5"}],
+            "asks": [{"price": "0.60", "size": "5"}],
+        }
+        return resp
+
+    with patch("data.polymarket_feed.requests.get", side_effect=fake_get):
+        tob = feed.fetch_rest_book("tok-race")
+
+    assert tob is not None
+    assert tob.best_bid_cents == 45.0
+    assert feed.get_top_of_book("tok-race").best_bid_cents == 45.0
+
+
+def test_send_subscription_initial_vs_incremental():
+    async def _run():
+        feed = PolymarketFeed()
+        ws = MagicMock()
+        ws.send = AsyncMock()
+        feed.ws_connection = ws
+        feed.is_connected = True
+
+        await feed.send_subscription(["tok-init"], initial=True)
+        await feed.send_subscription(["tok-add"])
+
+        assert json.loads(ws.send.call_args_list[0].args[0]) == {"assets_ids": ["tok-init"], "type": "market"}
+        assert json.loads(ws.send.call_args_list[1].args[0]) == {"assets_ids": ["tok-add"], "operation": "subscribe"}
+
+    asyncio.run(_run())
+
+
+def test_connect_sends_heartbeat_and_stops_cleanly():
+    async def _run():
+        feed = PolymarketFeed()
+        feed.HEARTBEAT_INTERVAL_SECONDS = 0.01
+        feed.subscribe_token("tok-hb")
+
+        sent = []
+        closed = False
+
+        class FakeWS:
+            async def send(self, msg):
+                sent.append(msg)
+
+            async def close(self):
+                nonlocal closed
+                closed = True
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                while not closed:
+                    await asyncio.sleep(0.005)
+                raise StopAsyncIteration
+
+        class FakeConnect:
+            def __init__(self, *args, **kwargs):
+                self.ws = FakeWS()
+
+            async def __aenter__(self):
+                return self.ws
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        with patch("data.polymarket_feed.websockets.connect", return_value=FakeConnect()):
+            task = asyncio.create_task(feed.connect())
+            await asyncio.sleep(0.04)
+            feed.stop()
+            await asyncio.wait_for(task, timeout=1.0)
+
+        assert json.loads(sent[0]) == {"assets_ids": ["tok-hb"], "type": "market"}
+        assert "PING" in sent
+
+    asyncio.run(_run())
+
+
+def test_league_specific_aliases_and_date_and_ambiguity_guards():
+    # NBA WAS -> Wizards (not NFL Commanders)
+    nba_match = match_kalshi_to_polymarket(
+        "KXNBAGAME-26DEC12CHAWAS-WAS",
+        [
+            {
+                "conditionId": "0xnba-was",
+                "question": "Hornets vs. Wizards",
+                "slug": "nba-cha-was-2026-12-12",
+                "outcomes": '["Charlotte Hornets", "Washington Wizards"]',
+                "clobTokenIds": '["tok-cha", "tok-was"]',
+                "sportsMarketType": "moneyline",
+                "gameStartTime": "2026-12-13 00:00:00+00",
+                "active": True,
+                "closed": False,
+            }
+        ],
+    )
+    assert nba_match is not None
+    assert nba_match.target_token_id == "tok-was"
+
+    # MLB NYY vs BOS
+    mlb_match = match_kalshi_to_polymarket(
+        "KXMLBGAME-26JUL04NYYBOS-NYY",
+        [
+            {
+                "conditionId": "0xmlb-nyy",
+                "question": "Yankees vs. Red Sox",
+                "slug": "mlb-nyy-bos-2026-07-04",
+                "outcomes": '["New York Yankees", "Boston Red Sox"]',
+                "clobTokenIds": '["tok-nyy", "tok-bos"]',
+                "sportsMarketType": "moneyline",
+                "gameStartTime": "2026-07-04 18:05:00+00",
+                "active": True,
+                "closed": False,
+            }
+        ],
+    )
+    assert mlb_match is not None
+    assert mlb_match.target_token_id == "tok-nyy"
+
+    # Missing gameStartTime & endDate -> rejected
+    assert (
+        match_kalshi_to_polymarket(
+            "KXNBAGAME-26DEC12CHAWAS-WAS",
+            [
+                {
+                    "conditionId": "0xnodate",
+                    "question": "Hornets vs. Wizards",
+                    "slug": "nba-cha-was",
+                    "outcomes": '["Charlotte Hornets", "Washington Wizards"]',
+                    "clobTokenIds": '["tok-cha", "tok-was"]',
+                    "sportsMarketType": "moneyline",
+                    "active": True,
+                    "closed": False,
+                }
+            ],
+        )
+        is None
+    )
+
+    # Ambiguous back-to-back games within +-1 day -> rejected
+    assert (
+        match_kalshi_to_polymarket(
+            "KXNBAGAME-26NOV29PHXUTA-PHX",
+            [
+                {
+                    "conditionId": "0xgame1",
+                    "question": "Suns vs. Jazz",
+                    "slug": "nba-phx-uta-2026-11-28",
+                    "outcomes": '["Phoenix Suns", "Utah Jazz"]',
+                    "clobTokenIds": '["tok-1a", "tok-1b"]',
+                    "sportsMarketType": "moneyline",
+                    "gameStartTime": "2026-11-28 20:00:00+00",
+                    "active": True,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "0xgame2",
+                    "question": "Suns vs. Jazz",
+                    "slug": "nba-phx-uta-2026-11-29",
+                    "outcomes": '["Phoenix Suns", "Utah Jazz"]',
+                    "clobTokenIds": '["tok-2a", "tok-2b"]',
+                    "sportsMarketType": "moneyline",
+                    "gameStartTime": "2026-11-29 20:00:00+00",
+                    "active": True,
+                    "closed": False,
+                },
+            ],
+        )
+        is None
+    )
