@@ -21,8 +21,10 @@ from data.orderbook_manager import OrderbookManager
 from data.inventory_manager import InventoryManager
 from data.fill_store import FillStore
 from data.fill_sync import FillSync
+from data.polymarket_feed import PolymarketFeed
 from execution.order_manager import OrderManager
 from utils.alerting import send_alert
+from utils.polymarket_discovery import PolymarketMatch, discover_polymarket_match
 from utils.market_discovery import (
     check_market_status_async,
     discover_active_market_async,
@@ -84,6 +86,12 @@ from config import (
     INVENTORY_TAPER_ENABLED,
     INVENTORY_TAPER_WINDOW_SECONDS,
     PASSIVE_MAKER_CLAMP_ENABLED,
+    POLYMARKET_ANCHOR_ENABLED,
+    POLYMARKET_ANCHOR_SHADOW_MODE,
+    POLYMARKET_ANCHOR_WEIGHT,
+    POLYMARKET_MAX_AGE_SECONDS,
+    POLYMARKET_MAX_SPREAD_CENTS,
+    POLYMARKET_MAX_DIVERGENCE_CENTS,
 )
 from strategy.dynamic_spread import (
     RollingVolatilityEstimator,
@@ -91,6 +99,7 @@ from strategy.dynamic_spread import (
     calculate_fee_cents,
     calculate_spread_floor_cents,
 )
+from strategy.fair_value import FairValueEstimate, compute_blended_fair_value
 
 logger = logging.getLogger("MarketMaker")
 logger.setLevel(logging.INFO)
@@ -154,6 +163,12 @@ class AvellanedaStoikovBot:
         inventory_taper_enabled: Optional[bool] = None,
         inventory_taper_window_seconds: Optional[int] = None,
         passive_maker_clamp_enabled: Optional[bool] = None,
+        polymarket_anchor_enabled: Optional[bool] = None,
+        polymarket_anchor_shadow_mode: Optional[bool] = None,
+        polymarket_anchor_weight: Optional[float] = None,
+        polymarket_max_age_seconds: Optional[float] = None,
+        polymarket_max_spread_cents: Optional[float] = None,
+        polymarket_max_divergence_cents: Optional[float] = None,
     ):
         self.ticker = ticker
         self.gamma = gamma if gamma is not None else RISK_GAMMA
@@ -325,6 +340,39 @@ class AvellanedaStoikovBot:
             if passive_maker_clamp_enabled is not None
             else PASSIVE_MAKER_CLAMP_ENABLED
         )
+        self.polymarket_anchor_enabled = (
+            bool(polymarket_anchor_enabled)
+            if polymarket_anchor_enabled is not None
+            else POLYMARKET_ANCHOR_ENABLED
+        )
+        self.polymarket_anchor_shadow_mode = (
+            bool(polymarket_anchor_shadow_mode)
+            if polymarket_anchor_shadow_mode is not None
+            else POLYMARKET_ANCHOR_SHADOW_MODE
+        )
+        self.polymarket_anchor_weight = max(
+            0.0,
+            min(1.0, float(polymarket_anchor_weight) if polymarket_anchor_weight is not None else POLYMARKET_ANCHOR_WEIGHT),
+        )
+        self.polymarket_max_age_seconds = (
+            max(0.1, float(polymarket_max_age_seconds))
+            if polymarket_max_age_seconds is not None
+            else POLYMARKET_MAX_AGE_SECONDS
+        )
+        self.polymarket_max_spread_cents = (
+            max(0.1, float(polymarket_max_spread_cents))
+            if polymarket_max_spread_cents is not None
+            else POLYMARKET_MAX_SPREAD_CENTS
+        )
+        self.polymarket_max_divergence_cents = (
+            max(0.0, float(polymarket_max_divergence_cents))
+            if polymarket_max_divergence_cents is not None
+            else POLYMARKET_MAX_DIVERGENCE_CENTS
+        )
+        self.polymarket_feed: Optional[PolymarketFeed] = None
+        self.polymarket_match: Optional[PolymarketMatch] = None
+        self._polymarket_task: Optional[asyncio.Task] = None
+        self._last_hybrid_anchor_log: float = 0.0
         self._market_close_time: Optional[datetime.datetime] = None
         self._in_expiration_blackout: bool = False
         self._pause_accumulating_side: bool = False
@@ -1233,6 +1281,7 @@ class AvellanedaStoikovBot:
         # 3b. Launch the periodic reconciliation background task
         self._sync_task = asyncio.create_task(self.inv_manager._sync_loop())
         self._background_tasks.add(self._sync_task)
+        await self._init_polymarket_anchor()
         self._sync_task.add_done_callback(self._background_tasks.discard)
         
         await self.ob_manager.subscribe([self.ticker])
@@ -1971,7 +2020,8 @@ class AvellanedaStoikovBot:
             elif normalized_q < 0 and drift > 0:
                 adverse_drift_shift = -abs(drift) * 0.5
 
-        reservation_price = mid_price - (normalized_q * effective_gamma) - adverse_drift_shift
+        effective_mid, _ = self._compute_effective_mid(mid_price, now)
+        reservation_price = effective_mid - (normalized_q * effective_gamma) - adverse_drift_shift
 
         # 5. Determine Quoting Spread (Dynamic Volatility & Fee-Aware Spread vs. Static Fallback)
         if self.dynamic_spread_enabled:
@@ -3065,6 +3115,7 @@ class AvellanedaStoikovBot:
                 return False
 
         # 3. Update target ticker and reset state trackers
+        await self._stop_polymarket_anchor()
         self.ticker = new_ticker
         self.exchange_index = new_exchange_index
         self._consecutive_hedge_failures = 0
@@ -3092,6 +3143,7 @@ class AvellanedaStoikovBot:
         # 4. Ensure collateral on new shard and refresh metadata before quoting commences
         await self.ensure_shard_collateral()
         await self._refresh_market_metadata()
+        await self._init_polymarket_anchor()
 
         logger.info(f"Market rotation complete. Now trading {new_ticker} on Shard {self.exchange_index}.")
         await send_alert(f"Market Rotated: Switched target from {old_ticker} to active market {new_ticker}.")
@@ -3225,6 +3277,7 @@ class AvellanedaStoikovBot:
         try:
             clean = await self._stop_before_ingestion_close(feed_healthy)
         finally:
+            await self._stop_polymarket_anchor()
             if not clean:
                 self._ingestion_failed = True
             tasks = [task for task in self._background_tasks if not task.done()]
@@ -3443,6 +3496,77 @@ class AvellanedaStoikovBot:
         return (quotes_cancelled and not self._ingestion_failed
                 and self.inv_manager._fill_failure is None
                 and self.ws_client.__dict__.get("_ingestion_failure") is None)
+
+    async def _init_polymarket_anchor(self) -> None:
+        """Discovers a matching Polymarket CLOB market and starts the isolated read-only feed."""
+        if not self.polymarket_anchor_enabled:
+            return
+        try:
+            match = await asyncio.to_thread(discover_polymarket_match, self.ticker)
+            if match is None:
+                logger.info(f"[HYBRID ANCHOR] No Polymarket match found for {self.ticker}; using pure Kalshi A-S.")
+                return
+            feed = PolymarketFeed()
+            feed.subscribe_token(match.target_token_id)
+            await feed.fetch_rest_book_async(match.target_token_id)
+            self.polymarket_match = match
+            self.polymarket_feed = feed
+            self._polymarket_task = asyncio.create_task(feed.connect())
+            self._background_tasks.add(self._polymarket_task)
+            logger.info(
+                f"[HYBRID ANCHOR] Attached Polymarket feed for {self.ticker}: "
+                f"token={match.target_token_id} ({match.target_outcome}), "
+                f"shadow_mode={self.polymarket_anchor_shadow_mode}"
+            )
+        except Exception as exc:
+            logger.warning(f"[HYBRID ANCHOR] Failed to attach Polymarket anchor for {self.ticker}: {exc}")
+
+    async def _stop_polymarket_anchor(self) -> None:
+        """Cleanly stops and detaches any active Polymarket read-only feed."""
+        if self.polymarket_feed is not None:
+            try:
+                self.polymarket_feed.stop()
+            except Exception as exc:
+                logger.debug(f"[HYBRID ANCHOR] Error stopping Polymarket feed: {exc}")
+        if self._polymarket_task is not None:
+            self._background_tasks.discard(self._polymarket_task)
+            if not self._polymarket_task.done():
+                self._polymarket_task.cancel()
+            await asyncio.gather(self._polymarket_task, return_exceptions=True)
+        self._polymarket_task = None
+        self.polymarket_feed = None
+        self.polymarket_match = None
+
+    def _compute_effective_mid(
+        self,
+        kalshi_mid_cents: float,
+        now: Optional[float] = None,
+    ) -> tuple[float, Optional[FairValueEstimate]]:
+        """Computes the effective fair-value mid (blended or shadow-logged pure Kalshi)."""
+        if not self.polymarket_anchor_enabled or self.polymarket_feed is None or self.polymarket_match is None:
+            return kalshi_mid_cents, None
+
+        poly_book = self.polymarket_feed.get_top_of_book(self.polymarket_match.target_token_id)
+        fv = compute_blended_fair_value(
+            kalshi_mid_cents=kalshi_mid_cents,
+            polymarket_book=poly_book,
+            base_weight=self.polymarket_anchor_weight,
+            max_age_seconds=self.polymarket_max_age_seconds,
+            max_spread_cents=self.polymarket_max_spread_cents,
+            max_divergence_cents=self.polymarket_max_divergence_cents,
+        )
+        log_now = time.time() if now is None else now
+        if (log_now - self._last_hybrid_anchor_log) >= 5.0:
+            self._last_hybrid_anchor_log = log_now
+            poly_str = f"{fv.anchor_price_cents:.2f}c" if fv.anchor_price_cents is not None else "None"
+            logger.info(
+                f"[HYBRID ANCHOR] KalshiMid={fv.kalshi_mid_cents:.2f}c | PolyAnchor={poly_str} | "
+                f"BlendedFair={fv.fair_value_cents:.2f}c | Weight={fv.effective_weight:.3f} | "
+                f"Shadow={self.polymarket_anchor_shadow_mode} | Reason={fv.reason}"
+            )
+        if not self.polymarket_anchor_shadow_mode and fv.effective_weight > 0.0:
+            return fv.fair_value_cents, fv
+        return kalshi_mid_cents, fv
 
 
 # Backward-compatible alias

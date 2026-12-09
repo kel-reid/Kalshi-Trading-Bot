@@ -224,6 +224,15 @@ PRICE_VELOCITY_QUIESCE_SECONDS = _get_float_env("PRICE_VELOCITY_QUIESCE_SECONDS"
 SLATE_REEVALUATION_INTERVAL_SECONDS = _get_int_env("SLATE_REEVALUATION_INTERVAL_SECONDS", 1800)
 MIN_MARKET_DWELL_SECONDS = _get_int_env("MIN_MARKET_DWELL_SECONDS", 1800, allow_zero=True)
 
+# Hybrid Polymarket External Fair-Value Anchor (Stage 2)
+# Disabled by default; when enabled, defaults to shadow-only logging until SHADOW_MODE=false.
+POLYMARKET_ANCHOR_ENABLED = os.getenv("POLYMARKET_ANCHOR_ENABLED", "false").lower() in ("true", "1", "yes")
+POLYMARKET_ANCHOR_SHADOW_MODE = os.getenv("POLYMARKET_ANCHOR_SHADOW_MODE", "true").lower() in ("true", "1", "yes")
+POLYMARKET_ANCHOR_WEIGHT = min(1.0, _get_float_env("POLYMARKET_ANCHOR_WEIGHT", 0.35, allow_zero=True))
+POLYMARKET_MAX_AGE_SECONDS = _get_float_env("POLYMARKET_MAX_AGE_SECONDS", 3.0)
+POLYMARKET_MAX_SPREAD_CENTS = _get_float_env("POLYMARKET_MAX_SPREAD_CENTS", 6.0)
+POLYMARKET_MAX_DIVERGENCE_CENTS = _get_float_env("POLYMARKET_MAX_DIVERGENCE_CENTS", 15.0, allow_zero=True)
+
 # Database Configurations (PostgreSQL)
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
