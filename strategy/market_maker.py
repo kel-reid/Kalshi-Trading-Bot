@@ -3116,6 +3116,15 @@ class AvellanedaStoikovBot:
 
         # 3. Update target ticker and reset state trackers
         await self._stop_polymarket_anchor()
+        positions = await self._verified_ticker_positions(old_ticker)
+        if (positions is None or any(value != 0 for value in positions.values())
+                or self.inv_manager._fill_count != verified_fill_count
+                or self.inv_manager.get_position(old_ticker) != 0):
+            await self.ob_manager.unsubscribe([new_ticker])
+            await self.ob_manager.subscribe([old_ticker])
+            await self._init_polymarket_anchor()
+            logger.error(f"Aborting rotation: fill or unconfirmed position during anchor teardown for {old_ticker}.")
+            return False
         self.ticker = new_ticker
         self.exchange_index = new_exchange_index
         self._consecutive_hedge_failures = 0

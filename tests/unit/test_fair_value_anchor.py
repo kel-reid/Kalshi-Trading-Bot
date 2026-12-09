@@ -198,3 +198,43 @@ def test_market_maker_polymarket_init_error_isolated_and_stop_clean():
             mock_feed.stop.assert_called_once()
 
     asyncio.run(_run())
+
+
+def test_rotate_market_aborts_and_restores_anchor_if_fill_during_teardown():
+    async def _run():
+        bot = AvellanedaStoikovBot(
+            ticker="KXNBAGAME-26NOV29PHXUTA-PHX",
+            gamma=1.0,
+            min_spread=6,
+            order_size=1,
+            polymarket_anchor_enabled=True,
+            auto_sweep_reverse_enabled=False,
+        )
+        bot._cancel_all_quotes = AsyncMock(return_value=True)
+        bot.om.reconcile_resting_orders = AsyncMock(return_value=[])
+        bot.om.record_pnl_snapshot_async = AsyncMock()
+        bot._verified_ticker_positions = AsyncMock(return_value={0: 0})
+        bot.ensure_shard_collateral = AsyncMock(return_value=True)
+        bot._refresh_market_metadata = AsyncMock()
+        bot.ob_manager.subscribe = AsyncMock()
+        bot.ob_manager.unsubscribe = AsyncMock()
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+        bot.inv_manager._fill_count = 10
+
+        async def _stop_and_inject_fill():
+            # Simulate a delayed fill arriving while anchor teardown yields
+            bot.inv_manager._fill_count = 11
+
+        bot._stop_polymarket_anchor = AsyncMock(side_effect=_stop_and_inject_fill)
+        bot._init_polymarket_anchor = AsyncMock()
+
+        with patch("strategy.market_maker.get_market_exchange_index", return_value=0):
+            rotated = await bot.rotate_market("KXNBAGAME-26NOV29LALBOS-LAL")
+
+        assert rotated is False
+        assert bot.ticker == "KXNBAGAME-26NOV29PHXUTA-PHX"
+        bot.ob_manager.unsubscribe.assert_any_await(["KXNBAGAME-26NOV29LALBOS-LAL"])
+        bot.ob_manager.subscribe.assert_any_await(["KXNBAGAME-26NOV29PHXUTA-PHX"])
+        bot._init_polymarket_anchor.assert_awaited_once()
+
+    asyncio.run(_run())
