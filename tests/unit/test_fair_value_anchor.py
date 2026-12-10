@@ -3,6 +3,7 @@ Unit tests for Stage 2 Hybrid Fair-Value Blending & MarketMaker Anchor Integrati
 """
 
 import asyncio
+import math
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,6 +11,15 @@ import pytest
 from data.polymarket_feed import PolymarketFeed, PolymarketTopOfBook
 from strategy.fair_value import compute_blended_fair_value
 from strategy.market_maker import AvellanedaStoikovBot
+from utils.metrics import (
+    HYBRID_ANCHOR_CANDIDATE_WEIGHT,
+    HYBRID_ANCHOR_STATES_TOTAL,
+    HYBRID_ANCHOR_WEIGHT,
+    HYBRID_FAIR_VALUE_CENTS,
+    KALSHI_MID_PRICE_CENTS,
+    POLYMARKET_ANCHOR_DIVERGENCE_CENTS,
+    POLYMARKET_ANCHOR_PRICE_CENTS,
+)
 from utils.polymarket_discovery import PolymarketMatch
 
 
@@ -137,17 +147,43 @@ def test_market_maker_shadow_vs_active_anchor():
         sports_market_type="moneyline",
     )
 
-    # Shadow mode keeps pure Kalshi mid
+    # Shadow mode keeps pure Kalshi mid and exports applied weight = 0.0
+    ticker = bot_shadow.ticker
     eff_mid, fv = bot_shadow._compute_effective_mid(50.0)
     assert eff_mid == 50.0
     assert fv is not None
     assert fv.fair_value_cents > 50.0
+    assert HYBRID_ANCHOR_WEIGHT.labels(ticker=ticker)._value.get() == 0.0
+    assert HYBRID_ANCHOR_CANDIDATE_WEIGHT.labels(ticker=ticker)._value.get() == fv.effective_weight
 
-    # Active mode uses blended fair value
+    # Active mode uses blended fair value and exports applied weight
     bot_shadow.polymarket_anchor_shadow_mode = False
     eff_mid_active, fv_active = bot_shadow._compute_effective_mid(50.0)
     assert eff_mid_active == fv_active.fair_value_cents
     assert eff_mid_active > 50.0
+
+    # Prometheus metrics reflect latest anchor telemetry
+    assert KALSHI_MID_PRICE_CENTS.labels(ticker=ticker)._value.get() == 50.0
+    assert POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=ticker)._value.get() == 60.0
+    assert HYBRID_FAIR_VALUE_CENTS.labels(ticker=ticker)._value.get() == fv_active.fair_value_cents
+    assert HYBRID_ANCHOR_WEIGHT.labels(ticker=ticker)._value.get() == fv_active.effective_weight
+    assert HYBRID_ANCHOR_CANDIDATE_WEIGHT.labels(ticker=ticker)._value.get() == fv_active.effective_weight
+    assert POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=ticker)._value.get() == 10.0
+    assert HYBRID_ANCHOR_STATES_TOTAL.labels(ticker=ticker, reason="blended")._value.get() >= 2.0
+
+    # Empty book invalidates anchor gauges instead of retaining stale values
+    feed.process_message({"event_type": "book", "asset_id": "tok-phx", "bids": [], "asks": []})
+    bot_shadow._compute_effective_mid(51.0)
+    assert math.isnan(POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=ticker)._value.get())
+    assert math.isnan(POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=ticker)._value.get())
+
+    # Early return (disabled / no_match) still records Kalshi midpoint and fallback state
+    bot_shadow.polymarket_match = None
+    bot_shadow._compute_effective_mid(52.0)
+    assert KALSHI_MID_PRICE_CENTS.labels(ticker=ticker)._value.get() == 52.0
+    assert HYBRID_FAIR_VALUE_CENTS.labels(ticker=ticker)._value.get() == 52.0
+    assert HYBRID_ANCHOR_WEIGHT.labels(ticker=ticker)._value.get() == 0.0
+    assert HYBRID_ANCHOR_STATES_TOTAL.labels(ticker=ticker, reason="no_match")._value.get() >= 1.0
 
 
 def test_market_maker_polymarket_init_error_isolated_and_stop_clean():
