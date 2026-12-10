@@ -47,6 +47,7 @@ from utils.metrics import (
     POLYMARKET_ANCHOR_PRICE_CENTS,
     HYBRID_FAIR_VALUE_CENTS,
     HYBRID_ANCHOR_WEIGHT,
+    HYBRID_ANCHOR_CANDIDATE_WEIGHT,
     POLYMARKET_ANCHOR_DIVERGENCE_CENTS,
     HYBRID_ANCHOR_STATES_TOTAL,
 )
@@ -3559,6 +3560,17 @@ class AvellanedaStoikovBot:
     ) -> tuple[float, Optional[FairValueEstimate]]:
         """Computes the effective fair-value mid (blended or shadow-logged pure Kalshi)."""
         if not self.polymarket_anchor_enabled or self.polymarket_feed is None or self.polymarket_match is None:
+            fallback_reason = "disabled" if not self.polymarket_anchor_enabled else "no_match"
+            try:
+                KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(kalshi_mid_cents)
+                HYBRID_FAIR_VALUE_CENTS.labels(ticker=self.ticker).set(kalshi_mid_cents)
+                HYBRID_ANCHOR_WEIGHT.labels(ticker=self.ticker).set(0.0)
+                HYBRID_ANCHOR_CANDIDATE_WEIGHT.labels(ticker=self.ticker).set(0.0)
+                POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=self.ticker).set(float("nan"))
+                POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=self.ticker).set(float("nan"))
+                HYBRID_ANCHOR_STATES_TOTAL.labels(ticker=self.ticker, reason=fallback_reason).inc()
+            except Exception as e_metric:
+                logger.debug(f"[HYBRID ANCHOR] Metric update failed: {e_metric}")
             return kalshi_mid_cents, None
 
         poly_book = self.polymarket_feed.get_top_of_book(self.polymarket_match.target_token_id)
@@ -3570,15 +3582,20 @@ class AvellanedaStoikovBot:
             max_spread_cents=self.polymarket_max_spread_cents,
             max_divergence_cents=self.polymarket_max_divergence_cents,
         )
+        applied_weight = 0.0 if self.polymarket_anchor_shadow_mode else fv.effective_weight
         try:
             KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(fv.kalshi_mid_cents)
             HYBRID_FAIR_VALUE_CENTS.labels(ticker=self.ticker).set(fv.fair_value_cents)
-            HYBRID_ANCHOR_WEIGHT.labels(ticker=self.ticker).set(fv.effective_weight)
+            HYBRID_ANCHOR_WEIGHT.labels(ticker=self.ticker).set(applied_weight)
+            HYBRID_ANCHOR_CANDIDATE_WEIGHT.labels(ticker=self.ticker).set(fv.effective_weight)
             if fv.anchor_price_cents is not None:
                 POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=self.ticker).set(fv.anchor_price_cents)
                 POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=self.ticker).set(
                     round(fv.anchor_price_cents - fv.kalshi_mid_cents, 4)
                 )
+            else:
+                POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=self.ticker).set(float("nan"))
+                POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=self.ticker).set(float("nan"))
             HYBRID_ANCHOR_STATES_TOTAL.labels(ticker=self.ticker, reason=fv.reason).inc()
         except Exception as e_metric:
             logger.debug(f"[HYBRID ANCHOR] Metric update failed: {e_metric}")

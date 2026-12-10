@@ -89,7 +89,12 @@ HYBRID_FAIR_VALUE_CENTS = Gauge(
 )
 HYBRID_ANCHOR_WEIGHT = Gauge(
     "hybrid_anchor_weight",
-    "Effective weight applied to the Polymarket external anchor (0.0-1.0)",
+    "Effective weight applied to live quotes from the Polymarket anchor (0.0 in shadow mode)",
+    ["ticker"]
+)
+HYBRID_ANCHOR_CANDIDATE_WEIGHT = Gauge(
+    "hybrid_anchor_candidate_weight",
+    "Hypothetical Polymarket anchor weight before shadow-mode gating (0.0-1.0)",
     ["ticker"]
 )
 POLYMARKET_ANCHOR_DIVERGENCE_CENTS = Gauge(
