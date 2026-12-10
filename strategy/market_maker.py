@@ -43,6 +43,12 @@ from utils.metrics import (
     KALSHI_UNREALIZED_PNL_CENTS,
     KALSHI_FEES_PAID_CENTS,
     SAFEGUARD_EVENTS_TOTAL,
+    KALSHI_MID_PRICE_CENTS,
+    POLYMARKET_ANCHOR_PRICE_CENTS,
+    HYBRID_FAIR_VALUE_CENTS,
+    HYBRID_ANCHOR_WEIGHT,
+    POLYMARKET_ANCHOR_DIVERGENCE_CENTS,
+    HYBRID_ANCHOR_STATES_TOTAL,
 )
 from config import (
     RISK_GAMMA,
@@ -3564,6 +3570,18 @@ class AvellanedaStoikovBot:
             max_spread_cents=self.polymarket_max_spread_cents,
             max_divergence_cents=self.polymarket_max_divergence_cents,
         )
+        try:
+            KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(fv.kalshi_mid_cents)
+            HYBRID_FAIR_VALUE_CENTS.labels(ticker=self.ticker).set(fv.fair_value_cents)
+            HYBRID_ANCHOR_WEIGHT.labels(ticker=self.ticker).set(fv.effective_weight)
+            if fv.anchor_price_cents is not None:
+                POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=self.ticker).set(fv.anchor_price_cents)
+                POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=self.ticker).set(
+                    round(fv.anchor_price_cents - fv.kalshi_mid_cents, 4)
+                )
+            HYBRID_ANCHOR_STATES_TOTAL.labels(ticker=self.ticker, reason=fv.reason).inc()
+        except Exception as e_metric:
+            logger.debug(f"[HYBRID ANCHOR] Metric update failed: {e_metric}")
         log_now = time.time() if now is None else now
         if (log_now - self._last_hybrid_anchor_log) >= 5.0:
             self._last_hybrid_anchor_log = log_now

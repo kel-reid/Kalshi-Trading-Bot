@@ -10,6 +10,14 @@ import pytest
 from data.polymarket_feed import PolymarketFeed, PolymarketTopOfBook
 from strategy.fair_value import compute_blended_fair_value
 from strategy.market_maker import AvellanedaStoikovBot
+from utils.metrics import (
+    HYBRID_ANCHOR_STATES_TOTAL,
+    HYBRID_ANCHOR_WEIGHT,
+    HYBRID_FAIR_VALUE_CENTS,
+    KALSHI_MID_PRICE_CENTS,
+    POLYMARKET_ANCHOR_DIVERGENCE_CENTS,
+    POLYMARKET_ANCHOR_PRICE_CENTS,
+)
 from utils.polymarket_discovery import PolymarketMatch
 
 
@@ -148,6 +156,15 @@ def test_market_maker_shadow_vs_active_anchor():
     eff_mid_active, fv_active = bot_shadow._compute_effective_mid(50.0)
     assert eff_mid_active == fv_active.fair_value_cents
     assert eff_mid_active > 50.0
+
+    # Prometheus metrics reflect latest anchor telemetry
+    ticker = bot_shadow.ticker
+    assert KALSHI_MID_PRICE_CENTS.labels(ticker=ticker)._value.get() == 50.0
+    assert POLYMARKET_ANCHOR_PRICE_CENTS.labels(ticker=ticker)._value.get() == 60.0
+    assert HYBRID_FAIR_VALUE_CENTS.labels(ticker=ticker)._value.get() == fv_active.fair_value_cents
+    assert HYBRID_ANCHOR_WEIGHT.labels(ticker=ticker)._value.get() == fv_active.effective_weight
+    assert POLYMARKET_ANCHOR_DIVERGENCE_CENTS.labels(ticker=ticker)._value.get() == 10.0
+    assert HYBRID_ANCHOR_STATES_TOTAL.labels(ticker=ticker, reason="blended")._value.get() >= 2.0
 
 
 def test_market_maker_polymarket_init_error_isolated_and_stop_clean():

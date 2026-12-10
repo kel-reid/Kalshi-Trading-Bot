@@ -72,6 +72,36 @@ SAFEGUARD_EVENTS_TOTAL = Counter(
     "Total count of risk safeguard trigger events (e.g. price collar breach, expiry cutoff)",
     ["safeguard", "ticker"]
 )
+KALSHI_MID_PRICE_CENTS = Gauge(
+    "kalshi_mid_price_cents",
+    "Current Kalshi orderbook midpoint in cents",
+    ["ticker"]
+)
+POLYMARKET_ANCHOR_PRICE_CENTS = Gauge(
+    "polymarket_anchor_price_cents",
+    "External Polymarket CLOB anchor price in cents",
+    ["ticker"]
+)
+HYBRID_FAIR_VALUE_CENTS = Gauge(
+    "hybrid_fair_value_cents",
+    "Blended Kalshi + Polymarket fair value in cents",
+    ["ticker"]
+)
+HYBRID_ANCHOR_WEIGHT = Gauge(
+    "hybrid_anchor_weight",
+    "Effective weight applied to the Polymarket external anchor (0.0-1.0)",
+    ["ticker"]
+)
+POLYMARKET_ANCHOR_DIVERGENCE_CENTS = Gauge(
+    "polymarket_anchor_divergence_cents",
+    "Signed divergence (Polymarket anchor minus Kalshi mid) in cents",
+    ["ticker"]
+)
+HYBRID_ANCHOR_STATES_TOTAL = Counter(
+    "hybrid_anchor_states_total",
+    "Count of hybrid anchor evaluations by outcome reason",
+    ["ticker", "reason"]
+)
 
 _server_started = False
 
