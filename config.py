@@ -89,15 +89,15 @@ MIN_SPREAD = int(os.getenv("MIN_SPREAD", "7"))
 ORDER_SIZE = int(os.getenv("ORDER_SIZE", "1"))
 ORDER_DOLLARS = max(1.0, _get_float_env("ORDER_DOLLARS", 3.0))
 MAX_ORDER_CONTRACTS = _get_int_env("MAX_ORDER_CONTRACTS", 100)
-MAX_HEDGE_INVENTORY = _get_int_env("MAX_HEDGE_INVENTORY", 10)
+MAX_HEDGE_INVENTORY = _get_int_env("MAX_HEDGE_INVENTORY", 100)
 # Soft passive inventory ceiling (0 disables): halts accumulating-side quotes without
 # forcing taker spread crosses until abs(inventory) reaches MAX_HEDGE_INVENTORY.
-MAX_POSITION_CONTRACTS = _get_int_env("MAX_POSITION_CONTRACTS", 5, allow_zero=True)
+MAX_POSITION_CONTRACTS = _get_int_env("MAX_POSITION_CONTRACTS", 50, allow_zero=True)
 
 # Collateral-Constrained Sizing Ceiling on Low-Price Contracts
 # Prevents excessive contract sizing on low-price contracts (< 35c) where short leg requires heavy NO collateral
 # and binary underdog losses scale disproportionately
-MAX_LOW_PRICE_CONTRACTS = _get_int_env("MAX_LOW_PRICE_CONTRACTS", 10, allow_zero=True)
+MAX_LOW_PRICE_CONTRACTS = _get_int_env("MAX_LOW_PRICE_CONTRACTS", 50, allow_zero=True)
 LOW_PRICE_THRESHOLD_CENTS = _get_int_env("LOW_PRICE_THRESHOLD_CENTS", 35, allow_zero=True)
 
 # Passive Maker Quote Clamping
