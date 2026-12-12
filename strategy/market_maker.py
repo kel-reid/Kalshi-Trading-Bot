@@ -406,6 +406,7 @@ class AvellanedaStoikovBot:
         self.ob_manager = OrderbookManager(self.ws_client)
         self.inv_manager = InventoryManager(self.ws_client, fill_spool_path=fill_spool_path)
         self.om = OrderManager()
+        self.inv_manager.rate_limiter = getattr(self.om, "rate_limiter", None)
         self.inv_manager.fill_store = FillStore(self.om.db_pool)
         self.fill_store = self.inv_manager.fill_store
         
@@ -3286,8 +3287,21 @@ class AvellanedaStoikovBot:
         self.running = False
         clean = False
         generation = self._fill_connection_generation
+        never_started = (
+            generation is None
+            and self._ws_task is None
+            and not self._ingestion_failed
+        )
 
         def feed_healthy():
+            if never_started:
+                return (
+                    not self._ingestion_failed
+                    and self._ws_task is None
+                    and self._fill_connection_generation is None
+                    and self.inv_manager._fill_failure is None
+                    and self.ws_client.__dict__.get("_ingestion_failure") is None
+                )
             return (generation is not None and not self._ingestion_failed and self.ws_client.is_connected
                     and self.ws_client.connection_generation == generation
                     and self._ws_task is not None and not self._ws_task.done()

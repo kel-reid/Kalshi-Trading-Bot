@@ -281,8 +281,11 @@ async def main():
     # Share a single process-wide REST rate limiter across all concurrent bots to prevent 429 bursts
     shared_rate_limiter = getattr(bots[0].om, "rate_limiter", None)
     if shared_rate_limiter is not None:
-        for b in bots[1:]:
+        for b in bots:
             b.om.rate_limiter = shared_rate_limiter
+            inv = getattr(b, "inv_manager", None)
+            if inv is not None:
+                inv.rate_limiter = shared_rate_limiter
 
     # Single global orphan recovery + reconcile ALL existing spools (base + active + inactive slots)
     await bots[0].om.sync_and_recover_state()

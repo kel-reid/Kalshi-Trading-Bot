@@ -72,10 +72,12 @@ class InventoryManager:
         pnl_tracker: Optional[PnLTracker] = None,
         fill_store=None,
         fill_spool_path: Optional[str] = None,
+        rate_limiter=None,
     ):
         self.ws_client = ws_client
         self.fill_store = fill_store
         self._fill_spool_path = fill_spool_path
+        self.rate_limiter = rate_limiter
         self._fill_spool = None
         self._spool_lock = asyncio.Lock()
         self._fill_wakeup = asyncio.Event()
@@ -132,9 +134,16 @@ class InventoryManager:
                 by_client = self._delivered_qty_by_client_order_id.get(client_order_id.strip(), Decimal("0"))
             return max(by_order, by_client)
 
+    def _acquire_rate_limit(self) -> None:
+        """Acquire a token from the shared sync rate limiter when configured."""
+        limiter = getattr(self, "rate_limiter", None)
+        if limiter is not None:
+            limiter.acquire_sync()
+
     def _fetch_balance(self) -> Optional[int]:
         """Fetch cash balance via REST."""
         sign_path = "/trade-api/v2/portfolio/balance"
+        self._acquire_rate_limit()
         headers = get_auth_headers(method="GET", sign_path=sign_path)
         with measure_latency("GET", "/trade-api/v2/portfolio/balance"):
             response = requests.get(BASE_URL + sign_path, headers=headers, timeout=10, verify=certifi.where())
@@ -166,6 +175,7 @@ class InventoryManager:
         cursors = set()
         try:
             while True:
+                self._acquire_rate_limit()
                 headers = get_auth_headers(method="GET", sign_path=path)
                 with measure_latency("GET", path):
                     response = requests.get(BASE_URL + path, headers=headers, params=params, timeout=10, verify=certifi.where())
@@ -201,6 +211,7 @@ class InventoryManager:
     def _fetch_positions(self) -> Optional[List[Dict[str, Any]]]:
         """Fetch positions via REST."""
         sign_path = "/trade-api/v2/portfolio/positions"
+        self._acquire_rate_limit()
         headers = get_auth_headers(method="GET", sign_path=sign_path)
         with measure_latency("GET", "/trade-api/v2/portfolio/positions"):
             response = requests.get(BASE_URL + sign_path, headers=headers, params={"limit": 200}, timeout=10, verify=certifi.where())
