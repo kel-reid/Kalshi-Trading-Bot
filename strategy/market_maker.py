@@ -176,6 +176,7 @@ class AvellanedaStoikovBot:
         polymarket_max_age_seconds: Optional[float] = None,
         polymarket_max_spread_cents: Optional[float] = None,
         polymarket_max_divergence_cents: Optional[float] = None,
+        skip_startup_recovery: bool = False,
     ):
         self.ticker = ticker
         self.gamma = gamma if gamma is not None else RISK_GAMMA
@@ -380,6 +381,7 @@ class AvellanedaStoikovBot:
         self.polymarket_match: Optional[PolymarketMatch] = None
         self._polymarket_task: Optional[asyncio.Task] = None
         self._last_hybrid_anchor_log: float = 0.0
+        self.skip_startup_recovery = bool(skip_startup_recovery)
         self._market_close_time: Optional[datetime.datetime] = None
         self._in_expiration_blackout: bool = False
         self._pause_accumulating_side: bool = False
@@ -1230,8 +1232,9 @@ class AvellanedaStoikovBot:
         # Start Prometheus Metrics Server
         start_metrics_server(port=8000)
 
-        # 0. Recover state and cancel orphaned orders
-        await self.om.sync_and_recover_state()
+        # 0. Recover state and cancel orphaned orders (skipped when orchestrator ran it once globally)
+        if not self.skip_startup_recovery:
+            await self.om.sync_and_recover_state()
         
         # 2. Wait for connection to establish
         while not self.ws_client.is_connected:

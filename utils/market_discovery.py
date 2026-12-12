@@ -494,6 +494,70 @@ async def discover_active_market_async(
     )
 
 
+def discover_active_markets(
+    max_markets: int = 1,
+    target_preference: str = "",
+    exclude_tickers: Optional[List[str]] = None,
+    preflight_check: bool = True,
+    max_total_probes: int = DEFAULT_MAX_TOTAL_PROBES,
+    max_expiration_days: Optional[float] = None,
+    max_targeted_series_fallbacks: int = DEFAULT_MAX_TARGETED_SERIES_FALLBACKS,
+    min_mid_price: Optional[float] = None,
+    max_mid_price: Optional[float] = None,
+) -> List[str]:
+    """
+    Discovers up to ``max_markets`` distinct active sports markets ordered by
+    SportsSeasonRouter priority and liquidity, excluding already selected tickers.
+    """
+    limit = max(1, int(max_markets))
+    selected: List[str] = []
+    excluded: List[str] = list(exclude_tickers or [])
+
+    for _ in range(limit):
+        ticker = discover_active_market(
+            target_preference=target_preference,
+            exclude_tickers=excluded,
+            preflight_check=preflight_check,
+            max_total_probes=max_total_probes,
+            max_expiration_days=max_expiration_days,
+            max_targeted_series_fallbacks=max_targeted_series_fallbacks,
+            min_mid_price=min_mid_price,
+            max_mid_price=max_mid_price,
+        )
+        if not ticker or ticker in selected:
+            break
+        selected.append(ticker)
+        excluded.append(ticker)
+
+    return selected
+
+
+async def discover_active_markets_async(
+    max_markets: int = 1,
+    target_preference: str = "",
+    exclude_tickers: Optional[List[str]] = None,
+    preflight_check: bool = True,
+    max_total_probes: int = DEFAULT_MAX_TOTAL_PROBES,
+    max_expiration_days: Optional[float] = None,
+    max_targeted_series_fallbacks: int = DEFAULT_MAX_TARGETED_SERIES_FALLBACKS,
+    min_mid_price: Optional[float] = None,
+    max_mid_price: Optional[float] = None,
+) -> List[str]:
+    """Non-blocking async wrapper for discover_active_markets."""
+    return await asyncio.to_thread(
+        discover_active_markets,
+        max_markets,
+        target_preference,
+        exclude_tickers,
+        preflight_check,
+        max_total_probes,
+        max_expiration_days,
+        max_targeted_series_fallbacks,
+        min_mid_price,
+        max_mid_price,
+    )
+
+
 async def is_market_active_async(ticker: str) -> Optional[bool]:
     """Non-blocking async wrapper for is_market_active."""
     return await asyncio.to_thread(is_market_active, ticker)

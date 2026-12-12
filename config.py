@@ -88,6 +88,7 @@ RISK_GAMMA = float(os.getenv("RISK_GAMMA", "1.2"))
 MIN_SPREAD = int(os.getenv("MIN_SPREAD", "7"))
 ORDER_SIZE = int(os.getenv("ORDER_SIZE", "1"))
 ORDER_DOLLARS = max(1.0, _get_float_env("ORDER_DOLLARS", 3.0))
+MAX_CONCURRENT_MARKETS = _get_int_env("MAX_CONCURRENT_MARKETS", 1)
 MAX_ORDER_CONTRACTS = _get_int_env("MAX_ORDER_CONTRACTS", 100)
 MAX_HEDGE_INVENTORY = _get_int_env("MAX_HEDGE_INVENTORY", 100)
 # Soft passive inventory ceiling (0 disables): halts accumulating-side quotes without

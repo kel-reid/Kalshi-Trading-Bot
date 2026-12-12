@@ -25,11 +25,17 @@ async def main():
         MIN_SPREAD,
         ORDER_SIZE,
         ORDER_DOLLARS,
+        MAX_CONCURRENT_MARKETS,
+        SHARD0_RESERVE_DOLLARS,
         DYNAMIC_SPREAD_ENABLED,
         MAX_HEDGE_INVENTORY,
         MAX_POSITION_CONTRACTS,
     )
-    from utils.market_discovery import discover_active_market_async
+    from utils.market_discovery import (
+        discover_active_market_async,
+        discover_active_markets_async,
+        get_market_exchange_index,
+    )
     
     loop = asyncio.get_running_loop()
     shutdown_event = asyncio.Event()
@@ -48,11 +54,19 @@ async def main():
     signal.signal(signal.SIGINT, handle_shutdown)
     signal.signal(signal.SIGTERM, handle_shutdown)
 
-    # 1. Discover Active Market (Idle and retry loop if sports markets are off-hours / quiet)
+    # 1. Discover Active Market(s) (Idle and retry loop if sports markets are off-hours / quiet)
     retry_interval = 30
-    ticker = None
-    while not ticker and not shutdown_event.is_set():
-        discovery_task = asyncio.create_task(discover_active_market_async(target_preference=TARGET_TICKER))
+    tickers = []
+    while not tickers and not shutdown_event.is_set():
+        if MAX_CONCURRENT_MARKETS > 1:
+            discovery_task = asyncio.create_task(
+                discover_active_markets_async(
+                    max_markets=MAX_CONCURRENT_MARKETS,
+                    target_preference=TARGET_TICKER,
+                )
+            )
+        else:
+            discovery_task = asyncio.create_task(discover_active_market_async(target_preference=TARGET_TICKER))
         wait_task = asyncio.create_task(shutdown_event.wait())
         try:
             done, pending = await asyncio.wait(
@@ -65,14 +79,18 @@ async def main():
                 await asyncio.gather(*pending, return_exceptions=True)
             if wait_task in done or shutdown_event.is_set():
                 break
-            ticker = discovery_task.result()
+            result = discovery_task.result()
+            if isinstance(result, list):
+                tickers = result
+            elif result:
+                tickers = [result]
         except asyncio.CancelledError:
             discovery_task.cancel()
             wait_task.cancel()
             await asyncio.gather(discovery_task, wait_task, return_exceptions=True)
             break
 
-        if not ticker:
+        if not tickers:
             print(
                 f"No active in-season sports markets with two-sided quotes currently found on {ENVIRONMENT.capitalize()}. "
                 f"Idling and retrying discovery in {retry_interval}s..."
@@ -93,71 +111,186 @@ async def main():
             except asyncio.CancelledError:
                 break
 
-    if not ticker or shutdown_event.is_set():
+    if not tickers or shutdown_event.is_set():
         print("Startup aborted before an active market was locked in.")
         return
-        
-    print(f"Selected Market: {ticker}")
-    print("Starting Avellaneda-Stoikov Bot... Press Ctrl+C to Kill.")
-    
-    # 2. Initialize Bot and Wire Kill Switch
-    bot = AvellanedaStoikovBot(
-        ticker=ticker,
-        gamma=RISK_GAMMA,
-        min_spread=MIN_SPREAD,
-        order_size=ORDER_SIZE,
-        order_dollars=ORDER_DOLLARS,
-        max_hedge_inventory=MAX_HEDGE_INVENTORY,
-        max_position_contracts=MAX_POSITION_CONTRACTS,
-        target_preference=TARGET_TICKER,
-        dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
-    )
-    killer = KillSwitch(bot.om)
 
-    # Reconcile pending-shutdown state if a signal arrived during bot construction
-    if shutdown_event.is_set():
-        print("Shutdown requested during bot initialization; cleaning up resting quotes and aborting startup.")
-        bot.request_stop()
-        if killer is not None:
+    # Single-market path (unchanged behavior when MAX_CONCURRENT_MARKETS <= 1)
+    if len(tickers) == 1:
+        ticker = tickers[0]
+        print(f"Selected Market: {ticker}")
+        print("Starting Avellaneda-Stoikov Bot... Press Ctrl+C to Kill.")
+
+        bot = AvellanedaStoikovBot(
+            ticker=ticker,
+            gamma=RISK_GAMMA,
+            min_spread=MIN_SPREAD,
+            order_size=ORDER_SIZE,
+            order_dollars=ORDER_DOLLARS,
+            max_hedge_inventory=MAX_HEDGE_INVENTORY,
+            max_position_contracts=MAX_POSITION_CONTRACTS,
+            target_preference=TARGET_TICKER,
+            dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
+        )
+        killer = KillSwitch(bot.om)
+
+        if shutdown_event.is_set():
+            print("Shutdown requested during bot initialization; cleaning up resting quotes and aborting startup.")
+            bot.request_stop()
+            if killer is not None:
+                await killer.trigger(ticker=bot.ticker)
+            shutdown_clean = await bot.stop()
+            if not shutdown_clean and killer is not None:
+                killer.trigger_synchronous(ticker=bot.ticker)
+                raise RuntimeError("Shutdown failed: active orders could not be confirmed cancelled on exchange.")
+            return
+
+        bot_task = asyncio.create_task(bot.start())
+        stop_waiter = asyncio.create_task(shutdown_event.wait())
+
+        task_exception = None
+        try:
+            done, pending = await asyncio.wait(
+                [bot_task, stop_waiter],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if bot_task in done:
+                exc = bot_task.exception()
+                if exc:
+                    print(f"Bot crashed: {exc}")
+                    await killer.trigger(ticker=bot.ticker)
+                    task_exception = exc
+            else:
+                print("Shutdown signal detected; triggering kill switch outside signal handler frame.")
+                if killer is not None:
+                    killer.trigger_synchronous(ticker=bot.ticker if bot else None)
+                bot.request_stop()
+                bot_task.cancel()
+                await asyncio.gather(bot_task, return_exceptions=True)
+        except Exception as e:
+            print(f"Bot crashed: {e}")
             await killer.trigger(ticker=bot.ticker)
-        shutdown_clean = await bot.stop()
-        if not shutdown_clean and killer is not None:
-            killer.trigger_synchronous(ticker=bot.ticker)
-            raise RuntimeError("Shutdown failed: active orders could not be confirmed cancelled on exchange.")
+            task_exception = e
+        finally:
+            stop_waiter.cancel()
+            shutdown_clean = await bot.stop()
+            if not shutdown_clean and killer is not None:
+                killer.trigger_synchronous(ticker=bot.ticker)
+                raise RuntimeError("Shutdown failed: active orders could not be confirmed cancelled on exchange.")
+
+        if task_exception:
+            raise task_exception
         return
 
-    # 3. Start Market Maker Loop with cancellation coordination
-    bot_task = asyncio.create_task(bot.start())
-    stop_waiter = asyncio.create_task(shutdown_event.wait())
+    # Multi-market concurrent path (splits risk budgets across len(tickers) games)
+    count = len(tickers)
+    per_market_order_dollars = max(1.0, ORDER_DOLLARS / count)
+    per_market_order_size = max(1, ORDER_SIZE // count)
+    per_market_max_pos = max(1, MAX_POSITION_CONTRACTS // count) if MAX_POSITION_CONTRACTS > 0 else 0
+    per_market_max_hedge = max(5, MAX_HEDGE_INVENTORY // count)
 
+    # Automatically allocate Shard 0 reserve proportionally when markets span multiple shards
+    ticker_shards = {
+        t: await asyncio.to_thread(get_market_exchange_index, t)
+        for t in tickers
+    }
+    shard0_count = sum(1 for idx in ticker_shards.values() if idx in (0, None))
+    other_shard_count = count - shard0_count
+    effective_shard0_reserve = SHARD0_RESERVE_DOLLARS
+
+    bots = [
+        AvellanedaStoikovBot(
+            ticker=t,
+            gamma=RISK_GAMMA,
+            min_spread=MIN_SPREAD,
+            order_size=per_market_order_size,
+            order_dollars=per_market_order_dollars,
+            max_hedge_inventory=per_market_max_hedge,
+            max_position_contracts=per_market_max_pos,
+            target_preference=t,
+            auto_rotate=False,
+            auto_sweep_shard0_enabled=(other_shard_count > 0),
+            auto_sweep_reverse_enabled=False,
+            shard0_reserve_dollars=effective_shard0_reserve,
+            dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
+            skip_startup_recovery=True,
+        )
+        for t in tickers
+    ]
+
+    if shard0_count > 0 and other_shard_count > 0:
+        try:
+            balances = await asyncio.to_thread(bots[0].om.get_portfolio_balances)
+            total_balance = float((balances or {}).get("total_balance_dollars") or 0.0)
+            if total_balance > 0.0:
+                effective_shard0_reserve = round(total_balance * (shard0_count / count), 2)
+        except Exception as exc:
+            print(f"Warning: could not compute automatic Shard 0 reserve ({exc}); preserving Shard 0.")
+            effective_shard0_reserve = max(SHARD0_RESERVE_DOLLARS, per_market_order_dollars * shard0_count * 2.0)
+        for b in bots:
+            b.shard0_reserve_dollars = effective_shard0_reserve
+
+    print(
+        f"Selected {count} Concurrent Markets: {', '.join(tickers)} | "
+        f"Shards: {ticker_shards} | Auto Shard0 reserve: ${effective_shard0_reserve:.2f} | "
+        f"Per-market budget: ${per_market_order_dollars:.2f}, max_pos={per_market_max_pos}, max_hedge={per_market_max_hedge}"
+    )
+    print("Starting Multi-Market Avellaneda-Stoikov Orchestrator... Press Ctrl+C to Kill.")
+    killer = KillSwitch(bots[0].om)
+
+    # Single global orphan recovery BEFORE launching concurrent bots so bots do not cancel each other's orders
+    await bots[0].om.sync_and_recover_state()
+
+    if shutdown_event.is_set():
+        print("Shutdown requested during multi-market initialization; aborting startup.")
+        await killer.trigger()
+        for b in bots:
+            b.request_stop()
+            await b.stop()
+        return
+
+    bot_tasks = [asyncio.create_task(b.start()) for b in bots]
+    stop_waiter = asyncio.create_task(shutdown_event.wait())
     task_exception = None
     try:
         done, pending = await asyncio.wait(
-            [bot_task, stop_waiter],
+            [*bot_tasks, stop_waiter],
             return_when=asyncio.FIRST_COMPLETED,
         )
-        if bot_task in done:
-            exc = bot_task.exception()
-            if exc:
-                print(f"Bot crashed: {exc}")
-                await killer.trigger(ticker=bot.ticker)
-                task_exception = exc
+        if stop_waiter in done:
+            print("Shutdown signal detected; stopping all concurrent market makers.")
+            killer.trigger_synchronous()
+            for b in bots:
+                b.request_stop()
+            for bt in bot_tasks:
+                bt.cancel()
+            await asyncio.gather(*bot_tasks, return_exceptions=True)
         else:
-            print("Shutdown signal detected; triggering kill switch outside signal handler frame.")
-            if killer is not None:
-                killer.trigger_synchronous(ticker=bot.ticker if bot else None)
-            bot.request_stop()
-            bot_task.cancel()
-            await asyncio.gather(bot_task, return_exceptions=True)
+            for bt in done:
+                exc = bt.exception()
+                if exc:
+                    print(f"Concurrent bot crashed: {exc}")
+                    task_exception = exc
+            if task_exception is not None:
+                await killer.trigger()
+            for b in bots:
+                b.request_stop()
+            for bt in pending:
+                bt.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
     except Exception as e:
-        print(f"Bot crashed: {e}")
-        await killer.trigger(ticker=bot.ticker)
+        print(f"Multi-market orchestrator crashed: {e}")
+        await killer.trigger()
         task_exception = e
     finally:
         stop_waiter.cancel()
-        shutdown_clean = await bot.stop()
-        if not shutdown_clean and killer is not None:
-            killer.trigger_synchronous(ticker=bot.ticker)
+        all_clean = True
+        for b in bots:
+            b.request_stop()
+            if not await b.stop():
+                all_clean = False
+        if not all_clean:
+            killer.trigger_synchronous()
             raise RuntimeError("Shutdown failed: active orders could not be confirmed cancelled on exchange.")
 
     if task_exception:
