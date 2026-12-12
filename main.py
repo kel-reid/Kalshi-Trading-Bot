@@ -278,6 +278,12 @@ async def main():
     print("Starting Multi-Market Avellaneda-Stoikov Orchestrator... Press Ctrl+C to Kill.")
     killer = KillSwitch(bots[0].om)
 
+    # Share a single process-wide REST rate limiter across all concurrent bots to prevent 429 bursts
+    shared_rate_limiter = getattr(bots[0].om, "rate_limiter", None)
+    if shared_rate_limiter is not None:
+        for b in bots[1:]:
+            b.om.rate_limiter = shared_rate_limiter
+
     # Single global orphan recovery + reconcile ALL existing spools (base + active + inactive slots)
     await bots[0].om.sync_and_recover_state()
     await _reconcile_all_existing_spools(bots[0].inv_manager, str(base_spool))
@@ -295,7 +301,21 @@ async def main():
             raise RuntimeError("Shutdown failed: active orders could not be confirmed cancelled on exchange.")
         return
 
-    bot_tasks = [asyncio.create_task(b.start()) for b in bots]
+    async def _start_bot_staggered(bot_instance, delay_seconds: float):
+        if delay_seconds > 0.0:
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=delay_seconds)
+                return
+            except asyncio.TimeoutError:
+                pass
+        if shutdown_event.is_set():
+            return
+        await bot_instance.start()
+
+    bot_tasks = [
+        asyncio.create_task(_start_bot_staggered(b, idx * 2.0))
+        for idx, b in enumerate(bots)
+    ]
     stop_waiter = asyncio.create_task(shutdown_event.wait())
     task_exception = None
     try:

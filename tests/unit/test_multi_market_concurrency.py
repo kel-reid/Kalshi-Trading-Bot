@@ -125,9 +125,11 @@ def test_main_multi_market_splits_budget_and_recovers_once(monkeypatch):
             sweep_enabled_flags.append(b.kwargs["auto_sweep_shard0_enabled"])
             b.stop.assert_awaited_once()
 
-        # Distinct durable spool path per bot and exactly one Shard 0 sweep coordinator
+        # Distinct durable spool path per bot, shared rate limiter, and one Shard 0 sweep coordinator
         assert len(spool_paths) == 4
         assert sweep_enabled_flags == [False, True, False, False]
+        for b in created_bots[1:]:
+            assert b.om.rate_limiter is created_bots[0].om.rate_limiter
 
         # Global orphan recovery runs exactly once on bots[0]
         created_bots[0].om.sync_and_recover_state.assert_awaited_once()
