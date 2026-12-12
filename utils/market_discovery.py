@@ -54,6 +54,7 @@ from utils.market_scoring import (
 from utils.sports_router import (
     SPORTS_KEYWORDS,
     SportsSeasonRouter,
+    is_allowed_ncaaf_market,
 )
 
 logger = logging.getLogger("MarketDiscovery")
@@ -253,6 +254,7 @@ def discover_active_market(
         filtered = [
             m for m in _markets_for_series(tradeable_markets, series)
             if _is_within_horizon(m, max_expiration_days, now_utc)
+            and is_allowed_ncaaf_market(m)
         ]
         if filtered:
             return filtered
@@ -290,6 +292,7 @@ def discover_active_market(
                 return [
                     m for m in _markets_for_series(tradeable_markets, series)
                     if _is_within_horizon(m, max_expiration_days, now_utc)
+                    and is_allowed_ncaaf_market(m)
                 ]
         except Exception as e_err:
             logger.debug(f"Targeted series fetch for {series} failed: {e_err}")

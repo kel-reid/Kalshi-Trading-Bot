@@ -261,7 +261,7 @@ def test_discover_active_market_prioritizes_cfb_and_ncaaf_preferences():
     """Verify discover_active_market routes CFB, NCAAF, and COLLEGE FOOTBALL target preferences to KXNCAAFGAME."""
     mock_markets = [
         {"ticker": "KXNFLGAME-26OCT04KC", "series_ticker": "KXNFLGAME", "status": "open", "volume_fp": "80000.00"},
-        {"ticker": "KXNCAAFGAME-26OCT03TEXOU", "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "50000.00"},
+        {"ticker": "KXNCAAFGAME-26OCT03TEXOU", "series_ticker": "KXNCAAFGAME", "title": "Texas vs. Oklahoma", "status": "open", "volume_fp": "50000.00"},
     ]
     with patch("utils.market_discovery.fetch_eligible_markets", return_value=mock_markets), \
          patch("utils.market_discovery.check_orderbook_has_quotes", return_value=True):
@@ -284,8 +284,8 @@ def test_excluded_exact_cfb_ticker_rotates_to_ncaaf_suite():
     discovery routes to the NCAAF suite to find an active replacement game line.
     """
     mock_markets = [
-        {"ticker": "KXNCAAFGAME-OLD-SETTLED", "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "60000.00"},
-        {"ticker": "KXNCAAFGAME-NEW-ACTIVE", "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "45000.00"},
+        {"ticker": "KXNCAAFGAME-OLD-SETTLED", "series_ticker": "KXNCAAFGAME", "title": "Georgia vs. Alabama", "status": "open", "volume_fp": "60000.00"},
+        {"ticker": "KXNCAAFGAME-NEW-ACTIVE", "series_ticker": "KXNCAAFGAME", "title": "Army vs. Navy", "status": "open", "volume_fp": "45000.00"},
     ]
     with patch("utils.market_discovery.fetch_eligible_markets", return_value=mock_markets), \
          patch("utils.market_discovery.check_orderbook_has_quotes", return_value=True):
@@ -305,7 +305,7 @@ def test_tier_1a_probes_ncaaf_primary_moneyline_when_nfl_dormant():
     mock_markets = [
         {"ticker": "KXNFLGAME-OCT-DORMANT", "series_ticker": "KXNFLGAME", "status": "open", "volume_fp": "10000.00"},
         {"ticker": "KXNFLSPREAD-OCT-ACTIVE", "series_ticker": "KXNFLSPREAD", "status": "open", "volume_fp": "15000.00"},
-        {"ticker": "KXNCAAFGAME-OCT-ACTIVE", "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "20000.00"},
+        {"ticker": "KXNCAAFGAME-OCT-ACTIVE", "series_ticker": "KXNCAAFGAME", "title": "Oregon vs. Ohio State", "status": "open", "volume_fp": "20000.00"},
     ]
 
     def mock_quotes(ticker: str) -> bool:
@@ -406,7 +406,7 @@ def test_targeted_discovery_continues_when_global_fetch_only_contains_excluded_t
             # Targeted query returns both the old excluded ticker and the new active replacement
             return [
                 {"ticker": excluded_ticker, "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "50000.00"},
-                {"ticker": replacement_ticker, "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "40000.00"},
+                {"ticker": replacement_ticker, "series_ticker": "KXNCAAFGAME", "title": "Army vs. Navy", "status": "open", "volume_fp": "40000.00"},
             ]
         return []
 
@@ -473,7 +473,7 @@ def test_sports_router_discovery_prefers_cfb_on_friday_and_saturday():
     """
     mock_markets = [
         {"ticker": "KXNFLGAME-26OCT04KCLV-LV", "series_ticker": "KXNFLGAME", "status": "open", "volume_fp": "60000.00"},
-        {"ticker": "KXNCAAFGAME-26OCT02LIBDEL", "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "30000.00"},
+        {"ticker": "KXNCAAFGAME-26OCT02LIBDEL", "series_ticker": "KXNCAAFGAME", "title": "Georgia vs. Texas", "status": "open", "volume_fp": "30000.00"},
     ]
     # Friday Oct 2, 2026 18:00 UTC (14:00 EDT)
     dt_friday = datetime.datetime(2026, 10, 2, 18, 0, tzinfo=datetime.timezone.utc)
@@ -496,7 +496,7 @@ def test_sports_router_discovery_prefers_nfl_on_sunday():
     """
     mock_markets = [
         {"ticker": "KXNFLGAME-26OCT04KCLV-LV", "series_ticker": "KXNFLGAME", "status": "open", "volume_fp": "60000.00"},
-        {"ticker": "KXNCAAFGAME-26OCT02LIBDEL", "series_ticker": "KXNCAAFGAME", "status": "open", "volume_fp": "30000.00"},
+        {"ticker": "KXNCAAFGAME-26OCT02LIBDEL", "series_ticker": "KXNCAAFGAME", "title": "Georgia vs. Texas", "status": "open", "volume_fp": "30000.00"},
     ]
     # Sunday Oct 4, 2026 18:00 UTC (14:00 EDT)
     dt_sunday = datetime.datetime(2026, 10, 4, 18, 0, tzinfo=datetime.timezone.utc)

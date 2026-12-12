@@ -9,7 +9,8 @@ See docs/SPORTS_SEASON_ROUTER.md for full architecture and seasonal priority cal
 
 import datetime
 import logging
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 
 try:
     import zoneinfo
@@ -24,6 +25,167 @@ SPORTS_KEYWORDS = (
     "NFL", "MLB", "NBA", "FOOTBALL", "BASKETBALL", "BASEBALL",
     "CFB", "NCAAF", "COLLEGE FOOTBALL"
 )
+
+# Normalized school names for Power 4 (SEC, Big Ten, ACC, Big 12) + Notre Dame + Army + Navy.
+NCAAF_ALLOWED_SCHOOLS = frozenset({
+    # SEC
+    "alabama", "alabama crimson tide", "crimson tide",
+    "arkansas", "arkansas razorbacks", "razorbacks",
+    "auburn", "auburn tigers",
+    "florida", "florida gators", "gators",
+    "georgia", "georgia bulldogs",
+    "kentucky", "kentucky wildcats",
+    "lsu", "louisiana state", "lsu tigers",
+    "mississippi state", "mississippi st", "mississippi state bulldogs",
+    "missouri", "mizzou", "missouri tigers",
+    "oklahoma", "oklahoma sooners", "sooners",
+    "ole miss", "mississippi", "ole miss rebels",
+    "south carolina", "south carolina gamecocks", "gamecocks",
+    "tennessee", "tennessee volunteers", "volunteers",
+    "texas", "texas longhorns", "longhorns",
+    "texas a&m", "texas am", "texas a&m aggies",
+    "vanderbilt", "vanderbilt commodores", "commodores",
+    # Big Ten
+    "illinois", "illinois fighting illini", "fighting illini",
+    "indiana", "indiana hoosiers", "hoosiers",
+    "iowa", "iowa hawkeyes", "hawkeyes",
+    "maryland", "maryland terrapins", "terrapins",
+    "michigan", "michigan wolverines", "wolverines",
+    "michigan state", "michigan st", "michigan state spartans",
+    "minnesota", "minnesota golden gophers", "golden gophers",
+    "nebraska", "nebraska cornhuskers", "cornhuskers",
+    "northwestern", "northwestern wildcats",
+    "ohio state", "ohio st", "ohio state buckeyes", "buckeyes",
+    "oregon", "oregon ducks",
+    "penn state", "penn st", "penn state nittany lions", "nittany lions",
+    "purdue", "purdue boilermakers", "boilermakers",
+    "rutgers", "rutgers scarlet knights", "scarlet knights",
+    "ucla", "ucla bruins",
+    "usc", "southern california", "usc trojans", "trojans",
+    "washington", "washington huskies",
+    "wisconsin", "wisconsin badgers", "badgers",
+    # ACC
+    "boston college", "boston college eagles",
+    "california", "cal", "cal golden bears", "california golden bears",
+    "clemson", "clemson tigers",
+    "duke", "duke blue devils", "blue devils",
+    "florida state", "florida st", "fsu", "florida state seminoles", "seminoles",
+    "georgia tech", "georgia tech yellow jackets", "yellow jackets",
+    "louisville", "louisville cardinals",
+    "miami", "miami (fl)", "miami fl", "miami hurricanes", "hurricanes",
+    "nc state", "north carolina state", "north carolina st", "nc state wolfpack", "wolfpack",
+    "north carolina", "unc", "north carolina tar heels", "tar heels",
+    "pittsburgh", "pitt", "pittsburgh panthers",
+    "smu", "southern methodist", "smu mustangs",
+    "stanford", "stanford cardinal",
+    "syracuse", "syracuse orange",
+    "virginia", "uva", "virginia cavaliers",
+    "virginia tech", "vt", "virginia tech hokies", "hokies",
+    "wake forest", "wake forest demon deacons", "demon deacons",
+    # Big 12
+    "arizona", "arizona wildcats",
+    "arizona state", "arizona st", "arizona state sun devils", "sun devils",
+    "baylor", "baylor bears",
+    "byu", "brigham young", "byu cougars",
+    "cincinnati", "cincinnati bearcats", "bearcats",
+    "colorado", "colorado buffaloes", "buffaloes",
+    "houston", "houston cougars",
+    "iowa state", "iowa st", "iowa state cyclones", "cyclones",
+    "kansas", "kansas jayhawks", "jayhawks",
+    "kansas state", "kansas st", "kansas state wildcats",
+    "oklahoma state", "oklahoma st", "oklahoma state cowboys",
+    "tcu", "texas christian", "tcu horned frogs", "horned frogs",
+    "texas tech", "texas tech red raiders", "red raiders",
+    "ucf", "central florida", "ucf knights",
+    "utah", "utah utes", "utes",
+    "west virginia", "wvu", "west virginia mountaineers", "mountaineers",
+    # Independents / Service Academies
+    "notre dame", "notre dame fighting irish", "fighting irish",
+    "army", "army west point", "army black knights", "black knights",
+    "navy", "navy midshipmen", "midshipmen",
+})
+
+NCAAF_CFP_KEYWORDS = (
+    "cfp",
+    "college football playoff",
+    "national championship",
+    "rose bowl",
+    "sugar bowl",
+    "orange bowl",
+    "cotton bowl",
+    "fiesta bowl",
+    "peach bowl",
+)
+
+# Short Kalshi ticker team codes (used only if title matchup cannot be parsed).
+NCAAF_ALLOWED_TICKER_CODES = frozenset({
+    "ALA", "ARK", "AUB", "FLA", "UGA", "UK", "LSU", "MSST", "MIZZ", "OU", "MISS", "SCAR", "TENN", "TEX", "TAMU", "VAN",
+    "ILL", "IND", "IOWA", "MD", "MICH", "MSU", "MINN", "NEB", "NW", "OSU", "ORE", "PSU", "PUR", "RUT", "UCLA", "USC", "WASH", "WIS",
+    "BC", "CAL", "CLEM", "DUKE", "FSU", "GT", "LOU", "MIA", "NCST", "UNC", "PITT", "SMU", "STAN", "SYR", "UVA", "VT", "WAKE",
+    "ARIZ", "ASU", "BAY", "BYU", "CIN", "COLO", "HOU", "ISU", "KU", "KSU", "OKST", "TCU", "TTU", "UCF", "UTAH", "WVU",
+    "ND", "ARMY", "NAVY",
+})
+
+
+def _normalize_ncaaf_team(raw: str) -> str:
+    text = raw.strip().lower()
+    text = re.sub(r"\b(winner|moneyline|football|game|spread|total|wins\s+by.*)\b", "", text)
+    text = re.sub(r"[?!.,:;]+$", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _split_ncaaf_matchup(text: str) -> Optional[Tuple[str, str]]:
+    """Splits a Kalshi NCAAF title like 'Army vs. Navy Winner?' into two team strings."""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return None
+    parts = re.split(r"\s+(?:vs\.?|at|@)\s+", cleaned, maxsplit=1, flags=re.IGNORECASE)
+    if len(parts) != 2:
+        return None
+    left = _normalize_ncaaf_team(parts[0])
+    right = _normalize_ncaaf_team(parts[1])
+    if not left or not right:
+        return None
+    return left, right
+
+
+def is_allowed_ncaaf_market(market: dict) -> bool:
+    """
+    Returns True if a Kalshi NCAAF market belongs to Power 4, Army/Navy, Notre Dame, or CFP/NY6.
+    Filters out FCS / Group of 6 games (e.g., Prairie View A&M vs. South Carolina State).
+    """
+    ticker = str(market.get("ticker") or "").upper()
+    if not ticker.startswith("KXNCAAF"):
+        return True
+
+    combined = " ".join(
+        str(market.get(k) or "")
+        for k in ("title", "subtitle", "yes_sub_title", "event_title", "rules_primary")
+    ).lower()
+    if any(kw in combined for kw in NCAAF_CFP_KEYWORDS):
+        return True
+
+    for field in ("title", "event_title", "subtitle"):
+        pair = _split_ncaaf_matchup(str(market.get(field) or ""))
+        if pair is not None:
+            left, right = pair
+            return left in NCAAF_ALLOWED_SCHOOLS and right in NCAAF_ALLOWED_SCHOOLS
+
+    # Fallback: parse exact ticker matchup suffix (e.g. KXNCAAFGAME-26DEC12NAVYARMY-ARMY)
+    m = re.match(r"^KXNCAAF[A-Z]+-\d{2}[A-Z]{3}\d{2}([A-Z]+)-([A-Z]+)$", ticker)
+    if m:
+        matchup, target = m.group(1), m.group(2)
+        if target in NCAAF_ALLOWED_TICKER_CODES:
+            opp = None
+            if matchup.startswith(target) and len(matchup) > len(target):
+                opp = matchup[len(target):]
+            elif matchup.endswith(target) and len(matchup) > len(target):
+                opp = matchup[:-len(target)]
+            if opp in NCAAF_ALLOWED_TICKER_CODES:
+                return True
+
+    return False
 
 
 class SportsSeasonRouter:
