@@ -125,9 +125,12 @@ def test_main_multi_market_splits_budget_and_recovers_once(monkeypatch):
             sweep_enabled_flags.append(b.kwargs["auto_sweep_shard0_enabled"])
             b.stop.assert_awaited_once()
 
-        # Distinct durable spool path per bot and exactly one Shard 0 sweep coordinator
+        # Distinct durable spool path per bot, shared rate limiter (om + inv_manager), and one Shard 0 sweep coordinator
         assert len(spool_paths) == 4
         assert sweep_enabled_flags == [False, True, False, False]
+        for b in created_bots:
+            assert b.om.rate_limiter is created_bots[0].om.rate_limiter
+            assert b.inv_manager.rate_limiter is created_bots[0].om.rate_limiter
 
         # Global orphan recovery runs exactly once on bots[0]
         created_bots[0].om.sync_and_recover_state.assert_awaited_once()
@@ -321,5 +324,97 @@ def test_main_single_market_restart_reconciles_inactive_slot_spools(tmp_path, mo
         assert len(created) == 1
         called_paths = [call.kwargs["spool_path"] for call in created[0].inv_manager.reconcile_dirty_spool.call_args_list]
         assert called_paths == [str(base), str(slot0), str(slot1)]
+
+    asyncio.run(_run())
+
+
+def test_inventory_manager_acquires_shared_rate_limiter():
+    from data.inventory_manager import InventoryManager
+
+    ws_client = MagicMock()
+    limiter = MagicMock()
+    inv = InventoryManager(ws_client, rate_limiter=limiter)
+
+    mock_balance_resp = MagicMock(status_code=200)
+    mock_balance_resp.json.return_value = {"balance": 19535, "portfolio_value": 0}
+
+    mock_positions_resp = MagicMock(status_code=200)
+    mock_positions_resp.json.return_value = {"market_positions": [], "cursor": ""}
+
+    with (
+        patch("data.inventory_manager.get_auth_headers", return_value={}),
+        patch(
+            "data.inventory_manager.requests.get",
+            side_effect=[mock_balance_resp, mock_positions_resp, mock_positions_resp],
+        ),
+    ):
+        assert inv._fetch_balance() == 19535
+        assert inv._fetch_positions() == []
+        assert inv._fetch_ticker_positions("KXNBAGAME-TEST") == {}
+
+    assert limiter.acquire_sync.call_count == 3
+
+
+def test_never_started_bot_stop_checks_orders_without_requiring_ws_feed():
+    from strategy.market_maker import AvellanedaStoikovBot
+
+    def _make_stub_bot(generation=None, cancel_ok=True, ws_connected=False):
+        bot = object.__new__(AvellanedaStoikovBot)
+        bot.ticker = "KXNBAGAME-STAGGER"
+        bot._stopping = False
+        bot.running = False
+        bot._ingestion_failed = False
+        bot._fill_connection_generation = generation
+        bot._ws_task = None
+        bot._strategy_task = None
+        bot._sync_task = None
+        bot._snapshot_task = None
+        bot._background_tasks = set()
+        bot.current_bid_id = None
+        bot.current_ask_id = None
+        bot.auto_sweep_reverse_enabled = False
+        bot.polymarket_anchor_enabled = False
+
+        bot.ws_client = MagicMock()
+        bot.ws_client.is_connected = ws_connected
+        bot.ws_client.connection_generation = generation
+        bot.ws_client.__dict__["_ingestion_failure"] = None
+
+        bot.om = MagicMock()
+        bot.om.active_orders = {}
+        bot.om.record_pnl_snapshot_async = AsyncMock()
+        bot.om.close = MagicMock()
+
+        bot.inv_manager = MagicMock()
+        bot.inv_manager._fill_failure = None
+        bot.inv_manager._fill_count = 0
+        bot.inv_manager._fill_worker = None
+        bot.inv_manager.get_pnl_summary.return_value = {}
+        bot.inv_manager.get_position.return_value = 0
+        bot.inv_manager.close_fill_ingestion = AsyncMock(return_value=True)
+        bot.inv_manager.close_spool_deferred = AsyncMock()
+
+        bot._cancel_all_quotes = AsyncMock(return_value=cancel_ok)
+        bot._escalate_to_kill_switch = AsyncMock(return_value=cancel_ok)
+        bot._verified_ticker_positions = AsyncMock(return_value={})
+        bot._is_inventory_flat = MagicMock(return_value=True)
+        bot._stop_polymarket_anchor = AsyncMock()
+        return bot
+
+    async def _run():
+        # 1. Never-started bot with clean cancel + flat exchange position succeeds
+        clean_bot = _make_stub_bot(generation=None, cancel_ok=True)
+        assert await clean_bot.stop() is True
+        clean_bot._cancel_all_quotes.assert_awaited_once()
+        clean_bot.om.close.assert_called_once()
+
+        # 2. Never-started bot with failed order cancellation still fails closed
+        failed_cancel_bot = _make_stub_bot(generation=None, cancel_ok=False)
+        assert await failed_cancel_bot.stop() is False
+        failed_cancel_bot._escalate_to_kill_switch.assert_awaited_once()
+
+        # 3. Started bot with disconnected WS feed still fails closed
+        started_bot = _make_stub_bot(generation=1, cancel_ok=True, ws_connected=False)
+        assert await started_bot.stop() is False
 
     asyncio.run(_run())
