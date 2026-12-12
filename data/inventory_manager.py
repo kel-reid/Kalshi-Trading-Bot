@@ -445,14 +445,14 @@ class InventoryManager:
             except Exception as e:
                 logger.error(f"Error during periodic inventory reconciliation: {e}")
 
-    async def reconcile_dirty_spool(self, reconciler=None) -> bool:
+    async def reconcile_dirty_spool(self, reconciler=None, spool_path: Optional[str] = None) -> bool:
         """
         If the write-ahead fill spool is flagged dirty from a prior ungraceful shutdown,
         drain any pending spooled fills into the fill store, run REST reconciliation
         against Kalshi to ingest any missed exchange fills, and clear the dirty latch.
         Returns True if the spool is clean (or was reconciled cleanly), False if reconciliation failed.
         """
-        path = self._fill_spool_path or os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
+        path = spool_path or self._fill_spool_path or os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
         if not os.path.exists(path):
             return True
 

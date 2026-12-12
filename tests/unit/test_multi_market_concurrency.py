@@ -86,6 +86,8 @@ def test_main_multi_market_splits_budget_and_recovers_once(monkeypatch):
                 self.om.get_portfolio_balances = MagicMock(
                     return_value={"total_balance_dollars": 195.0, "shard_balances": {0: 195.0, 3: 0.0}}
                 )
+                self.inv_manager = MagicMock()
+                self.inv_manager.reconcile_dirty_spool = AsyncMock(return_value=True)
                 self.request_stop = MagicMock()
                 self.stop = AsyncMock(return_value=True)
                 created_bots.append(self)
@@ -153,6 +155,8 @@ def test_main_multi_market_clamps_count_to_max_position_contracts(monkeypatch):
                 self.shard0_reserve_dollars = kwargs.get("shard0_reserve_dollars", 1.0)
                 self.om = MagicMock()
                 self.om.sync_and_recover_state = AsyncMock()
+                self.inv_manager = MagicMock()
+                self.inv_manager.reconcile_dirty_spool = AsyncMock(return_value=True)
                 self.request_stop = MagicMock()
                 self.stop = AsyncMock(return_value=True)
                 created_bots.append(self)
@@ -191,6 +195,8 @@ def test_main_multi_market_startup_abort_escalates_on_unconfirmed_stop(monkeypat
                 self.ticker = kwargs["ticker"]
                 self.shard0_reserve_dollars = kwargs.get("shard0_reserve_dollars", 1.0)
                 self.om = MagicMock()
+                self.inv_manager = MagicMock()
+                self.inv_manager.reconcile_dirty_spool = AsyncMock(return_value=True)
                 self.request_stop = MagicMock()
                 self.stop = AsyncMock(return_value=(kwargs["ticker"] != "KXNBAGAME-B"))
                 created_bots.append(self)
@@ -237,5 +243,83 @@ def test_main_multi_market_startup_abort_escalates_on_unconfirmed_stop(monkeypat
         fake_killer.trigger_synchronous.assert_called_once()
         for b in created_bots:
             b.stop.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_discover_and_reconcile_all_existing_spools_on_market_count_changes(tmp_path, monkeypatch):
+    async def _run():
+        base = tmp_path / "fills.sqlite3"
+        slot0 = tmp_path / "fills_slot0.sqlite3"
+        slot1 = tmp_path / "fills_slot1.sqlite3"
+        slot2 = tmp_path / "fills_slot2.sqlite3"
+        for p in (base, slot0, slot1, slot2):
+            p.write_text("stub")
+        # Unrelated file should be ignored
+        (tmp_path / "other.sqlite3").write_text("ignore")
+
+        found = bot_main._discover_existing_spool_paths(str(base))
+        assert found == [str(base), str(slot0), str(slot1), str(slot2)]
+
+        # Reconciling all spools recovers base + active + inactive slots
+        inv = MagicMock()
+        inv.reconcile_dirty_spool = AsyncMock(return_value=True)
+        await bot_main._reconcile_all_existing_spools(inv, str(base))
+        called_paths = [call.kwargs["spool_path"] for call in inv.reconcile_dirty_spool.call_args_list]
+        assert called_paths == [str(base), str(slot0), str(slot1), str(slot2)]
+
+        # If any inactive slot fails reconciliation, startup fails closed
+        async def _fail_slot2(spool_path=None):
+            return spool_path != str(slot2)
+
+        inv_fail = MagicMock()
+        inv_fail.reconcile_dirty_spool = AsyncMock(side_effect=_fail_slot2)
+        raised = False
+        try:
+            await bot_main._reconcile_all_existing_spools(inv_fail, str(base))
+        except RuntimeError:
+            raised = True
+        assert raised is True
+
+    asyncio.run(_run())
+
+
+def test_main_single_market_restart_reconciles_inactive_slot_spools(tmp_path, monkeypatch):
+    async def _run():
+        base = tmp_path / "fills.sqlite3"
+        slot0 = tmp_path / "fills_slot0.sqlite3"
+        slot1 = tmp_path / "fills_slot1.sqlite3"
+        for p in (base, slot0, slot1):
+            p.write_text("stub")
+
+        monkeypatch.setenv("FILL_SPOOL_PATH", str(base))
+        monkeypatch.setattr(config, "MAX_CONCURRENT_MARKETS", 1)
+
+        created = []
+
+        class FakeSingleBot:
+            def __init__(self, **kwargs):
+                self.ticker = kwargs["ticker"]
+                self.om = MagicMock()
+                self.inv_manager = MagicMock()
+                self.inv_manager.reconcile_dirty_spool = AsyncMock(return_value=True)
+                self.request_stop = MagicMock()
+                self.stop = AsyncMock(return_value=True)
+                created.append(self)
+
+            async def start(self):
+                return None
+
+        with (
+            patch("utils.market_discovery.discover_active_market_async", AsyncMock(return_value="KXNBAGAME-ONLY")),
+            patch.object(bot_main, "AvellanedaStoikovBot", FakeSingleBot),
+            patch.object(bot_main, "KillSwitch", return_value=MagicMock(trigger=AsyncMock(), trigger_synchronous=MagicMock())),
+            patch.object(bot_main.signal, "signal"),
+        ):
+            await bot_main.main()
+
+        assert len(created) == 1
+        called_paths = [call.kwargs["spool_path"] for call in created[0].inv_manager.reconcile_dirty_spool.call_args_list]
+        assert called_paths == [str(base), str(slot0), str(slot1)]
 
     asyncio.run(_run())

@@ -19,6 +19,29 @@ from strategy.market_maker import AvellanedaStoikovBot
 from execution.kill_switch import KillSwitch
 
 
+def _discover_existing_spool_paths(base_spool_path: str) -> list[str]:
+    """Returns the base fill spool path and all existing *_slot* sibling spool paths."""
+    base = Path(base_spool_path)
+    paths: list[str] = []
+    if base.exists():
+        paths.append(str(base))
+    if base.parent.exists():
+        pattern = f"{base.stem}_slot*{base.suffix}"
+        for match in sorted(base.parent.glob(pattern)):
+            match_str = str(match)
+            if match.is_file() and match_str not in paths:
+                paths.append(match_str)
+    return paths
+
+
+async def _reconcile_all_existing_spools(inv_manager, base_spool_path: str) -> None:
+    """Reconciles every existing base and slot spool path; fails closed if any fails."""
+    for spool_path in _discover_existing_spool_paths(base_spool_path):
+        ok = await inv_manager.reconcile_dirty_spool(spool_path=spool_path)
+        if not ok:
+            raise RuntimeError(f"Fill spool reconciliation failed for {spool_path}; refusing to resume trading.")
+
+
 async def main():
     from config import (
         ENVIRONMENT,
@@ -135,6 +158,10 @@ async def main():
             dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
         )
         killer = KillSwitch(bot.om)
+        base_spool_path = os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
+        existing_spools = _discover_existing_spool_paths(base_spool_path)
+        if any("_slot" in Path(p).stem for p in existing_spools):
+            await _reconcile_all_existing_spools(bot.inv_manager, base_spool_path)
 
         if shutdown_event.is_set():
             print("Shutdown requested during bot initialization; cleaning up resting quotes and aborting startup.")
@@ -251,8 +278,9 @@ async def main():
     print("Starting Multi-Market Avellaneda-Stoikov Orchestrator... Press Ctrl+C to Kill.")
     killer = KillSwitch(bots[0].om)
 
-    # Single global orphan recovery BEFORE launching concurrent bots so bots do not cancel each other's orders
+    # Single global orphan recovery + reconcile ALL existing spools (base + active + inactive slots)
     await bots[0].om.sync_and_recover_state()
+    await _reconcile_all_existing_spools(bots[0].inv_manager, str(base_spool))
 
     if shutdown_event.is_set():
         print("Shutdown requested during multi-market initialization; aborting startup.")
