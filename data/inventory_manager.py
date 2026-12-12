@@ -66,9 +66,16 @@ class InventoryManager:
     Hydrates initial state via REST and updates via WebSocket 'fill' events.
     Integrates PnLTracker for FIFO trade matching and mark-to-market accounting.
     """
-    def __init__(self, ws_client, pnl_tracker: Optional[PnLTracker] = None, fill_store=None):
+    def __init__(
+        self,
+        ws_client,
+        pnl_tracker: Optional[PnLTracker] = None,
+        fill_store=None,
+        fill_spool_path: Optional[str] = None,
+    ):
         self.ws_client = ws_client
         self.fill_store = fill_store
+        self._fill_spool_path = fill_spool_path
         self._fill_spool = None
         self._spool_lock = asyncio.Lock()
         self._fill_wakeup = asyncio.Event()
@@ -438,14 +445,14 @@ class InventoryManager:
             except Exception as e:
                 logger.error(f"Error during periodic inventory reconciliation: {e}")
 
-    async def reconcile_dirty_spool(self, reconciler=None) -> bool:
+    async def reconcile_dirty_spool(self, reconciler=None, spool_path: Optional[str] = None) -> bool:
         """
         If the write-ahead fill spool is flagged dirty from a prior ungraceful shutdown,
         drain any pending spooled fills into the fill store, run REST reconciliation
         against Kalshi to ingest any missed exchange fills, and clear the dirty latch.
         Returns True if the spool is clean (or was reconciled cleanly), False if reconciliation failed.
         """
-        path = os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
+        path = spool_path or self._fill_spool_path or os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
         if not os.path.exists(path):
             return True
 
@@ -890,7 +897,7 @@ class InventoryManager:
         if self.fill_store is not None:
             if self._fill_spool is not None:
                 raise RuntimeError("fill ingestion already started")
-            path = os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
+            path = self._fill_spool_path or os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3")
             if auto_reconcile:
                 await self.reconcile_dirty_spool()
             try:
