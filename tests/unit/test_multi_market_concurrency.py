@@ -355,6 +355,89 @@ def test_inventory_manager_acquires_shared_rate_limiter():
     assert limiter.acquire_sync.call_count == 3
 
 
+def test_inventory_manager_retries_on_http_429_and_honors_retry_after():
+    from data.inventory_manager import InventoryManager
+
+    ws_client = MagicMock()
+    limiter = MagicMock()
+    inv = InventoryManager(ws_client, rate_limiter=limiter)
+
+    resp_429 = MagicMock(status_code=429, headers={"Retry-After": "0.25"}, text="too_many_requests")
+    resp_ok_balance = MagicMock(status_code=200)
+    resp_ok_balance.json.return_value = {"balance": 19535, "portfolio_value": 0}
+
+    resp_ok_positions = MagicMock(status_code=200)
+    resp_ok_positions.json.return_value = {"market_positions": [], "cursor": ""}
+
+    with (
+        patch("data.inventory_manager.get_auth_headers", return_value={}),
+        patch("data.inventory_manager.time.sleep") as mock_sleep,
+        patch(
+            "data.inventory_manager.requests.get",
+            side_effect=[resp_429, resp_ok_balance, resp_429, resp_ok_positions],
+        ),
+    ):
+        assert inv._fetch_balance() == 19535
+        assert inv._fetch_positions() == []
+
+    assert limiter.acquire_sync.call_count == 4
+    assert mock_sleep.call_count == 2
+    mock_sleep.assert_any_call(0.25)
+
+
+def test_inventory_manager_429_exhausted_returns_none():
+    from data.inventory_manager import InventoryManager
+
+    ws_client = MagicMock()
+    inv = InventoryManager(ws_client)
+    resp_429 = MagicMock(status_code=429, headers={}, text="too_many_requests")
+
+    with (
+        patch("data.inventory_manager.get_auth_headers", return_value={}),
+        patch("data.inventory_manager.time.sleep") as mock_sleep,
+        patch("data.inventory_manager.requests.get", return_value=resp_429) as mock_get,
+    ):
+        assert inv._fetch_balance() is None
+
+    # 1 initial attempt + 3 retries
+    assert mock_get.call_count == 4
+    assert mock_sleep.call_count == 3
+
+
+def test_reconcile_dirty_spool_paces_fill_reconciler(tmp_path):
+    from data.fill_spool import FillSpool
+    from data.inventory_manager import InventoryManager
+
+    spool_path = tmp_path / "dirty_spool.sqlite3"
+    spool = FillSpool(str(spool_path))
+    spool.set_dirty()
+    spool.close()
+
+    fill_store = MagicMock()
+    fill_store.initialize.return_value = True
+    inv = InventoryManager(MagicMock(), fill_store=fill_store, fill_spool_path=str(spool_path))
+
+    captured_kwargs = {}
+
+    class FakeReconciler:
+        def __init__(self, *args, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        async def reconcile(self):
+            return MagicMock(pages=1, persisted=0)
+
+    async def _run():
+        with (
+            patch("data.fill_reconciliation.FillReconciler", FakeReconciler),
+            patch("data.inventory_manager.asyncio.sleep", new_callable=AsyncMock) as mock_async_sleep,
+        ):
+            assert await inv.reconcile_dirty_spool() is True
+            assert captured_kwargs["min_interval"] >= 0.25
+            mock_async_sleep.assert_awaited_once_with(1.5)
+
+    asyncio.run(_run())
+
+
 def test_never_started_bot_stop_checks_orders_without_requiring_ws_feed():
     from strategy.market_maker import AvellanedaStoikovBot
 

@@ -140,13 +140,44 @@ class InventoryManager:
         if limiter is not None:
             limiter.acquire_sync()
 
+    def _get_with_rate_limit_retry(
+        self,
+        sign_path: str,
+        params: Optional[Dict[str, Any]] = None,
+        max_retries: int = 3,
+    ):
+        """Perform a rate-limited GET with bounded backoff retry on HTTP 429."""
+        for attempt in range(max_retries + 1):
+            self._acquire_rate_limit()
+            headers = get_auth_headers(method="GET", sign_path=sign_path)
+            with measure_latency("GET", sign_path):
+                response = requests.get(
+                    BASE_URL + sign_path,
+                    headers=headers,
+                    params=params,
+                    timeout=10,
+                    verify=certifi.where(),
+                )
+            if response.status_code != 429 or attempt >= max_retries:
+                return response
+            delay = min(10.0, 0.5 * (2 ** attempt))
+            retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+            if retry_after:
+                try:
+                    delay = float(retry_after)
+                except (TypeError, ValueError):
+                    pass
+            delay = max(0.1, min(10.0, delay))
+            logger.warning(
+                f"Rate limited (429) on {sign_path}; retrying in {delay:.2f}s "
+                f"(attempt {attempt + 1}/{max_retries})."
+            )
+            time.sleep(delay)
+
     def _fetch_balance(self) -> Optional[int]:
         """Fetch cash balance via REST."""
         sign_path = "/trade-api/v2/portfolio/balance"
-        self._acquire_rate_limit()
-        headers = get_auth_headers(method="GET", sign_path=sign_path)
-        with measure_latency("GET", "/trade-api/v2/portfolio/balance"):
-            response = requests.get(BASE_URL + sign_path, headers=headers, timeout=10, verify=certifi.where())
+        response = self._get_with_rate_limit_retry(sign_path)
         if response.status_code == 200:
             try:
                 data = response.json()
@@ -175,10 +206,7 @@ class InventoryManager:
         cursors = set()
         try:
             while True:
-                self._acquire_rate_limit()
-                headers = get_auth_headers(method="GET", sign_path=path)
-                with measure_latency("GET", path):
-                    response = requests.get(BASE_URL + path, headers=headers, params=params, timeout=10, verify=certifi.where())
+                response = self._get_with_rate_limit_retry(path, params=params)
                 if response.status_code != 200:
                     return None
                 data = response.json()
@@ -211,10 +239,7 @@ class InventoryManager:
     def _fetch_positions(self) -> Optional[List[Dict[str, Any]]]:
         """Fetch positions via REST."""
         sign_path = "/trade-api/v2/portfolio/positions"
-        self._acquire_rate_limit()
-        headers = get_auth_headers(method="GET", sign_path=sign_path)
-        with measure_latency("GET", "/trade-api/v2/portfolio/positions"):
-            response = requests.get(BASE_URL + sign_path, headers=headers, params={"limit": 200}, timeout=10, verify=certifi.where())
+        response = self._get_with_rate_limit_retry(sign_path, params={"limit": 200})
         if response.status_code == 200:
             try:
                 data = response.json()
@@ -511,14 +536,14 @@ class InventoryManager:
                     await asyncio.to_thread(spool.close)
                     return False
 
-                # 3. Run REST reconciliation against Kalshi fills API
+                # 3. Run REST reconciliation against Kalshi fills API (paced to preserve startup rate limit headroom)
                 if reconciler is None:
                     from data.fill_reconciliation import FillReconciler
                     reconciler = FillReconciler(
                         self.fill_store,
                         BASE_URL,
                         get_auth_headers,
-                        min_interval=0.1,
+                        min_interval=0.25,
                     )
 
                 try:
@@ -527,6 +552,8 @@ class InventoryManager:
                         "Startup fill reconciliation completed: %s pages visited, %s records persisted.",
                         report.pages, report.persisted,
                     )
+                    # Allow Kalshi's rolling rate-limit window to drain before startup hydration
+                    await asyncio.sleep(1.5)
                 except Exception as e:
                     logger.error("REST fill reconciliation failed during startup reconciliation: %s", e)
                     await asyncio.to_thread(spool.close)
