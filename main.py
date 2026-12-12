@@ -9,8 +9,10 @@ quotes on termination, and launches the websocket and quoting loops.
 """
 
 import asyncio
+import os
 import signal
 import sys
+from pathlib import Path
 
 
 from strategy.market_maker import AvellanedaStoikovBot
@@ -183,10 +185,12 @@ async def main():
         return
 
     # Multi-market concurrent path (splits risk budgets across len(tickers) games)
+    if MAX_POSITION_CONTRACTS > 0 and len(tickers) > MAX_POSITION_CONTRACTS:
+        tickers = tickers[:MAX_POSITION_CONTRACTS]
     count = len(tickers)
     per_market_order_dollars = max(1.0, ORDER_DOLLARS / count)
     per_market_order_size = max(1, ORDER_SIZE // count)
-    per_market_max_pos = max(1, MAX_POSITION_CONTRACTS // count) if MAX_POSITION_CONTRACTS > 0 else 0
+    per_market_max_pos = (MAX_POSITION_CONTRACTS // count) if MAX_POSITION_CONTRACTS > 0 else 0
     per_market_max_hedge = max(5, MAX_HEDGE_INVENTORY // count)
 
     # Automatically allocate Shard 0 reserve proportionally when markets span multiple shards
@@ -197,6 +201,14 @@ async def main():
     shard0_count = sum(1 for idx in ticker_shards.values() if idx in (0, None))
     other_shard_count = count - shard0_count
     effective_shard0_reserve = SHARD0_RESERVE_DOLLARS
+
+    # Designate a single non-Shard-0 bot to perform Shard 0 sweeps to prevent double-claiming surplus
+    sweep_coordinator_idx = next(
+        (idx for idx, t in enumerate(tickers) if ticker_shards[t] not in (0, None)),
+        None,
+    )
+
+    base_spool = Path(os.environ.get("FILL_SPOOL_PATH", "data/fill_spool.sqlite3"))
 
     bots = [
         AvellanedaStoikovBot(
@@ -209,13 +221,14 @@ async def main():
             max_position_contracts=per_market_max_pos,
             target_preference=t,
             auto_rotate=False,
-            auto_sweep_shard0_enabled=(other_shard_count > 0),
+            auto_sweep_shard0_enabled=(idx == sweep_coordinator_idx),
             auto_sweep_reverse_enabled=False,
             shard0_reserve_dollars=effective_shard0_reserve,
             dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
             skip_startup_recovery=True,
+            fill_spool_path=str(base_spool.with_name(f"{base_spool.stem}_slot{idx}{base_spool.suffix}")),
         )
-        for t in tickers
+        for idx, t in enumerate(tickers)
     ]
 
     if shard0_count > 0 and other_shard_count > 0:
@@ -244,9 +257,14 @@ async def main():
     if shutdown_event.is_set():
         print("Shutdown requested during multi-market initialization; aborting startup.")
         await killer.trigger()
+        all_clean = True
         for b in bots:
             b.request_stop()
-            await b.stop()
+            if not await b.stop():
+                all_clean = False
+        if not all_clean:
+            killer.trigger_synchronous()
+            raise RuntimeError("Shutdown failed: active orders could not be confirmed cancelled on exchange.")
         return
 
     bot_tasks = [asyncio.create_task(b.start()) for b in bots]

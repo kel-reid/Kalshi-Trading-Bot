@@ -528,6 +528,10 @@ def discover_active_markets(
             break
         selected.append(ticker)
         excluded.append(ticker)
+        if ticker.count("-") >= 2:
+            event_prefix = ticker.rsplit("-", 1)[0]
+            if event_prefix not in excluded:
+                excluded.append(event_prefix)
 
     return selected
 

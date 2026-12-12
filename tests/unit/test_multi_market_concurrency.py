@@ -12,7 +12,7 @@ from utils.market_discovery import discover_active_markets
 
 
 def test_discover_active_markets_returns_distinct_ordered_tickers():
-    sequence = ["KXNBAGAME-A", "KXNBAGAME-B", "KXNCAAFGAME-C", None]
+    sequence = ["KXNBAGAME-26DEC12A-YES", "KXNBAGAME-26DEC12B-YES", "KXNCAAFGAME-26DEC12C-YES", None]
     seen_excludes = []
 
     def fake_discover(*args, **kwargs):
@@ -22,12 +22,16 @@ def test_discover_active_markets_returns_distinct_ordered_tickers():
     with patch("utils.market_discovery.discover_active_market", side_effect=fake_discover):
         result = discover_active_markets(max_markets=4, target_preference="SPORTS")
 
-    assert result == ["KXNBAGAME-A", "KXNBAGAME-B", "KXNCAAFGAME-C"]
+    assert result == ["KXNBAGAME-26DEC12A-YES", "KXNBAGAME-26DEC12B-YES", "KXNCAAFGAME-26DEC12C-YES"]
     assert seen_excludes == [
         [],
-        ["KXNBAGAME-A"],
-        ["KXNBAGAME-A", "KXNBAGAME-B"],
-        ["KXNBAGAME-A", "KXNBAGAME-B", "KXNCAAFGAME-C"],
+        ["KXNBAGAME-26DEC12A-YES", "KXNBAGAME-26DEC12A"],
+        ["KXNBAGAME-26DEC12A-YES", "KXNBAGAME-26DEC12A", "KXNBAGAME-26DEC12B-YES", "KXNBAGAME-26DEC12B"],
+        [
+            "KXNBAGAME-26DEC12A-YES", "KXNBAGAME-26DEC12A",
+            "KXNBAGAME-26DEC12B-YES", "KXNBAGAME-26DEC12B",
+            "KXNCAAFGAME-26DEC12C-YES", "KXNCAAFGAME-26DEC12C",
+        ],
     ]
 
 
@@ -105,6 +109,8 @@ def test_main_multi_market_splits_budget_and_recovers_once(monkeypatch):
 
         assert len(created_bots) == 4
         # Budget split evenly across 4 markets, and Shard 0 automatically reserves 1/4 ($48.75)
+        spool_paths = set()
+        sweep_enabled_flags = []
         for b in created_bots:
             assert b.kwargs["order_dollars"] == 6.25
             assert b.kwargs["max_position_contracts"] == 12
@@ -113,11 +119,123 @@ def test_main_multi_market_splits_budget_and_recovers_once(monkeypatch):
             assert b.kwargs["auto_sweep_reverse_enabled"] is False
             assert b.kwargs["skip_startup_recovery"] is True
             assert b.shard0_reserve_dollars == 48.75
+            spool_paths.add(b.kwargs["fill_spool_path"])
+            sweep_enabled_flags.append(b.kwargs["auto_sweep_shard0_enabled"])
             b.stop.assert_awaited_once()
+
+        # Distinct durable spool path per bot and exactly one Shard 0 sweep coordinator
+        assert len(spool_paths) == 4
+        assert sweep_enabled_flags == [False, True, False, False]
 
         # Global orphan recovery runs exactly once on bots[0]
         created_bots[0].om.sync_and_recover_state.assert_awaited_once()
         for b in created_bots[1:]:
             b.om.sync_and_recover_state.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_main_multi_market_clamps_count_to_max_position_contracts(monkeypatch):
+    async def _run():
+        tickers = ["KXNBAGAME-A", "KXNBAGAME-B", "KXNBAGAME-C", "KXNBAGAME-D"]
+        monkeypatch.setattr(config, "MAX_CONCURRENT_MARKETS", 4)
+        monkeypatch.setattr(config, "ORDER_DOLLARS", 20.0)
+        monkeypatch.setattr(config, "ORDER_SIZE", 4)
+        monkeypatch.setattr(config, "MAX_POSITION_CONTRACTS", 2)
+        monkeypatch.setattr(config, "MAX_HEDGE_INVENTORY", 10)
+
+        created_bots = []
+
+        class FakeBot:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.ticker = kwargs["ticker"]
+                self.shard0_reserve_dollars = kwargs.get("shard0_reserve_dollars", 1.0)
+                self.om = MagicMock()
+                self.om.sync_and_recover_state = AsyncMock()
+                self.request_stop = MagicMock()
+                self.stop = AsyncMock(return_value=True)
+                created_bots.append(self)
+
+            async def start(self):
+                return None
+
+        with (
+            patch("utils.market_discovery.discover_active_markets_async", AsyncMock(return_value=tickers)),
+            patch("utils.market_discovery.get_market_exchange_index", return_value=3),
+            patch.object(bot_main, "AvellanedaStoikovBot", FakeBot),
+            patch.object(bot_main, "KillSwitch", return_value=MagicMock(trigger=AsyncMock(), trigger_synchronous=MagicMock())),
+            patch.object(bot_main.signal, "signal"),
+        ):
+            await bot_main.main()
+
+        # Clamped from 4 to 2 markets so sum(per_market_max_pos) == 2 <= MAX_POSITION_CONTRACTS
+        assert len(created_bots) == 2
+        assert sum(b.kwargs["max_position_contracts"] for b in created_bots) == 2
+
+    asyncio.run(_run())
+
+
+def test_main_multi_market_startup_abort_escalates_on_unconfirmed_stop(monkeypatch):
+    async def _run():
+        tickers = ["KXNBAGAME-A", "KXNBAGAME-B"]
+        monkeypatch.setattr(config, "MAX_CONCURRENT_MARKETS", 2)
+        monkeypatch.setattr(config, "MAX_POSITION_CONTRACTS", 10)
+        monkeypatch.setattr(config, "MAX_HEDGE_INVENTORY", 20)
+
+        created_bots = []
+
+        class FakeBot:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.ticker = kwargs["ticker"]
+                self.shard0_reserve_dollars = kwargs.get("shard0_reserve_dollars", 1.0)
+                self.om = MagicMock()
+                self.request_stop = MagicMock()
+                self.stop = AsyncMock(return_value=(kwargs["ticker"] != "KXNBAGAME-B"))
+                created_bots.append(self)
+
+            async def start(self):
+                return None
+
+        captured_handler = {}
+        fake_killer = MagicMock()
+        fake_killer.trigger = AsyncMock()
+        fake_killer.trigger_synchronous = MagicMock()
+
+        async def _abort_on_recover():
+            captured_handler["fn"](15)
+
+        def _register_signal(sig, fn):
+            captured_handler["fn"] = fn
+
+        with (
+            patch("utils.market_discovery.discover_active_markets_async", AsyncMock(return_value=tickers)),
+            patch("utils.market_discovery.get_market_exchange_index", return_value=3),
+            patch.object(bot_main, "AvellanedaStoikovBot", FakeBot),
+            patch.object(bot_main, "KillSwitch", return_value=fake_killer),
+            patch.object(bot_main.signal, "signal", side_effect=_register_signal),
+        ):
+            # Trigger shutdown signal during sync_and_recover_state
+            original_init = FakeBot.__init__
+
+            def _init_with_abort(self, **kwargs):
+                original_init(self, **kwargs)
+                self.om.sync_and_recover_state = AsyncMock(side_effect=_abort_on_recover)
+
+            FakeBot.__init__ = _init_with_abort
+            try:
+                raised = False
+                try:
+                    await bot_main.main()
+                except RuntimeError:
+                    raised = True
+                assert raised is True
+            finally:
+                FakeBot.__init__ = original_init
+
+        fake_killer.trigger_synchronous.assert_called_once()
+        for b in created_bots:
+            b.stop.assert_awaited_once()
 
     asyncio.run(_run())

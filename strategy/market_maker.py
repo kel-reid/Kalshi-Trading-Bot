@@ -177,6 +177,7 @@ class AvellanedaStoikovBot:
         polymarket_max_spread_cents: Optional[float] = None,
         polymarket_max_divergence_cents: Optional[float] = None,
         skip_startup_recovery: bool = False,
+        fill_spool_path: Optional[str] = None,
     ):
         self.ticker = ticker
         self.gamma = gamma if gamma is not None else RISK_GAMMA
@@ -403,7 +404,7 @@ class AvellanedaStoikovBot:
         # Core Managers
         self.ws_client = KalshiWebsocketClient()
         self.ob_manager = OrderbookManager(self.ws_client)
-        self.inv_manager = InventoryManager(self.ws_client)
+        self.inv_manager = InventoryManager(self.ws_client, fill_spool_path=fill_spool_path)
         self.om = OrderManager()
         self.inv_manager.fill_store = FillStore(self.om.db_pool)
         self.fill_store = self.inv_manager.fill_store
