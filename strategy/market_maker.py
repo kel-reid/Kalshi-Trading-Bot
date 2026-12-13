@@ -14,7 +14,7 @@ import os
 import datetime
 from collections import deque
 from decimal import Decimal, InvalidOperation
-from typing import Optional, Union, List, Any
+from typing import Optional, Union, List, Any, Dict
 
 from data.websocket_client import KalshiWebsocketClient, FatalIngestionError
 from data.orderbook_manager import OrderbookManager
