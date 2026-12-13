@@ -14,7 +14,7 @@ import os
 import datetime
 from collections import deque
 from decimal import Decimal, InvalidOperation
-from typing import Optional, Union, List, Any
+from typing import Optional, Union, List, Any, Dict
 
 from data.websocket_client import KalshiWebsocketClient, FatalIngestionError
 from data.orderbook_manager import OrderbookManager
@@ -414,6 +414,10 @@ class AvellanedaStoikovBot:
         self.fill_store = self.inv_manager.fill_store
         
         self.running = False
+        self._tick_event = asyncio.Event()
+        self._min_tick_interval_seconds: float = 0.08
+        self._max_tick_interval_seconds: float = 1.0
+        self.ws_client.add_message_handler(self._on_ws_tick_event)
         
         # State tracking for our active quotes
         self.current_bid_id: Optional[str] = None
@@ -493,6 +497,9 @@ class AvellanedaStoikovBot:
         """Signal that the bot is stopping gracefully, coordinating shutdown across tasks."""
         self._stopping = True
         self.running = False
+        tick_ev = getattr(self, "_tick_event", None)
+        if tick_ev is not None:
+            tick_ev.set()
 
     def _is_inventory_flat(self, ticker: Optional[str] = None) -> bool:
         """Returns True only for an exactly flat local position."""
@@ -1248,6 +1255,32 @@ class AvellanedaStoikovBot:
         finally:
             self.ws_client.message_handlers.remove(on_response)
 
+    async def _on_ws_tick_event(self, message: Dict[str, Any]) -> None:
+        """Wakes the strategy loop immediately on relevant orderbook or fill messages."""
+        if not isinstance(message, dict):
+            return
+        msg_type = message.get("type")
+        if msg_type not in ("orderbook_delta", "orderbook_snapshot", "fill"):
+            return
+        payload = message.get("msg")
+        msg_ticker = payload.get("market_ticker") if isinstance(payload, dict) else None
+        if msg_ticker is None or msg_ticker == self.ticker:
+            self._tick_event.set()
+
+    async def _wait_for_next_tick(self, tick_start: float) -> None:
+        """Event-driven tick wait with debounce (80ms min, 1.0s max fallback)."""
+        min_interval = max(0.0, float(getattr(self, "_min_tick_interval_seconds", 0.08)))
+        max_interval = max(min_interval, float(getattr(self, "_max_tick_interval_seconds", 1.0)))
+        try:
+            await asyncio.wait_for(self._tick_event.wait(), timeout=max_interval)
+        except asyncio.TimeoutError:
+            pass
+        self._tick_event.clear()
+        elapsed = time.monotonic() - tick_start
+        remaining_debounce = min_interval - elapsed
+        if remaining_debounce > 0.0 and self.running:
+            await asyncio.sleep(remaining_debounce)
+
     async def _run_strategy(self):
         logger.info(f"Starting Market Maker for {self.ticker}")
         
@@ -1327,7 +1360,7 @@ class AvellanedaStoikovBot:
         logger.info("State hydrated. Beginning quoting loop.")
         self.running = True
         
-        # 4. Enter Main Loop
+        # 4. Enter Main Loop (event-driven wakeup with debounce & 1s max fallback)
         try:
             while self.running:
                 if not self.ws_client.is_connected or self.ws_client.connection_generation != generation:
@@ -1335,8 +1368,11 @@ class AvellanedaStoikovBot:
                         generation = await self._handle_connection_change(generation)
                     else:
                         raise FatalIngestionError("WebSocket connection changed; reconciliation required before resuming")
+                tick_start = time.monotonic()
                 await self._tick()
-                await asyncio.sleep(1) # Re-evaluate every 1 second
+                if not self.running:
+                    break
+                await self._wait_for_next_tick(tick_start)
         except asyncio.CancelledError:
             logger.info("Market Maker stopped.")
             raise
@@ -2101,10 +2137,9 @@ class AvellanedaStoikovBot:
             optimal_bid = optimal_ask - 1
 
         # Passive Maker Quote Clamping (Non-Hedge Mode):
-        # Prevents skewed passive A-S quotes from accidentally crossing the opposing top-of-book
-        # and incurring ~4x taker transaction fees unless an active hedge or late-taper exit is active.
-        is_late_taper_unwind = bool(self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0)
-        if self.passive_maker_clamp_enabled and abs(inventory) < hedge_threshold and not is_late_taper_unwind:
+        # Prevents skewed passive A-S quotes (including passive late-taper unwinds) from crossing
+        # the opposing top-of-book and incurring ~4x taker fees unless an active hedge is triggered.
+        if self.passive_maker_clamp_enabled and abs(inventory) < hedge_threshold:
             optimal_bid, optimal_ask = self._clamp_passive_prices(optimal_bid, optimal_ask, best_bid, best_ask)
 
         # Active Inventory Mitigation:
@@ -2229,13 +2264,15 @@ class AvellanedaStoikovBot:
             elif inventory <= -effective_max_position:
                 target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, inventory)
 
-        # In late-session reduce-only, active hedging, or paused exit continuity, cap surviving quote size
-        # at open inventory so fills cannot overshoot and flip the position into the opposite direction.
-        is_reduce_only = (self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0) or abs(inventory) >= hedge_threshold
+        # In active hedging, escalate to aggressive IOC reduce-only.
+        # In late-session taper (< 0.50) or paused exit continuity, unwind passively (GTC maker)
+        # while still capping surviving quote size at open inventory so fills cannot flip the position.
+        is_late_taper_passive = bool(self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0)
+        is_reduce_only = abs(inventory) >= hedge_threshold
         self._is_reduce_only = is_reduce_only
         self._current_hedge_threshold = hedge_threshold
         self._pause_accumulating_side = pause_accumulating_side
-        if is_reduce_only or pause_accumulating_side:
+        if is_reduce_only or is_late_taper_passive or pause_accumulating_side:
             if inventory > 0:
                 target_ask_size = self._cap_quote_size_to_inventory(quote_size, inventory)
             elif inventory < 0:
@@ -2426,8 +2463,9 @@ class AvellanedaStoikovBot:
         pre_verify_fill_count, _ = self._fill_state_counters()
         current_inv = self.inv_manager.get_position(self.ticker)
         is_hedge = (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
-        is_reduce_only = getattr(self, "_is_reduce_only", False) or (
-            self.inventory_taper_enabled and getattr(self, "_current_taper_factor", 1.0) < 0.5 and current_inv != 0
+        is_reduce_only = bool(getattr(self, "_is_reduce_only", False))
+        is_passive_exit = bool(
+            self.inventory_taper_enabled and getattr(self, "_current_taper_factor", 1.0) < 0.5
         )
         is_pause_exit = bool(getattr(self, "_pause_accumulating_side", False))
 
@@ -2435,19 +2473,30 @@ class AvellanedaStoikovBot:
         is_exit_ask = bool(is_reduce_only and current_inv > 0)
         effective_max_position = getattr(self, "_current_effective_max_position", None)
 
-        # Place new BID if needed
+        # Place new BID and ASK concurrently to minimize quote-refresh latency
         now = time.time()
         in_error_cooldown = (now - self._last_order_error_time < self._order_error_cooldown) and not is_hedge
 
-        if bid_needs_update and not in_error_cooldown:
+        def _was_recent_post_only_cross(action: str, before_mono: float) -> bool:
+            cross_map = getattr(self.om, "_post_only_cross_ts", None)
+            if isinstance(cross_map, dict):
+                ts = cross_map.get((self.ticker, "yes", action))
+                if isinstance(ts, (int, float)) and ts >= before_mono:
+                    return True
+            return False
+
+        async def _place_bid_if_needed() -> None:
+            nonlocal target_bid_size
+            if not (bid_needs_update and not in_error_cooldown):
+                return
             if new_bid is not None and self.current_bid_id is None:
-                # If entering single-sided hedge, confirm withdrawal of opposing quote first
-                if (is_reduce_only or is_pause_exit) and self.current_ask_id is not None:
+                # If entering single-sided hedge or exit-only mode, confirm withdrawal of opposing quote first
+                if (is_reduce_only or is_passive_exit or is_pause_exit) and self.current_ask_id is not None:
                     logger.warning(
                         f"Aborting hedge BID placement on {self.ticker}: opposing ASK quote {self.current_ask_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or (is_pause_exit and is_hedge)) and current_inv >= 0:
+                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_hedge)) and current_inv >= 0:
                     logger.info(
                         f"Skipping BID quote placement on {self.ticker}: short position already closed or flipped "
                         f"(current inventory: {current_inv})."
@@ -2461,7 +2510,7 @@ class AvellanedaStoikovBot:
                             target_bid_size = None
                         else:
                             target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, verified_inv)
-                    elif is_exit_bid:
+                    elif is_exit_bid or is_passive_exit:
                         target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, current_inv)
                     else:
                         capped_bid = self._apply_position_cap_headroom(
@@ -2504,9 +2553,8 @@ class AvellanedaStoikovBot:
                             target_bid_size = None
 
                     if target_bid_size is not None:
-
                         logger.info(f">> Placing new BID: {target_bid_size} YES @ {exec_bid_price}c (Shard {self.exchange_index})")
-
+                        place_started = time.monotonic()
                         self.current_bid_id = await self.om.place_order(
                             ticker=self.ticker,
                             side="yes",
@@ -2524,6 +2572,9 @@ class AvellanedaStoikovBot:
                                 self.current_bid_id = None
                                 self.current_bid_price = None
                                 self.current_bid_size = None
+                        elif _was_recent_post_only_cross("buy", place_started):
+                            self.current_bid_price = None
+                            self.current_bid_size = None
                         else:
                             self._last_order_error_time = time.time()
                             self.current_bid_price = None
@@ -2559,16 +2610,18 @@ class AvellanedaStoikovBot:
                                 self._background_tasks.add(rebal_task)
                                 rebal_task.add_done_callback(self._background_tasks.discard)
 
-        # Place new ASK if needed
-        if ask_needs_update and not in_error_cooldown:
+        async def _place_ask_if_needed() -> None:
+            nonlocal target_ask_size
+            if not (ask_needs_update and not in_error_cooldown):
+                return
             if new_ask is not None and self.current_ask_id is None:
-                # If entering single-sided hedge, confirm withdrawal of opposing quote first
-                if (is_reduce_only or is_pause_exit) and self.current_bid_id is not None:
+                # If entering single-sided hedge or exit-only mode, confirm withdrawal of opposing quote first
+                if (is_reduce_only or is_passive_exit or is_pause_exit) and self.current_bid_id is not None:
                     logger.warning(
                         f"Aborting hedge ASK placement on {self.ticker}: opposing BID quote {self.current_bid_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or (is_pause_exit and is_hedge)) and current_inv <= 0:
+                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_hedge)) and current_inv <= 0:
                     logger.info(
                         f"Skipping ASK quote placement on {self.ticker}: long position already closed or flipped "
                         f"(current inventory: {current_inv})."
@@ -2582,7 +2635,7 @@ class AvellanedaStoikovBot:
                             target_ask_size = None
                         else:
                             target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, verified_inv)
-                    elif is_exit_ask:
+                    elif is_exit_ask or is_passive_exit:
                         target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, current_inv)
                     else:
                         capped_ask = self._apply_position_cap_headroom(
@@ -2625,9 +2678,8 @@ class AvellanedaStoikovBot:
                             target_ask_size = None
 
                     if target_ask_size is not None:
-
                         logger.info(f">> Placing new ASK: {target_ask_size} YES @ {exec_ask_price}c (Shard {self.exchange_index})")
-
+                        place_started = time.monotonic()
                         self.current_ask_id = await self.om.place_order(
                             ticker=self.ticker,
                             side="yes",
@@ -2645,6 +2697,9 @@ class AvellanedaStoikovBot:
                                 self.current_ask_id = None
                                 self.current_ask_price = None
                                 self.current_ask_size = None
+                        elif _was_recent_post_only_cross("sell", place_started):
+                            self.current_ask_price = None
+                            self.current_ask_size = None
                         else:
                             self._last_order_error_time = time.time()
                             self.current_ask_price = None
@@ -2679,6 +2734,8 @@ class AvellanedaStoikovBot:
                                 rebal_task = asyncio.create_task(self.ensure_shard_collateral())
                                 self._background_tasks.add(rebal_task)
                                 rebal_task.add_done_callback(self._background_tasks.discard)
+
+        await asyncio.gather(_place_bid_if_needed(), _place_ask_if_needed())
 
 
 
@@ -3580,7 +3637,7 @@ class AvellanedaStoikovBot:
             if match is None:
                 logger.info(f"[HYBRID ANCHOR] No Polymarket match found for {self.ticker}; using pure Kalshi A-S.")
                 return
-            feed = PolymarketFeed()
+            feed = PolymarketFeed(on_update=lambda _tid: self._tick_event.set())
             feed.subscribe_token(match.target_token_id)
             await feed.fetch_rest_book_async(match.target_token_id)
             self.polymarket_match = match

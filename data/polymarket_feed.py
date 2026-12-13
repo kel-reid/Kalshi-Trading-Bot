@@ -112,9 +112,11 @@ class PolymarketFeed:
         self,
         ws_url: str = POLYMARKET_CLOB_WS_URL,
         rest_url: str = POLYMARKET_CLOB_REST_URL,
+        on_update: Optional[Any] = None,
     ):
         self.ws_url = ws_url
         self.rest_url = rest_url
+        self._on_update = on_update
         self.subscribed_tokens: Set[str] = set()
         self._unsubscribed_tokens: Set[str] = set()
         self._token_generations: Dict[str, int] = {}
@@ -128,6 +130,12 @@ class PolymarketFeed:
     def _bump_generation(self, token_id: str) -> int:
         next_gen = self._token_generations.get(token_id, 0) + 1
         self._token_generations[token_id] = next_gen
+        cb = getattr(self, "_on_update", None)
+        if callable(cb):
+            try:
+                cb(token_id)
+            except Exception:
+                pass
         return next_gen
 
     def subscribe_token(self, token_id: str) -> None:

@@ -9,6 +9,8 @@ quotes on termination, and launches the websocket and quoting loops.
 """
 
 import asyncio
+import inspect
+import math
 import os
 import signal
 import sys
@@ -40,6 +42,131 @@ async def _reconcile_all_existing_spools(inv_manager, base_spool_path: str) -> N
         ok = await inv_manager.reconcile_dirty_spool(spool_path=spool_path)
         if not ok:
             raise RuntimeError(f"Fill spool reconciliation failed for {spool_path}; refusing to resume trading.")
+
+
+async def _rebalance_shards_on_startup(om, ticker_shards: dict) -> None:
+    """
+    Sweeps idle non-zero shards (e.g., Shard 3 from previous NBA sessions) back to Shard 0
+    when today's active markets need Shard 0 liquidity, and proportionally rebalances mixed
+    Shard 0 + Shard N slates so Shard 0 markets are funded before quoting starts.
+    """
+    get_balances = getattr(om, "get_portfolio_balances", None)
+    transfer_fn = getattr(om, "transfer_intra_exchange", None)
+    if not callable(get_balances) or not callable(transfer_fn):
+        return
+
+    try:
+        balances = await asyncio.to_thread(get_balances)
+    except Exception as exc:
+        print(f"Warning: startup shard rebalance skipped (balance fetch failed: {exc}).")
+        return
+
+    if not isinstance(balances, dict):
+        return
+
+    raw_shards = balances.get("shard_balances")
+    if not isinstance(raw_shards, dict) or not raw_shards:
+        return
+
+    shard_balances: dict[int, float] = {}
+    for k, v in raw_shards.items():
+        try:
+            shard_balances[int(k)] = float(v)
+        except (TypeError, ValueError):
+            continue
+
+    if not ticker_shards or any(s is None or isinstance(s, bool) for s in ticker_shards.values()):
+        print("Warning: startup shard rebalance deferred because one or more market shard identities are unconfirmed.")
+        return
+
+    normalized_ticker_shards = {}
+    for t, s in ticker_shards.items():
+        try:
+            normalized_ticker_shards[t] = int(s)
+        except (TypeError, ValueError):
+            print(f"Warning: startup shard rebalance deferred due to invalid shard identity for {t}: {s!r}.")
+            return
+
+    active_shards = set(normalized_ticker_shards.values())
+    total_count = len(normalized_ticker_shards)
+    shard0_count = sum(1 for s in normalized_ticker_shards.values() if s == 0)
+    total_balance = float(balances.get("total_balance_dollars") or sum(shard_balances.values()))
+
+    baseline_shard0 = shard_balances.get(0, 0.0)
+    total_moved_to_shard0 = 0.0
+
+    # Phase 1: Sweep every idle non-zero shard (not used by any selected market) back to Shard 0
+    for shard_idx, bal in sorted(shard_balances.items()):
+        if shard_idx == 0 or shard_idx in active_shards:
+            continue
+        sweep_amt = math.floor(bal * 100.0) / 100.0
+        if sweep_amt >= 1.0:
+            print(
+                f"Startup Shard Rebalance: Sweeping ${sweep_amt:.2f} from idle Shard {shard_idx} -> Shard 0 "
+                f"(active shards: {sorted(active_shards)})."
+            )
+            ok = await asyncio.to_thread(
+                transfer_fn,
+                source_shard=shard_idx,
+                destination_shard=0,
+                amount_dollars=sweep_amt,
+            )
+            if ok:
+                total_moved_to_shard0 += sweep_amt
+                shard_balances[shard_idx] = max(0.0, bal - sweep_amt)
+
+    # Phase 2: If both Shard 0 and non-zero shards are active, ensure Shard 0 meets its proportional share
+    if shard0_count > 0 and len(active_shards) > 1 and total_balance > 0.0:
+        projected_shard0 = baseline_shard0 + total_moved_to_shard0
+        target_shard0 = round(total_balance * (shard0_count / total_count), 2)
+        deficit = round(target_shard0 - projected_shard0, 2)
+        if deficit >= 1.0:
+            for shard_idx in sorted(s for s in active_shards if s != 0):
+                if deficit < 1.0:
+                    break
+                count_s = sum(1 for s in normalized_ticker_shards.values() if s == shard_idx)
+                target_s = round(total_balance * (count_s / total_count), 2)
+                bal_s = shard_balances.get(shard_idx, 0.0)
+                surplus = round(bal_s - target_s, 2)
+                move_amt = math.floor(min(deficit, surplus) * 100.0) / 100.0
+                if move_amt >= 1.0:
+                    print(
+                        f"Startup Shard Rebalance: Moving ${move_amt:.2f} surplus from Shard {shard_idx} -> Shard 0 "
+                        f"(target Shard 0: ${target_shard0:.2f})."
+                    )
+                    ok = await asyncio.to_thread(
+                        transfer_fn,
+                        source_shard=shard_idx,
+                        destination_shard=0,
+                        amount_dollars=move_amt,
+                    )
+                    if ok:
+                        total_moved_to_shard0 += move_amt
+                        deficit = round(deficit - move_amt, 2)
+                        shard_balances[shard_idx] = max(0.0, bal_s - move_amt)
+
+    # Poll briefly for Shard 0 settlement before bots begin placing orders
+    if total_moved_to_shard0 >= 1.0:
+        expected_shard0 = baseline_shard0 + total_moved_to_shard0 - 0.50
+        for attempt in range(6):
+            await asyncio.sleep(2.0)
+            invalidate_cache = getattr(om, "invalidate_balance_cache", None)
+            if callable(invalidate_cache):
+                invalidate_cache()
+            try:
+                refreshed = await asyncio.to_thread(get_balances)
+            except Exception:
+                continue
+            if isinstance(refreshed, dict):
+                ref_shards = refreshed.get("shard_balances") or {}
+                cur_s0 = float(ref_shards.get(0, 0.0))
+                if cur_s0 >= expected_shard0:
+                    print(
+                        f"Startup Shard Rebalance confirmed: Shard 0 balance is now ${cur_s0:.2f} "
+                        f"(attempt {attempt + 1}/6)."
+                    )
+                    return
+        print("Warning: Startup shard transfer accepted, continuing after settlement poll window.")
 
 
 async def main():
@@ -162,6 +289,23 @@ async def main():
         existing_spools = _discover_existing_spool_paths(base_spool_path)
         if any("_slot" in Path(p).stem for p in existing_spools):
             await _reconcile_all_existing_spools(bot.inv_manager, base_spool_path)
+
+        try:
+            raw_shard = getattr(bot, "exchange_index", None)
+            if isinstance(raw_shard, int) and not isinstance(raw_shard, bool):
+                single_shard = raw_shard
+            else:
+                single_shard = await asyncio.to_thread(get_market_exchange_index, ticker)
+            if isinstance(single_shard, int) and not isinstance(single_shard, bool) and single_shard == 0:
+                sync_fn = getattr(bot.om, "sync_and_recover_state", None)
+                if callable(sync_fn):
+                    res = sync_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                        bot.skip_startup_recovery = True
+                await _rebalance_shards_on_startup(bot.om, {ticker: 0})
+        except Exception as exc:
+            print(f"Warning: single-market startup shard rebalance skipped ({exc}).")
 
         if shutdown_event.is_set():
             print("Shutdown requested during bot initialization; cleaning up resting quotes and aborting startup.")
@@ -305,8 +449,9 @@ async def main():
     for b in bots:
         _share_orchestrator_resources(b)
 
-    # Single global orphan recovery + reconcile ALL existing spools (base + active + inactive slots)
+    # Single global orphan recovery + bidirectional shard rebalance + reconcile ALL existing spools
     await bots[0].om.sync_and_recover_state()
+    await _rebalance_shards_on_startup(bots[0].om, ticker_shards)
     await _reconcile_all_existing_spools(bots[0].inv_manager, str(base_spool))
 
     if shutdown_event.is_set():
