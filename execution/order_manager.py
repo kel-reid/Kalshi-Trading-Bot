@@ -62,23 +62,26 @@ class OrderManager:
             "data": None,
             "raw": None,
             "ts": 0.0,
+            "generation": 0,
             "lock": threading.Lock(),
         }
         self._balance_cache_ttl: float = 5.0
         self._ticker_exchange_indices: Dict[str, int] = {}
 
     def invalidate_balance_cache(self) -> None:
-        """Invalidate the shared /trade-api/v2/portfolio/balance cache."""
+        """Invalidate the shared /trade-api/v2/portfolio/balance cache and advance its generation."""
         cache = getattr(self, "_balance_cache", None)
         if not cache:
             return
         lock = cache.get("lock")
         if lock is not None:
             with lock:
+                cache["generation"] = int(cache.get("generation", 0)) + 1
                 cache["data"] = None
                 cache["raw"] = None
                 cache["ts"] = 0.0
         else:
+            cache["generation"] = int(cache.get("generation", 0)) + 1
             cache["data"] = None
             cache["raw"] = None
             cache["ts"] = 0.0
@@ -1181,6 +1184,15 @@ class OrderManager:
                     "shard_balances": dict(cached["shard_balances"]),
                 }
 
+        req_gen = 0
+        if cache is not None:
+            lock = cache.get("lock")
+            if lock is not None:
+                with lock:
+                    req_gen = int(cache.get("generation", 0))
+            else:
+                req_gen = int(cache.get("generation", 0))
+
         max_retries = 3
         base_delay = 1.0
         portfolio_limiter = getattr(self, "portfolio_rate_limiter", None)
@@ -1214,13 +1226,14 @@ class OrderManager:
                         lock = cache.get("lock")
                         if lock is not None:
                             with lock:
-                                cache["data"] = {
-                                    "total_balance_dollars": total_dollars,
-                                    "shard_balances": dict(shards),
-                                }
-                                cache["raw"] = data
-                                cache["ts"] = now_mono
-                        else:
+                                if int(cache.get("generation", 0)) == req_gen:
+                                    cache["data"] = {
+                                        "total_balance_dollars": total_dollars,
+                                        "shard_balances": dict(shards),
+                                    }
+                                    cache["raw"] = data
+                                    cache["ts"] = now_mono
+                        elif int(cache.get("generation", 0)) == req_gen:
                             cache["data"] = {
                                 "total_balance_dollars": total_dollars,
                                 "shard_balances": dict(shards),

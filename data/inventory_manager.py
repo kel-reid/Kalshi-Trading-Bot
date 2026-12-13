@@ -106,6 +106,7 @@ class InventoryManager:
         self._fill_count: int = 0
         self._pending_fills: int = 0
         self._last_fill_time: float = 0.0
+        self._last_fill_monotonic: float = 0.0
         self._last_fill_times: Dict[str, float] = {}
         self._delivered_qty_by_order_id: Dict[str, Decimal] = {}
         self._delivered_qty_by_client_order_id: Dict[str, Decimal] = {}
@@ -199,21 +200,48 @@ class InventoryManager:
         logger.error(f"Balance response missing or invalid 'balance' field: {data}")
         return None
 
+    def _invalidate_balance_cache(self) -> None:
+        """Invalidate the shared balance cache and advance its generation token."""
+        cache = getattr(self, "_balance_cache", None)
+        if not cache:
+            return
+        lock = cache.get("lock")
+        if lock is not None:
+            with lock:
+                cache["generation"] = int(cache.get("generation", 0)) + 1
+                cache["data"] = None
+                cache["raw"] = None
+                cache["ts"] = 0.0
+        else:
+            cache["generation"] = int(cache.get("generation", 0)) + 1
+            cache["data"] = None
+            cache["raw"] = None
+            cache["ts"] = 0.0
+
     def _fetch_balance(self) -> Optional[int]:
-        """Fetch cash balance via REST, reusing the shared short-TTL balance cache when fresh."""
+        """Fetch cash balance via REST, reusing the shared short-TTL balance cache when fresh and post-fill."""
         sign_path = "/trade-api/v2/portfolio/balance"
         cache = getattr(self, "_balance_cache", None)
         ttl = float(getattr(self, "_balance_cache_ttl", 5.0) or 0.0)
-        if cache and ttl > 0.0:
+        last_fill_mono = float(getattr(self, "_last_fill_monotonic", 0.0) or 0.0)
+        req_gen = 0
+        if cache is not None:
             lock = cache.get("lock")
             if lock is not None:
                 with lock:
                     cached_raw = cache.get("raw")
                     cached_ts = float(cache.get("ts") or 0.0)
+                    req_gen = int(cache.get("generation", 0))
             else:
                 cached_raw = cache.get("raw")
                 cached_ts = float(cache.get("ts") or 0.0)
-            if cached_raw is not None and (time.monotonic() - cached_ts) < ttl:
+                req_gen = int(cache.get("generation", 0))
+            if (
+                ttl > 0.0
+                and cached_raw is not None
+                and cached_ts > last_fill_mono
+                and (time.monotonic() - cached_ts) < ttl
+            ):
                 parsed = self._parse_balance_payload(cached_raw)
                 if parsed is not None:
                     return parsed
@@ -237,13 +265,14 @@ class InventoryManager:
                 lock = cache.get("lock")
                 if lock is not None:
                     with lock:
-                        cache["raw"] = data
-                        cache["data"] = {
-                            "total_balance_dollars": total_dollars,
-                            "shard_balances": shards,
-                        }
-                        cache["ts"] = now_mono
-                else:
+                        if int(cache.get("generation", 0)) == req_gen:
+                            cache["raw"] = data
+                            cache["data"] = {
+                                "total_balance_dollars": total_dollars,
+                                "shard_balances": shards,
+                            }
+                            cache["ts"] = now_mono
+                elif int(cache.get("generation", 0)) == req_gen:
                     cache["raw"] = data
                     cache["data"] = {
                         "total_balance_dollars": total_dollars,
@@ -1295,7 +1324,9 @@ class InventoryManager:
                 )
         now = time.time()
         self._last_fill_time = now
+        self._last_fill_monotonic = time.monotonic()
         self._last_fill_times[ticker] = now
+        self._invalidate_balance_cache()
         fee = round(fee, 4)
 
         # Parse timestamp and sequence index for chronological ordering

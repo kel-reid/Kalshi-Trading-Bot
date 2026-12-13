@@ -284,3 +284,81 @@ def test_main_per_slot_rotation_rebinds_killswitch_and_excludes_finished_event(m
     assert created_bots[2].om.rate_limiter is created_bots[0].om.rate_limiter
     assert created_bots[2].om.portfolio_rate_limiter is created_bots[0].om.portfolio_rate_limiter
     assert created_bots[2].om._balance_cache is created_bots[0].om._balance_cache
+
+
+def test_balance_cache_generation_blocks_inflight_stale_publish():
+    om = OrderManager()
+    om.rate_limiter = MagicMock()
+    om.portfolio_rate_limiter = MagicMock()
+    inv = InventoryManager(
+        MagicMock(),
+        rate_limiter=om.rate_limiter,
+        portfolio_rate_limiter=om.portfolio_rate_limiter,
+        balance_cache=om._balance_cache,
+        balance_cache_ttl=om._balance_cache_ttl,
+    )
+
+    pre_transfer_payload = {
+        "balance": 10000,
+        "balance_dollars": 100.0,
+        "balance_breakdown": [{"exchange_index": 0, "balance": 100.0}],
+    }
+
+    def _get_with_intervening_invalidation(*args, **kwargs):
+        # Simulates Bot B completing a transfer & invalidating cache while Bot A's GET is in flight
+        om.invalidate_balance_cache()
+        return _make_resp(200, pre_transfer_payload)
+
+    with (
+        patch("execution.order_manager.get_auth_headers", return_value={}),
+        patch("data.inventory_manager.get_auth_headers", return_value={}),
+        patch("requests.get", side_effect=_get_with_intervening_invalidation),
+    ):
+        # 1. OrderManager in-flight GET returns its payload to caller, but MUST NOT repopulate cache
+        assert om.get_portfolio_balances()["total_balance_dollars"] == 100.0
+        assert om._balance_cache["data"] is None
+        assert om._balance_cache["raw"] is None
+
+        # 2. InventoryManager in-flight GET also MUST NOT repopulate cache after invalidation
+        assert inv._fetch_balance() == 10000
+        assert om._balance_cache["data"] is None
+        assert om._balance_cache["raw"] is None
+
+
+def test_inventory_manager_fill_invalidates_cached_balance():
+    om = OrderManager()
+    om.rate_limiter = MagicMock()
+    om.portfolio_rate_limiter = MagicMock()
+    inv = InventoryManager(
+        MagicMock(),
+        rate_limiter=om.rate_limiter,
+        portfolio_rate_limiter=om.portfolio_rate_limiter,
+        balance_cache=om._balance_cache,
+        balance_cache_ttl=om._balance_cache_ttl,
+    )
+
+    pre_fill = _make_resp(200, {"balance": 10000, "balance_dollars": 100.0, "portfolio_value": 0})
+    post_fill = _make_resp(200, {"balance": 9500, "balance_dollars": 95.0, "portfolio_value": 500})
+
+    with (
+        patch("data.inventory_manager.get_auth_headers", return_value={}),
+        patch("data.inventory_manager.requests.get", side_effect=[pre_fill, post_fill]) as mock_get,
+    ):
+        # Populate cache before fill
+        assert inv._fetch_balance() == 10000
+        assert mock_get.call_count == 1
+
+        # Commit a fill locally -> invalidates cache and advances _last_fill_monotonic
+        inv._handle_fill({
+            "market_ticker": "KXNBAGAME-TEST",
+            "action": "buy",
+            "side": "yes",
+            "count": 10,
+            "yes_price": 50,
+            "fee_cents": 0,
+            "trade_id": "t-1",
+        })
+
+        # Subsequent balance fetch MUST bypass pre-fill cached snapshot and hit REST
+        assert inv._fetch_balance() == 9500
+        assert mock_get.call_count == 2
