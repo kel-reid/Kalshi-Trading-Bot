@@ -278,14 +278,28 @@ async def main():
     print("Starting Multi-Market Avellaneda-Stoikov Orchestrator... Press Ctrl+C to Kill.")
     killer = KillSwitch(bots[0].om)
 
-    # Share a single process-wide REST rate limiter across all concurrent bots to prevent 429 bursts
+    # Share process-wide REST rate limiters and balance cache across all concurrent bots
     shared_rate_limiter = getattr(bots[0].om, "rate_limiter", None)
-    if shared_rate_limiter is not None:
-        for b in bots:
+    shared_portfolio_limiter = getattr(bots[0].om, "portfolio_rate_limiter", None)
+    shared_balance_cache = getattr(bots[0].om, "_balance_cache", None)
+    shared_balance_cache_ttl = getattr(bots[0].om, "_balance_cache_ttl", 5.0)
+    for b in bots:
+        if shared_rate_limiter is not None:
             b.om.rate_limiter = shared_rate_limiter
-            inv = getattr(b, "inv_manager", None)
-            if inv is not None:
+        if shared_portfolio_limiter is not None:
+            b.om.portfolio_rate_limiter = shared_portfolio_limiter
+        if shared_balance_cache is not None:
+            b.om._balance_cache = shared_balance_cache
+            b.om._balance_cache_ttl = shared_balance_cache_ttl
+        inv = getattr(b, "inv_manager", None)
+        if inv is not None:
+            if shared_rate_limiter is not None:
                 inv.rate_limiter = shared_rate_limiter
+            if shared_portfolio_limiter is not None:
+                inv.portfolio_rate_limiter = shared_portfolio_limiter
+            if shared_balance_cache is not None:
+                inv._balance_cache = shared_balance_cache
+                inv._balance_cache_ttl = shared_balance_cache_ttl
 
     # Single global orphan recovery + reconcile ALL existing spools (base + active + inactive slots)
     await bots[0].om.sync_and_recover_state()
@@ -315,38 +329,118 @@ async def main():
             return
         await bot_instance.start()
 
-    bot_tasks = [
-        asyncio.create_task(_start_bot_staggered(b, idx * 2.0))
+    def _share_orchestrator_resources(bot_instance) -> None:
+        if shared_rate_limiter is not None:
+            bot_instance.om.rate_limiter = shared_rate_limiter
+        if shared_portfolio_limiter is not None:
+            bot_instance.om.portfolio_rate_limiter = shared_portfolio_limiter
+        if shared_balance_cache is not None:
+            bot_instance.om._balance_cache = shared_balance_cache
+            bot_instance.om._balance_cache_ttl = shared_balance_cache_ttl
+        inv = getattr(bot_instance, "inv_manager", None)
+        if inv is not None:
+            if shared_rate_limiter is not None:
+                inv.rate_limiter = shared_rate_limiter
+            if shared_portfolio_limiter is not None:
+                inv.portfolio_rate_limiter = shared_portfolio_limiter
+            if shared_balance_cache is not None:
+                inv._balance_cache = shared_balance_cache
+                inv._balance_cache_ttl = shared_balance_cache_ttl
+
+    task_to_slot = {
+        asyncio.create_task(_start_bot_staggered(b, idx * 2.0)): (idx, b)
         for idx, b in enumerate(bots)
-    ]
+    }
+    active_tickers = set(tickers)
     stop_waiter = asyncio.create_task(shutdown_event.wait())
     task_exception = None
     try:
-        done, pending = await asyncio.wait(
-            [*bot_tasks, stop_waiter],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if stop_waiter in done:
-            print("Shutdown signal detected; stopping all concurrent market makers.")
-            killer.trigger_synchronous()
-            for b in bots:
-                b.request_stop()
-            for bt in bot_tasks:
-                bt.cancel()
-            await asyncio.gather(*bot_tasks, return_exceptions=True)
-        else:
+        while task_to_slot:
+            done, _pending = await asyncio.wait(
+                [*task_to_slot.keys(), stop_waiter],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_waiter in done:
+                print("Shutdown signal detected; stopping all concurrent market makers.")
+                killer.trigger_synchronous()
+                for b in bots:
+                    b.request_stop()
+                for bt in list(task_to_slot.keys()):
+                    bt.cancel()
+                await asyncio.gather(*task_to_slot.keys(), return_exceptions=True)
+                task_to_slot.clear()
+                break
+
+            crashed = False
             for bt in done:
+                slot_idx, finished_bot = task_to_slot.pop(bt)
                 exc = bt.exception()
                 if exc:
                     print(f"Concurrent bot crashed: {exc}")
                     task_exception = exc
-            if task_exception is not None:
+                    crashed = True
+                    break
+
+                # Normal game completion: clean up only this slot without interrupting live bots
+                print(f"Slot {slot_idx} ({finished_bot.ticker}) completed cleanly; checking for replacement market...")
+                finished_bot.request_stop()
+                if not await finished_bot.stop():
+                    print(f"Slot {slot_idx} ({finished_bot.ticker}) stop unconfirmed; escalating to fail-closed shutdown.")
+                    task_exception = RuntimeError(f"Shutdown failed for completed slot {slot_idx} ({finished_bot.ticker}).")
+                    crashed = True
+                    break
+                if finished_bot in bots:
+                    bots.remove(finished_bot)
+                active_tickers.discard(finished_bot.ticker)
+
+                replacement = None
+                try:
+                    from utils.market_discovery import discover_active_market_async
+                    exclude_with_prefixes = set(active_tickers)
+                    for t in active_tickers:
+                        if "-" in t:
+                            exclude_with_prefixes.add(t.rsplit("-", 1)[0])
+                    replacement = await discover_active_market_async(
+                        target_preference=TARGET_MARKET,
+                        exclude_tickers=list(exclude_with_prefixes),
+                    )
+                except Exception as disc_exc:
+                    print(f"Warning: replacement discovery failed for slot {slot_idx}: {disc_exc}")
+
+                if replacement and not shutdown_event.is_set():
+                    print(f"Slot {slot_idx} rotating independently to replacement market {replacement}.")
+                    new_bot = AvellanedaStoikovBot(
+                        ticker=replacement,
+                        order_size=per_market_order_size,
+                        order_dollars=per_market_order_dollars,
+                        max_hedge_inventory=per_market_max_hedge,
+                        max_position_contracts=per_market_max_pos,
+                        target_preference=replacement,
+                        auto_rotate=False,
+                        auto_sweep_shard0_enabled=(slot_idx == sweep_coordinator_idx),
+                        auto_sweep_reverse_enabled=False,
+                        shard0_reserve_dollars=effective_shard0_reserve,
+                        dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
+                        skip_startup_recovery=True,
+                        fill_spool_path=str(base_spool.with_name(f"{base_spool.stem}_slot{slot_idx}{base_spool.suffix}")),
+                    )
+                    _share_orchestrator_resources(new_bot)
+                    bots.append(new_bot)
+                    active_tickers.add(replacement)
+                    task_to_slot[asyncio.create_task(_start_bot_staggered(new_bot, 0.5))] = (slot_idx, new_bot)
+                else:
+                    print(f"No replacement market available for slot {slot_idx}; {len(task_to_slot)} bot(s) remain active.")
+
+            if crashed:
                 await killer.trigger()
-            for b in bots:
-                b.request_stop()
-            for bt in pending:
-                bt.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+                for b in bots:
+                    b.request_stop()
+                for bt in list(task_to_slot.keys()):
+                    bt.cancel()
+                if task_to_slot:
+                    await asyncio.gather(*task_to_slot.keys(), return_exceptions=True)
+                task_to_slot.clear()
+                break
     except Exception as e:
         print(f"Multi-market orchestrator crashed: {e}")
         await killer.trigger()

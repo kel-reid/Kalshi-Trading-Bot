@@ -431,6 +431,7 @@ def test_order_manager_get_portfolio_balances_retries_429_with_backoff():
     """Verify get_portfolio_balances rate-limits and retries with backoff on HTTP 429."""
     om = OrderManager()
     om.rate_limiter = MagicMock()
+    om.portfolio_rate_limiter = MagicMock()
 
     resp_429 = MockResponse({"error": "rate limited"}, 429)
     resp_200 = MockResponse({
@@ -449,13 +450,15 @@ def test_order_manager_get_portfolio_balances_retries_429_with_backoff():
             assert res["shard_balances"][3] == 12.97
             assert mock_get.call_count == 2
             assert om.rate_limiter.acquire_sync.call_count == 2
-            mock_sleep.assert_called_once_with(1.0)  # Base delay on attempt 1
+            mock_sleep.assert_called_once()
+            assert 1.0 <= mock_sleep.call_args[0][0] <= 1.35  # Base delay + jitter on attempt 1
 
 
 def test_order_manager_transfer_intra_exchange_rate_limited():
     """Verify transfer_intra_exchange invokes rate limiter before dispatching transfer."""
     om = OrderManager()
     om.rate_limiter = MagicMock()
+    om.portfolio_rate_limiter = MagicMock()
     om._post_request = MagicMock(return_value=MockResponse({"status": "complete"}, 201))
 
     success = om.transfer_intra_exchange(

@@ -192,15 +192,15 @@ class TestInventoryTapering:
         assert bid is not None
         assert bid <= 50
 
-        # 4. Flat Inventory (inventory = 0): quotes both sides with tapered size
+        # 4. Flat Inventory (inventory = 0) in late taper (< 0.50): suppress new entry quotes
+        # so the bot never opens fresh exposure minutes before forced taker liquidation.
         bot._update_quotes.reset_mock()
         bot.inv_manager.get_position = MagicMock(return_value=0)
         await bot._tick()
         bot._update_quotes.assert_called_once()
         bid, ask = bot._update_quotes.call_args[0]
-        assert bid is not None
-        assert ask is not None
-        assert bid < 50 < ask
+        assert bid is None
+        assert ask is None
 
     @pytest.mark.asyncio
     async def test_tapering_gamma_skew_amplification(self):
