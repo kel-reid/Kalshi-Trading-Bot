@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 
 import logging
 import requests
+from requests.adapters import HTTPAdapter
 import asyncio
 import uuid
 import certifi
@@ -25,6 +26,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Dict, Any, List, Optional, Union
 from utils.rate_limiter import RateLimiter
 from utils.metrics import measure_latency, ORDERS_PLACED_TOTAL, ORDER_ERRORS_TOTAL
+
+_ORIGINAL_REQUESTS_POST = requests.post
+_ORIGINAL_REQUESTS_DELETE = requests.delete
 
 logger = logging.getLogger("OrderManager")
 logger.setLevel(logging.INFO)
@@ -67,6 +71,12 @@ class OrderManager:
         }
         self._balance_cache_ttl: float = 5.0
         self._ticker_exchange_indices: Dict[str, int] = {}
+        self._last_place_was_post_only_cross: bool = False
+        self._post_only_cross_ts: Dict[tuple, float] = {}
+        self._http_session: Optional[requests.Session] = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        self._http_session.mount("https://", adapter)
+        self._http_session.mount("http://", adapter)
 
     def invalidate_balance_cache(self) -> None:
         """Invalidate the shared /trade-api/v2/portfolio/balance cache and advance its generation."""
@@ -187,7 +197,13 @@ class OrderManager:
                 self.db_pool.putconn(conn)
 
     def close(self):
-        """Closes all connections in the pool."""
+        """Closes all database connections and the keep-alive HTTP session."""
+        if getattr(self, "_http_session", None) is not None:
+            try:
+                self._http_session.close()
+            except Exception as e:
+                logger.warning(f"Error closing HTTP session: {e}")
+            self._http_session = None
         if self.db_pool:
             try:
                 self.db_pool.closeall()
@@ -356,6 +372,7 @@ class OrderManager:
         *,
         reduce_only: bool = False,
         time_in_force: str = "good_till_canceled",
+        post_only: Optional[bool] = None,
     ) -> Optional[str]:
         """
         Place a new order.
@@ -389,6 +406,16 @@ class OrderManager:
             raise ValueError("invalid time_in_force")
         if reduce_only and time_in_force != "immediate_or_cancel":
             raise ValueError("reduce_only requires immediate_or_cancel")
+        if post_only is not None and not isinstance(post_only, bool):
+            raise ValueError("post_only must be a boolean")
+        effective_post_only = (
+            (time_in_force == "good_till_canceled" and not reduce_only)
+            if post_only is None
+            else post_only
+        )
+        if effective_post_only and time_in_force != "good_till_canceled":
+            raise ValueError("post_only requires good_till_canceled")
+        self._last_place_was_post_only_cross = False
 
         client_order_id = str(uuid.uuid4())
         
@@ -429,6 +456,8 @@ class OrderManager:
         }
         if reduce_only:
             payload["reduce_only"] = True
+        if effective_post_only:
+            payload["post_only"] = True
         if target_shard is not None:
             payload["exchange_index"] = int(target_shard)
         
@@ -503,9 +532,10 @@ class OrderManager:
                         if confirmed_shard is not None and ticker:
                             self._ticker_exchange_indices[ticker] = int(confirmed_shard)
                         
-                        # Persist to database
-                        self._update_db_order_status(
-                            client_order_id, 
+                        # Persist to database off the event loop
+                        await asyncio.to_thread(
+                            self._update_db_order_status,
+                            client_order_id,
                             {"immediate_or_cancel": "ioc_completed", "fill_or_kill": "fok_completed"}.get(time_in_force, "resting"),
                             kalshi_order_id=kalshi_order_id,
                             order_details=order_record,
@@ -524,6 +554,19 @@ class OrderManager:
                             logger.error(f"Failed to place order after {max_retries} retries due to rate limits.")
                             ORDER_ERRORS_TOTAL.labels(type="place_rate_limit").inc()
                             return None
+                    elif (
+                        effective_post_only
+                        and response.status_code == 400
+                        and "post only cross" in (response.text or "").lower()
+                    ):
+                        self._last_place_was_post_only_cross = True
+                        self._post_only_cross_ts[(ticker, side, action)] = time.monotonic()
+                        logger.info(
+                            f"Post-only quote rejected (would cross book) for {ticker} @ {price}c; "
+                            f"will re-quote on next book update."
+                        )
+                        ORDER_ERRORS_TOTAL.labels(type="post_only_cross").inc()
+                        return None
                     
                 err_text = response.text if response is not None else "No response"
                 logger.error(f"Failed to place order: {payload}. Error: {err_text}")
@@ -576,7 +619,7 @@ class OrderManager:
                     logger.info(f"Order Cancelled: {client_order_id} (kalshi_id: {order_id}, shard: {shard_idx})")
                     self.active_orders.pop(client_order_id, None)
                     self._mark_order_cleared(client_order_id, order_id)
-                    self._update_db_order_status(client_order_id, "cancelled")
+                    await asyncio.to_thread(self._update_db_order_status, client_order_id, "cancelled")
                     return True
                 elif response.status_code == 404:
                     # Never assume 404 means the order is already cleared without empirical verification!
@@ -618,7 +661,7 @@ class OrderManager:
                             if recon is not None and recon > 0:
                                 self.active_orders.pop(client_order_id, None)
                                 self._mark_order_cleared(client_order_id, order_id)
-                                self._update_db_order_status(client_order_id, "reconciled_after_404")
+                                await asyncio.to_thread(self._update_db_order_status, client_order_id, "reconciled_after_404")
                                 return True
                             return False
                         elif status_str in ("canceled", "cancelled", "executed"):
@@ -627,7 +670,7 @@ class OrderManager:
                             )
                             self.active_orders.pop(client_order_id, None)
                             self._mark_order_cleared(client_order_id, order_id)
-                            self._update_db_order_status(client_order_id, f"verified_{status_str}")
+                            await asyncio.to_thread(self._update_db_order_status, client_order_id, f"verified_{status_str}")
                             return True
 
                     # Fallback reconciliation if order status was None
@@ -638,7 +681,7 @@ class OrderManager:
                     if recon_result is not None:
                         self.active_orders.pop(client_order_id, None)
                         self._mark_order_cleared(client_order_id, order_id)
-                        self._update_db_order_status(client_order_id, "reconciled_after_404")
+                        await asyncio.to_thread(self._update_db_order_status, client_order_id, "reconciled_after_404")
                         return True
                     else:
                         logger.error(f"Failed to verify/reconcile order {client_order_id} after 404.")
@@ -671,8 +714,10 @@ class OrderManager:
             json_payload = json.dumps(payload, separators=(',', ':'))
             
             logger.info(f"POST {BASE_URL + sign_path} payload: {json_payload}")
+            session = getattr(self, "_http_session", None)
+            post_fn = session.post if (session is not None and requests.post is _ORIGINAL_REQUESTS_POST) else requests.post
             with measure_latency("POST", sign_path):
-                resp = requests.post(
+                resp = post_fn(
                     BASE_URL + sign_path,
                     data=json_payload,
                     headers=headers,
@@ -690,8 +735,10 @@ class OrderManager:
         """Synchronous wrapper for DELETE requests"""
         try:
             headers = get_auth_headers(method="DELETE", sign_path=sign_path)
+            session = getattr(self, "_http_session", None)
+            delete_fn = session.delete if (session is not None and requests.delete is _ORIGINAL_REQUESTS_DELETE) else requests.delete
             with measure_latency("DELETE", "/trade-api/v2/portfolio/events/orders"):
-                return requests.delete(
+                return delete_fn(
                     BASE_URL + sign_path,
                     headers=headers,
                     params=params,
@@ -729,7 +776,7 @@ class OrderManager:
                     logger.info(f"Successfully cancelled orphaned order {cancel_path} (shard={exchange_index})")
                     self._mark_order_cleared(client_order_id, order_id)
                     if client_order_id:
-                        self._update_db_order_status(client_order_id, "cancelled", kalshi_order_id=order_id)
+                        await asyncio.to_thread(self._update_db_order_status, client_order_id, "cancelled", kalshi_order_id=order_id)
                     return True
                 elif resp.status_code == 404:
                     status_info = await self.get_order_status(order_id)
@@ -765,7 +812,7 @@ class OrderManager:
                         )
                         self._mark_order_cleared(client_order_id, order_id)
                         if client_order_id:
-                            self._update_db_order_status(client_order_id, "cancelled_or_filled_404", kalshi_order_id=order_id)
+                            await asyncio.to_thread(self._update_db_order_status, client_order_id, "cancelled_or_filled_404", kalshi_order_id=order_id)
                         return True
 
                     logger.error(
