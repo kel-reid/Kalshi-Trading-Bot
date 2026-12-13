@@ -234,6 +234,14 @@ POLYMARKET_MAX_AGE_SECONDS = _get_float_env("POLYMARKET_MAX_AGE_SECONDS", 3.0)
 POLYMARKET_MAX_SPREAD_CENTS = _get_float_env("POLYMARKET_MAX_SPREAD_CENTS", 6.0)
 POLYMARKET_MAX_DIVERGENCE_CENTS = _get_float_env("POLYMARKET_MAX_DIVERGENCE_CENTS", 15.0, allow_zero=True)
 
+# Batch B Adverse-Selection Shield: Kalshi L1 Microprice & Polymarket Asymmetric Stale-Side Shield
+KALSHI_MICROPRICE_ENABLED = os.getenv("KALSHI_MICROPRICE_ENABLED", "true").lower() in ("true", "1", "yes")
+KALSHI_MICROPRICE_MAX_SHIFT_CENTS = _get_float_env("KALSHI_MICROPRICE_MAX_SHIFT_CENTS", 1.5, allow_zero=True)
+POLYMARKET_SHIELD_ENABLED = os.getenv("POLYMARKET_SHIELD_ENABLED", "true").lower() in ("true", "1", "yes")
+POLYMARKET_SHIELD_WIDEN_CENTS = _get_float_env("POLYMARKET_SHIELD_WIDEN_CENTS", 1.5, allow_zero=True)
+POLYMARKET_SHIELD_PULL_CENTS = _get_float_env("POLYMARKET_SHIELD_PULL_CENTS", 3.0, allow_zero=True)
+POLYMARKET_SHIELD_BUFFER_CENTS = _get_float_env("POLYMARKET_SHIELD_BUFFER_CENTS", 1.5, allow_zero=True)
+
 # Database Configurations (PostgreSQL)
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = int(os.getenv("DB_PORT", "5432"))

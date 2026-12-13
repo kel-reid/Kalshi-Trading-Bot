@@ -54,7 +54,11 @@ class MemoryCursor:
             row_id = params[-1]
             row = next(row for row in self.rows if row[0] == row_id)
             for name, value in zip(_COLUMNS, params):
-                if row[1][name] is None or (name == "trade_id" and "trade_id = %s" in sql):
+                if (
+                    row[1][name] is None
+                    or (name == "trade_id" and "trade_id = %s" in sql)
+                    or (name == "side" and "side = %s" in sql)
+                ):
                     row[1][name] = value
             event = json.loads(params[-2].dumps(params[-2].adapted))[0]
             if event not in row[2]:
@@ -291,6 +295,191 @@ def test_cancel_in_flight_force_fallback_to_close_when_no_fileno(store):
     conn.close.assert_called_once()
     with db._connections_lock:
         db._active_connections.clear()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_kalshi_v2_rest_ask_sell_canonicalizes_side_without_conflict_warning(store, reverse, caplog):
+    """
+    Live Kalshi v2 API sends side='yes' on WS and side='no' on REST for the exact same
+    SELL YES (book_side='ask', outcome_side='no') fill. Both must persist canonical side='yes'
+    with zero 'Conflicting side' warnings while retaining untouched raw_events.
+    """
+    import logging
+
+    db, cursor, _, _ = store
+    ws = {
+        "trade_id": "v2-ask-sell-1",
+        "order_id": "ord-1",
+        "market_ticker": "KXNFLGAME-26DEC13KCCIN-KC",
+        "side": "yes",
+        "action": "sell",
+        "book_side": "ask",
+        "outcome_side": "no",
+        "purchased_side": "no",
+        "count_fp": "10.00",
+        "yes_price_dollars": "0.4800",
+        "fee_cost": "0.043700",
+        "ts_ms": 1797191782877,
+    }
+    rest = {
+        "fill_id": "v2-ask-sell-1",
+        "trade_id": "v2-ask-sell-1",
+        "order_id": "ord-1",
+        "market_ticker": "KXNFLGAME-26DEC13KCCIN-KC",
+        "side": "no",
+        "action": "sell",
+        "book_side": "ask",
+        "outcome_side": "no",
+        "count_fp": "10.00",
+        "yes_price_dollars": "0.4800",
+        "no_price_dollars": "0.5200",
+        "fee_cost": "0.043700",
+        "created_time": "2026-12-13T19:56:22.877459Z",
+    }
+    events = [(ws, "websocket"), (rest, "rest")]
+    if reverse:
+        events.reverse()
+    with caplog.at_level(logging.WARNING, logger="FillStore"):
+        for fill, source in events:
+            assert db.record(fill, source)
+
+    assert len(cursor.rows) == 1
+    row = cursor.rows[0][1]
+    assert row["side"] == "yes"
+    assert row["action"] == "sell"
+    assert row["book_side"] == "ask"
+    assert row["outcome_side"] == "no"
+    assert len(cursor.rows[0][2]) == 2
+    assert not any("Conflicting side" in r.getMessage() for r in caplog.records)
+
+
+def test_kalshi_v2_legacy_db_row_self_heals_side_without_warning(store, caplog):
+    """Existing historical DB rows stored with side='no' for ask-sells upgrade cleanly to 'yes'."""
+    import logging
+
+    db, cursor, _, _ = store
+    legacy_row = {col: None for col in _COLUMNS}
+    legacy_row.update(
+        {
+            "fill_id": "legacy-ask-1",
+            "trade_id": "legacy-ask-1",
+            "order_id": "ord-legacy",
+            "market_ticker": "KXNFLGAME-26DEC13DENNYJ-DEN",
+            "side": "no",
+            "action": "sell",
+            "book_side": "ask",
+            "outcome_side": "no",
+            "quantity": Decimal("8.00"),
+            "yes_price_dollars": Decimal("0.6700"),
+            "no_price_dollars": Decimal("0.3300"),
+        }
+    )
+    cursor.rows.append((1, legacy_row, []))
+
+    rest = {
+        "fill_id": "legacy-ask-1",
+        "trade_id": "legacy-ask-1",
+        "order_id": "ord-legacy",
+        "market_ticker": "KXNFLGAME-26DEC13DENNYJ-DEN",
+        "side": "no",
+        "action": "sell",
+        "book_side": "ask",
+        "outcome_side": "no",
+        "count_fp": "8.00",
+        "yes_price_dollars": "0.6700",
+        "no_price_dollars": "0.3300",
+        "fee_cost": "0.031000",
+        "created_time": "2026-12-13T19:56:42.392724Z",
+    }
+    with caplog.at_level(logging.WARNING, logger="FillStore"):
+        assert db.record(rest, "rest")
+
+    assert cursor.rows[0][1]["side"] == "yes"
+    assert not any("Conflicting side" in r.getMessage() for r in caplog.records)
+
+
+def test_kalshi_v2_partial_row_enrichment_upgrades_side_in_one_pass_and_protects_conflicts(store, caplog):
+    """
+    A partial existing row (side='no', action='sell', missing book_side/outcome_side)
+    enriched with a complete Kalshi v2 REST ask-sell payload MUST upgrade to side='yes'
+    in one pass without warning. Genuine metadata conflicts (e.g. book_side='bid' vs 'ask')
+    MUST NOT upgrade and MUST remain protected with warnings.
+    """
+    import logging
+
+    db, cursor, _, _ = store
+
+    # 1. Partial existing row missing book_side & outcome_side
+    partial = {
+        "trade_id": "partial-ask-1",
+        "order_id": "ord-p1",
+        "market_ticker": "KXNFLGAME-26DEC13DENNYJ-DEN",
+        "side": "no",
+        "action": "sell",
+        "count_fp": "5.00",
+    }
+    assert db.record(partial, "websocket")
+    assert cursor.rows[0][1]["side"] == "no"
+    assert cursor.rows[0][1]["book_side"] is None
+
+    complete_rest = {
+        "fill_id": "partial-ask-1",
+        "trade_id": "partial-ask-1",
+        "order_id": "ord-p1",
+        "market_ticker": "KXNFLGAME-26DEC13DENNYJ-DEN",
+        "side": "no",
+        "action": "sell",
+        "book_side": "ask",
+        "outcome_side": "no",
+        "count_fp": "5.00",
+        "yes_price_dollars": "0.6100",
+        "no_price_dollars": "0.3900",
+    }
+    with caplog.at_level(logging.WARNING, logger="FillStore"):
+        assert db.record(complete_rest, "rest")
+
+    row = cursor.rows[0][1]
+    assert row["side"] == "yes"
+    assert row["book_side"] == "ask"
+    assert row["outcome_side"] == "no"
+    assert not any("Conflicting side" in r.getMessage() for r in caplog.records)
+
+    # 2. Genuine metadata conflict (existing book_side='bid' vs incoming book_side='ask') stays protected
+    caplog.clear()
+    conflicting_existing = {
+        "trade_id": "conflict-meta-1",
+        "order_id": "ord-c1",
+        "market_ticker": "KXNFLGAME-26DEC13DENNYJ-DEN",
+        "side": "no",
+        "action": "sell",
+        "book_side": "bid",
+        "outcome_side": "no",
+        "count_fp": "5.00",
+    }
+    assert db.record(conflicting_existing, "websocket")
+    assert cursor.rows[1][1]["side"] == "no"
+
+    incoming_ask = {
+        "fill_id": "conflict-meta-1",
+        "trade_id": "conflict-meta-1",
+        "order_id": "ord-c1",
+        "market_ticker": "KXNFLGAME-26DEC13DENNYJ-DEN",
+        "side": "no",
+        "action": "sell",
+        "book_side": "ask",
+        "outcome_side": "no",
+        "count_fp": "5.00",
+    }
+    with caplog.at_level(logging.WARNING, logger="FillStore"):
+        assert db.record(incoming_ask, "rest")
+
+    row_conflict = cursor.rows[1][1]
+    assert row_conflict["side"] == "no"
+    assert row_conflict["book_side"] == "bid"
+    assert any("Conflicting book_side" in r.getMessage() for r in caplog.records)
+    assert any("Conflicting side" in r.getMessage() for r in caplog.records)
+
+
 
 
 

@@ -36,6 +36,7 @@ from utils.metrics import (
 )
 from data.pnl_tracker import PnLTracker, InventoryLot
 from data.fill_spool import FillSpool
+from data.fill_store import canonicalize_kalshi_fill_side
 from data.websocket_client import FatalIngestionError
 
 logger = logging.getLogger("InventoryManager")
@@ -44,8 +45,13 @@ def _normalize_fill(fill: Dict[str, Any]) -> Dict[str, Any]:
     ticker = fill.get("market_ticker") or fill.get("ticker")
     action = fill.get("action")
     action = action.lower() if isinstance(action, str) else None
-    side = fill.get("side")
-    side = side.lower() if isinstance(side, str) else None
+    raw_side = canonicalize_kalshi_fill_side(
+        fill.get("side"),
+        fill.get("action"),
+        fill.get("book_side"),
+        fill.get("outcome_side"),
+    )
+    side = raw_side.lower() if isinstance(raw_side, str) else None
     raw_count = fill.get("count_fp", fill.get("count"))
     count = None
     if raw_count is not None and not isinstance(raw_count, bool):
@@ -1200,9 +1206,15 @@ class InventoryManager:
             return
         ticker = ticker.strip()
 
-        # 2. Validate action and side
+        # 2. Validate action and side (canonicalizing Kalshi v2 REST ask-sell side="no" -> "yes")
         action = action_raw.lower() if isinstance(action_raw, str) else ""
-        side = side_raw.lower() if isinstance(side_raw, str) else ""
+        canonical_side = canonicalize_kalshi_fill_side(
+            side_raw,
+            action_raw,
+            fill_msg.get("book_side"),
+            fill_msg.get("outcome_side"),
+        )
+        side = canonical_side.lower() if isinstance(canonical_side, str) else ""
         if action not in ("buy", "sell") or side not in ("yes", "no"):
             logger.warning(f"Dropping fill with invalid action/side ({action_raw!r}, {side_raw!r}): {fill_msg}")
             return
