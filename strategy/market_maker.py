@@ -637,6 +637,9 @@ class AvellanedaStoikovBot:
                 baseline_balance = current_shard_balance
                 for attempt in range(6):
                     await asyncio.sleep(2.0)
+                    invalidate_cache = getattr(self.om, "invalidate_balance_cache", None)
+                    if callable(invalidate_cache):
+                        invalidate_cache()
                     balances = await asyncio.to_thread(self.om.get_portfolio_balances)
                     if balances is None:
                         continue

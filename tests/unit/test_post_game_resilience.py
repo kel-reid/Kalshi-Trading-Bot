@@ -138,3 +138,149 @@ def test_ensure_shard_collateral_handles_none_balance():
         assert await bot.ensure_shard_collateral() is False
 
     asyncio.run(_run())
+
+
+def test_ensure_shard_collateral_invalidates_cache_on_settlement_poll():
+    bot = object.__new__(AvellanedaStoikovBot)
+    bot.ticker = "KXNBAGAME-ORLPHI-PHI"
+    bot.exchange_index = 3
+    bot._last_shard_rebalance_time = 0.0
+    bot.shard0_reserve_dollars = 1.0
+    bot.order_dollars = 5.0
+    bot.auto_sweep_shard0_enabled = False
+    bot.auto_sweep_reverse_enabled = False
+    bot.om = OrderManager()
+    bot.om.rate_limiter = MagicMock()
+    bot.om.portfolio_rate_limiter = MagicMock()
+
+    pre_transfer = _make_resp(200, {
+        "balance": 5000,
+        "balance_dollars": 50.0,
+        "balance_breakdown": [
+            {"exchange_index": 0, "balance": 50.0},
+            {"exchange_index": 3, "balance": 0.0},
+        ],
+    })
+    unsettled = _make_resp(200, {
+        "balance": 5000,
+        "balance_dollars": 50.0,
+        "balance_breakdown": [
+            {"exchange_index": 0, "balance": 50.0},
+            {"exchange_index": 3, "balance": 0.0},
+        ],
+    })
+    settled = _make_resp(200, {
+        "balance": 5000,
+        "balance_dollars": 50.0,
+        "balance_breakdown": [
+            {"exchange_index": 0, "balance": 35.0},
+            {"exchange_index": 3, "balance": 15.0},
+        ],
+    })
+
+    async def _run():
+        with (
+            patch("execution.order_manager.get_auth_headers", return_value={}),
+            patch("requests.get", side_effect=[pre_transfer, unsettled, settled]) as mock_get,
+            patch.object(bot.om, "transfer_intra_exchange", return_value=True),
+            patch("strategy.market_maker.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            ok = await bot.ensure_shard_collateral(min_required_dollars=15.0)
+            assert ok is True
+            # Initial fetch + Attempt 1 (unsettled) + Attempt 2 (settled; cache invalidated)
+            assert mock_get.call_count == 3
+
+    asyncio.run(_run())
+
+
+def test_main_per_slot_rotation_rebinds_killswitch_and_excludes_finished_event(monkeypatch):
+    import config
+    import main as bot_main
+
+    monkeypatch.setattr(config, "MAX_CONCURRENT_MARKETS", 2)
+    monkeypatch.setattr(config, "ORDER_DOLLARS", 10.0)
+    monkeypatch.setattr(config, "ORDER_SIZE", 4)
+    monkeypatch.setattr(config, "MAX_POSITION_CONTRACTS", 20)
+    monkeypatch.setattr(config, "MAX_HEDGE_INVENTORY", 30)
+
+    created_bots = []
+    kill_switch_oms = []
+    slot1_release = asyncio.Event()
+    slot0_replacement_started = asyncio.Event()
+
+    class FakeBot:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.ticker = kwargs["ticker"]
+            self.shard0_reserve_dollars = kwargs.get("shard0_reserve_dollars", 1.0)
+            self.om = MagicMock()
+            self.om.sync_and_recover_state = AsyncMock()
+            self.om.rate_limiter = MagicMock()
+            self.om.portfolio_rate_limiter = MagicMock()
+            self.om._balance_cache = {"data": None, "raw": None, "ts": 0.0}
+            self.om._balance_cache_ttl = 5.0
+            self.inv_manager = MagicMock()
+            self.inv_manager.reconcile_dirty_spool = AsyncMock(return_value=True)
+            self.request_stop = MagicMock()
+            self.stop = AsyncMock(return_value=True)
+            created_bots.append(self)
+
+        async def start(self):
+            if self.ticker == "KXNBAGAME-GAME1-A":
+                return None  # Slot 0 completes cleanly first
+            if self.ticker == "KXNBAGAME-GAME3-C":
+                slot0_replacement_started.set()
+                slot1_release.set()
+                return None
+            await slot1_release.wait()
+            return None
+
+    def _make_killer(om):
+        kill_switch_oms.append(om)
+        k = MagicMock()
+        k.om = om
+        k.trigger = AsyncMock()
+        k.trigger_synchronous = MagicMock()
+        return k
+
+    discovery_calls = []
+
+    async def _fake_discover_replacement(target_preference=None, exclude_tickers=None):
+        discovery_calls.append({"target_preference": target_preference, "exclude": set(exclude_tickers or [])})
+        if len(discovery_calls) == 1:
+            return "KXNBAGAME-GAME3-C"
+        return None
+
+    async def _fast_wait_for(coro, timeout=None):
+        coro.close()
+        raise asyncio.TimeoutError
+
+    async def _run():
+        with (
+            patch(
+                "utils.market_discovery.discover_active_markets_async",
+                AsyncMock(return_value=["KXNBAGAME-GAME1-A", "KXNBAGAME-GAME2-B"]),
+            ),
+            patch("utils.market_discovery.discover_active_market_async", side_effect=_fake_discover_replacement),
+            patch("utils.market_discovery.get_market_exchange_index", return_value=3),
+            patch.object(bot_main, "AvellanedaStoikovBot", FakeBot),
+            patch.object(bot_main, "KillSwitch", side_effect=_make_killer),
+            patch.object(bot_main.signal, "signal"),
+            patch("main.asyncio.wait_for", side_effect=_fast_wait_for),
+        ):
+            await bot_main.main()
+
+    asyncio.run(_run())
+
+    # Slot 0 completed and rotated to GAME3-C while GAME2-B kept running undisturbed
+    assert [b.ticker for b in created_bots] == ["KXNBAGAME-GAME1-A", "KXNBAGAME-GAME2-B", "KXNBAGAME-GAME3-C"]
+    # First replacement discovery excluded BOTH the active GAME2 event AND the finished GAME1 event
+    first_excl = discovery_calls[0]["exclude"]
+    assert {"KXNBAGAME-GAME1-A", "KXNBAGAME-GAME1", "KXNBAGAME-GAME2-B", "KXNBAGAME-GAME2"}.issubset(first_excl)
+    # KillSwitch was rebound away from stopped Slot 0's OrderManager to live Slot 1's OrderManager
+    assert kill_switch_oms[0] is created_bots[0].om
+    assert kill_switch_oms[1] is created_bots[1].om
+    # Replacement bot inherited shared rate limiters and balance cache
+    assert created_bots[2].om.rate_limiter is created_bots[0].om.rate_limiter
+    assert created_bots[2].om.portfolio_rate_limiter is created_bots[0].om.portfolio_rate_limiter
+    assert created_bots[2].om._balance_cache is created_bots[0].om._balance_cache

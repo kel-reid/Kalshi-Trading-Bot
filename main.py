@@ -283,15 +283,16 @@ async def main():
     shared_portfolio_limiter = getattr(bots[0].om, "portfolio_rate_limiter", None)
     shared_balance_cache = getattr(bots[0].om, "_balance_cache", None)
     shared_balance_cache_ttl = getattr(bots[0].om, "_balance_cache_ttl", 5.0)
-    for b in bots:
+
+    def _share_orchestrator_resources(bot_instance) -> None:
         if shared_rate_limiter is not None:
-            b.om.rate_limiter = shared_rate_limiter
+            bot_instance.om.rate_limiter = shared_rate_limiter
         if shared_portfolio_limiter is not None:
-            b.om.portfolio_rate_limiter = shared_portfolio_limiter
+            bot_instance.om.portfolio_rate_limiter = shared_portfolio_limiter
         if shared_balance_cache is not None:
-            b.om._balance_cache = shared_balance_cache
-            b.om._balance_cache_ttl = shared_balance_cache_ttl
-        inv = getattr(b, "inv_manager", None)
+            bot_instance.om._balance_cache = shared_balance_cache
+            bot_instance.om._balance_cache_ttl = shared_balance_cache_ttl
+        inv = getattr(bot_instance, "inv_manager", None)
         if inv is not None:
             if shared_rate_limiter is not None:
                 inv.rate_limiter = shared_rate_limiter
@@ -300,6 +301,9 @@ async def main():
             if shared_balance_cache is not None:
                 inv._balance_cache = shared_balance_cache
                 inv._balance_cache_ttl = shared_balance_cache_ttl
+
+    for b in bots:
+        _share_orchestrator_resources(b)
 
     # Single global orphan recovery + reconcile ALL existing spools (base + active + inactive slots)
     await bots[0].om.sync_and_recover_state()
@@ -329,29 +333,12 @@ async def main():
             return
         await bot_instance.start()
 
-    def _share_orchestrator_resources(bot_instance) -> None:
-        if shared_rate_limiter is not None:
-            bot_instance.om.rate_limiter = shared_rate_limiter
-        if shared_portfolio_limiter is not None:
-            bot_instance.om.portfolio_rate_limiter = shared_portfolio_limiter
-        if shared_balance_cache is not None:
-            bot_instance.om._balance_cache = shared_balance_cache
-            bot_instance.om._balance_cache_ttl = shared_balance_cache_ttl
-        inv = getattr(bot_instance, "inv_manager", None)
-        if inv is not None:
-            if shared_rate_limiter is not None:
-                inv.rate_limiter = shared_rate_limiter
-            if shared_portfolio_limiter is not None:
-                inv.portfolio_rate_limiter = shared_portfolio_limiter
-            if shared_balance_cache is not None:
-                inv._balance_cache = shared_balance_cache
-                inv._balance_cache_ttl = shared_balance_cache_ttl
-
     task_to_slot = {
         asyncio.create_task(_start_bot_staggered(b, idx * 2.0)): (idx, b)
         for idx, b in enumerate(bots)
     }
     active_tickers = set(tickers)
+    completed_tickers: set[str] = set()
     stop_waiter = asyncio.create_task(shutdown_event.wait())
     task_exception = None
     try:
@@ -392,16 +379,19 @@ async def main():
                 if finished_bot in bots:
                     bots.remove(finished_bot)
                 active_tickers.discard(finished_bot.ticker)
+                completed_tickers.add(finished_bot.ticker)
+                if getattr(killer, "om", None) is finished_bot.om and bots:
+                    killer = KillSwitch(bots[0].om)
 
                 replacement = None
                 try:
                     from utils.market_discovery import discover_active_market_async
-                    exclude_with_prefixes = set(active_tickers)
-                    for t in active_tickers:
+                    exclude_with_prefixes = set(active_tickers) | set(completed_tickers)
+                    for t in list(exclude_with_prefixes):
                         if "-" in t:
                             exclude_with_prefixes.add(t.rsplit("-", 1)[0])
                     replacement = await discover_active_market_async(
-                        target_preference=TARGET_MARKET,
+                        target_preference=TARGET_TICKER,
                         exclude_tickers=list(exclude_with_prefixes),
                     )
                 except Exception as disc_exc:
@@ -426,6 +416,8 @@ async def main():
                     )
                     _share_orchestrator_resources(new_bot)
                     bots.append(new_bot)
+                    if getattr(killer, "om", None) is finished_bot.om:
+                        killer = KillSwitch(new_bot.om)
                     active_tickers.add(replacement)
                     task_to_slot[asyncio.create_task(_start_bot_staggered(new_bot, 0.5))] = (slot_idx, new_bot)
                 else:
