@@ -710,3 +710,182 @@ async def test_flat_inventory_shield_entry_quote_uses_ordinary_failure_handling(
                 await bot._update_quotes(new_bid=48, new_ask=None)
                 bot.om.place_order.assert_not_awaited()
 
+
+# ---------------------------------------------------------------------------
+# 6. Kalshi v2 WS vs REST SELL YES (book_side='ask') Fill Parity & Accounting
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_inventory_manager_ws_and_rest_v2_ask_sell_deduplicate_without_crash():
+    """
+    Live Kalshi v2 WS emits side='yes' and REST emits side='no' for the exact same
+    SELL YES (book_side='ask', outcome_side='no') fill. Reconciling the REST fill
+    after WS delivery (or vice versa) MUST deduplicate cleanly without raising
+    ValueError('Conflicting fill side') or double-counting inventory.
+    """
+    from datetime import datetime, timezone
+    from data.inventory_manager import InventoryManager
+
+    ws_client = MagicMock()
+    inv = InventoryManager(ws_client)
+    inv._session_start_time = datetime(2026, 12, 13, 18, 0, 0, tzinfo=timezone.utc)
+    inv.balance_cents = 10000.0
+    ticker = "KXNFLGAME-26DEC13KCCIN-KC"
+
+    # First open +10 YES @ 40c
+    await inv._handle_message(
+        {
+            "type": "fill",
+            "msg": {
+                "trade_id": "buy-1",
+                "order_id": "ord-buy-1",
+                "market_ticker": ticker,
+                "side": "yes",
+                "action": "buy",
+                "book_side": "bid",
+                "outcome_side": "yes",
+                "count_fp": "10.00",
+                "yes_price_dollars": "0.4000",
+                "fee_cost": "0.040000",
+                "ts": 1797191700,
+            },
+        }
+    )
+    assert inv.get_position(ticker) == 10
+
+    # WS delivers SELL 10 YES @ 48c (side='yes', book_side='ask', outcome_side='no')
+    await inv._handle_message(
+        {
+            "type": "fill",
+            "msg": {
+                "trade_id": "sell-1",
+                "order_id": "ord-sell-1",
+                "market_ticker": ticker,
+                "side": "yes",
+                "action": "sell",
+                "book_side": "ask",
+                "outcome_side": "no",
+                "purchased_side": "no",
+                "count_fp": "10.00",
+                "yes_price_dollars": "0.4800",
+                "fee_cost": "0.043700",
+                "ts": 1797191782,
+            },
+        }
+    )
+    assert inv.get_position(ticker) == 0
+    realized_after_ws = inv.get_realized_pnl(ticker)
+    # Gross profit = 10 * (48 - 40) = +80.0c; fees = 4.0c + 4.37c = 8.37c -> net +71.63c
+    assert realized_after_ws == pytest.approx(71.63, abs=1e-4)
+
+    # REST reconnect reconciles the EXACT same fill with Kalshi v2 side='no'
+    applied = inv.apply_reconciled_fill(
+        {
+            "fill_id": "sell-1",
+            "trade_id": "sell-1",
+            "order_id": "ord-sell-1",
+            "market_ticker": ticker,
+            "side": "no",
+            "action": "sell",
+            "book_side": "ask",
+            "outcome_side": "no",
+            "count_fp": "10.00",
+            "yes_price_dollars": "0.4800",
+            "no_price_dollars": "0.5200",
+            "fee_cost": "0.043700",
+            "created_time": "2026-12-13T19:56:22.877459Z",
+        }
+    )
+    assert applied is False  # Deduplicated cleanly!
+    assert inv.get_position(ticker) == 0
+    assert inv.get_realized_pnl(ticker) == pytest.approx(71.63, abs=1e-4)
+
+
+def test_inventory_manager_rest_only_v2_ask_sell_matches_ws_sign_price_and_pnl_invariant():
+    """
+    When a Kalshi v2 SELL YES fill is missed on WS and recovered ONLY via REST
+    (side='no', action='sell', book_side='ask', outcome_side='no'), it MUST:
+    - subtract YES inventory (-count), NOT invert to +count,
+    - price using yes_price_dollars (48c), NOT no_price_dollars (52c),
+    - preserve Total PnL == Realized + Unrealized identically to WS delivery.
+    Also verify true conflicting non-ask fills still raise ValueError.
+    """
+    from datetime import datetime, timezone
+    from data.inventory_manager import InventoryManager
+
+    inv = InventoryManager(MagicMock())
+    inv._session_start_time = datetime(2026, 12, 13, 18, 0, 0, tzinfo=timezone.utc)
+    inv.balance_cents = 10000.0
+    ticker = "KXNFLGAME-26DEC13DENNYJ-DEN"
+
+    # Open +10 YES @ 60c via REST
+    assert inv.apply_reconciled_fill(
+        {
+            "fill_id": "buy-rest-1",
+            "trade_id": "buy-rest-1",
+            "order_id": "ord-b1",
+            "market_ticker": ticker,
+            "side": "yes",
+            "action": "buy",
+            "book_side": "bid",
+            "outcome_side": "yes",
+            "count_fp": "10.00",
+            "yes_price_dollars": "0.6000",
+            "no_price_dollars": "0.4000",
+            "fee_cost": "0.040000",
+            "created_time": "2026-12-13T19:55:00.000000Z",
+        }
+    ) is True
+    assert inv.get_position(ticker) == 10
+
+    # Missed WS sell recovered ONLY via REST: SELL 8 YES @ 67c (REST sends side='no', book_side='ask')
+    assert inv.apply_reconciled_fill(
+        {
+            "fill_id": "sell-rest-1",
+            "trade_id": "sell-rest-1",
+            "order_id": "ord-s1",
+            "market_ticker": ticker,
+            "side": "no",
+            "action": "sell",
+            "book_side": "ask",
+            "outcome_side": "no",
+            "count_fp": "8.00",
+            "yes_price_dollars": "0.6700",
+            "no_price_dollars": "0.3300",
+            "fee_cost": "0.031000",
+            "created_time": "2026-12-13T19:56:42.392724Z",
+        }
+    ) is True
+
+    # Position must be 10 - 8 = +2 (NOT 10 + 8 = +18!)
+    assert inv.get_position(ticker) == 2
+    inv.update_orderbook_mid(ticker, 65.0)
+    summary = inv.get_pnl_summary(ticker)
+    # Closed 8 lots: 8*(67-60) = +56c gross - (8/10 * 4.0c entry fee = 3.2c) - 3.1c exit fee = +49.7c realized
+    assert summary["realized_pnl_cents"] == pytest.approx(49.7, abs=1e-4)
+    # Open 2 lots @ 60c marked to 65c: +10c gross - 0.8c deferred entry fee = +9.2c unrealized
+    assert summary["unrealized_pnl_cents"] == pytest.approx(9.2, abs=1e-4)
+    # Strict conserved identity: Total PnL = Realized + Unrealized
+    assert summary["total_pnl_cents"] == pytest.approx(
+        summary["realized_pnl_cents"] + summary["unrealized_pnl_cents"], abs=1e-4
+    )
+
+    # Negative check: true conflicting side on non-ask fill MUST still raise ValueError
+    with pytest.raises(ValueError, match="Conflicting fill side"):
+        inv.apply_reconciled_fill(
+            {
+                "fill_id": "buy-rest-1",
+                "trade_id": "buy-rest-1",
+                "order_id": "ord-b1",
+                "market_ticker": ticker,
+                "side": "no",
+                "action": "buy",
+                "count_fp": "10.00",
+                "no_price_dollars": "0.4000",
+                "fee_cost": "0.040000",
+                "created_time": "2026-12-13T19:55:00.000000Z",
+            }
+        )
+
+

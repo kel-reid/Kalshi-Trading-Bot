@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 from decimal import Decimal, InvalidOperation
+from typing import Optional
 
 from psycopg2.extras import Json
 
@@ -77,6 +78,33 @@ def _decimal(value, name, cents=False):
     return result
 
 
+def canonicalize_kalshi_fill_side(
+    side: Optional[str],
+    action: Optional[str],
+    book_side: Optional[str],
+    outcome_side: Optional[str],
+) -> Optional[str]:
+    """
+    Canonicalize Kalshi v2 REST vs WebSocket `side` discrepancy on SELL YES (`book_side="ask"`) fills.
+
+    Empirically verified against live Kalshi v2 production fills:
+    - WebSocket reports: side="yes", action="sell", book_side="ask", outcome_side="no"
+    - REST /portfolio/fills reports: side="no", action="sell", book_side="ask", outcome_side="no"
+
+    Both represent the exact same SELL YES execution (`-count` YES at `yes_price_dollars`).
+    Payloads that do not match this exact Kalshi v2 ask-sell signature are returned unchanged.
+    """
+    if not isinstance(side, str):
+        return side
+    s = side.strip().lower()
+    a = action.strip().lower() if isinstance(action, str) else ""
+    b = book_side.strip().lower() if isinstance(book_side, str) else ""
+    o = outcome_side.strip().lower() if isinstance(outcome_side, str) else ""
+    if s == "no" and a == "sell" and b == "ask" and o == "no":
+        return "yes"
+    return side
+
+
 def _normalize(fill):
     if not isinstance(fill, dict):
         raise ValueError("fill must be a dictionary")
@@ -87,6 +115,9 @@ def _normalize(fill):
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError(f"invalid {name}")
         result[name] = value
+    result["side"] = canonicalize_kalshi_fill_side(
+        result["side"], result["action"], result["book_side"], result["outcome_side"]
+    )
     result["market_ticker"] = _first(fill, "market_ticker", "ticker")
     if result["market_ticker"] is not None and not isinstance(result["market_ticker"], str):
         raise ValueError("invalid market_ticker")
@@ -290,14 +321,26 @@ class FillStore:
                     replace_trade_id = True
                 elif existing["fill_id"] != values["trade_id"]:
                     raise ValueError("conflicting trade_id for existing fill")
+            upgrade_canonical_ask_side = (
+                isinstance(existing["side"], str)
+                and existing["side"].strip().lower() == "no"
+                and values["side"] == "yes"
+                and canonicalize_kalshi_fill_side(
+                    existing["side"], existing["action"], existing["book_side"], existing["outcome_side"]
+                ) == "yes"
+            )
             for name in _COLUMNS:
                 if name == "trade_id" and (replace_trade_id or existing["fill_id"] == values["trade_id"]):
+                    continue
+                if name == "side" and upgrade_canonical_ask_side:
                     continue
                 if existing[name] is not None and values[name] is not None and existing[name] != values[name]:
                     logger.warning("Conflicting %s for fill %s; retaining existing value", name, row[0])
             cursor.execute(
                 "UPDATE kalshi_fills SET " + ", ".join(
-                    f"{name} = %s" if name == "trade_id" and replace_trade_id else f"{name} = COALESCE({name}, %s)"
+                    f"{name} = %s"
+                    if (name == "trade_id" and replace_trade_id) or (name == "side" and upgrade_canonical_ask_side)
+                    else f"{name} = COALESCE({name}, %s)"
                     for name in _COLUMNS
                 ) +
                 ", raw_events = CASE WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(raw_events) AS event "
