@@ -18,6 +18,8 @@ import certifi
 import psycopg2
 from psycopg2 import pool
 import datetime
+import random
+import threading
 import time
 from decimal import Decimal, InvalidOperation
 from typing import Dict, Any, List, Optional, Union
@@ -53,9 +55,36 @@ class OrderManager:
         self._init_db_pool()
         self._init_db()
 
-        # Kalshi Rate Limit: 10 requests per second
+        # Kalshi Rate Limit: 10 requests per second (global) + 1 req/s for portfolio endpoints
         self.rate_limiter = RateLimiter(rate=10, per=1.0)
+        self.portfolio_rate_limiter = RateLimiter(rate=1, per=1.0)
+        self._balance_cache: Dict[str, Any] = {
+            "data": None,
+            "raw": None,
+            "ts": 0.0,
+            "generation": 0,
+            "lock": threading.Lock(),
+        }
+        self._balance_cache_ttl: float = 5.0
         self._ticker_exchange_indices: Dict[str, int] = {}
+
+    def invalidate_balance_cache(self) -> None:
+        """Invalidate the shared /trade-api/v2/portfolio/balance cache and advance its generation."""
+        cache = getattr(self, "_balance_cache", None)
+        if not cache:
+            return
+        lock = cache.get("lock")
+        if lock is not None:
+            with lock:
+                cache["generation"] = int(cache.get("generation", 0)) + 1
+                cache["data"] = None
+                cache["raw"] = None
+                cache["ts"] = 0.0
+        else:
+            cache["generation"] = int(cache.get("generation", 0)) + 1
+            cache["data"] = None
+            cache["raw"] = None
+            cache["ts"] = 0.0
 
     def _mark_order_cleared(
         self,
@@ -1126,20 +1155,51 @@ class OrderManager:
         logger.warning(f"Bulk order cancellation response: {resp.status_code if resp is not None else 'None'}")
         return False
 
-    def get_portfolio_balances(self) -> Dict[str, Any]:
+    def get_portfolio_balances(self, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         """
         Queries portfolio balance breakdown across all exchange shards.
-        Returns dict containing total balance and per-shard balances:
+        Uses a short-TTL shared cache across bots unless force_refresh=True.
+        Returns dict on success, or None when the API is rate-limited / unavailable
+        (so callers never confuse an unknown balance with $0.00):
         {
             "total_balance_dollars": float,
             "shard_balances": {0: float, 1: float, 2: float, 3: float, ...}
         }
         """
         sign_path = "/trade-api/v2/portfolio/balance"
+        cache = getattr(self, "_balance_cache", None)
+        ttl = float(getattr(self, "_balance_cache_ttl", 5.0) or 0.0)
+        if not force_refresh and cache and ttl > 0.0:
+            lock = cache.get("lock")
+            if lock is not None:
+                with lock:
+                    cached = cache.get("data")
+                    cached_ts = float(cache.get("ts") or 0.0)
+            else:
+                cached = cache.get("data")
+                cached_ts = float(cache.get("ts") or 0.0)
+            if cached is not None and (time.monotonic() - cached_ts) < ttl:
+                return {
+                    "total_balance_dollars": cached["total_balance_dollars"],
+                    "shard_balances": dict(cached["shard_balances"]),
+                }
+
+        req_gen = 0
+        if cache is not None:
+            lock = cache.get("lock")
+            if lock is not None:
+                with lock:
+                    req_gen = int(cache.get("generation", 0))
+            else:
+                req_gen = int(cache.get("generation", 0))
+
         max_retries = 3
         base_delay = 1.0
+        portfolio_limiter = getattr(self, "portfolio_rate_limiter", None)
 
         for attempt in range(max_retries + 1):
+            if portfolio_limiter is not None:
+                portfolio_limiter.acquire_sync()
             self.rate_limiter.acquire_sync()
             headers = get_auth_headers(method="GET", sign_path=sign_path)
             try:
@@ -1157,15 +1217,42 @@ class OrderManager:
                         if idx is not None:
                             shards[int(idx)] = float(b.get("balance", 0.0))
                     total_dollars = float(data.get("balance_dollars") or (data.get("balance", 0) / 100.0))
-                    return {
+                    parsed = {
                         "total_balance_dollars": total_dollars,
-                        "shard_balances": shards
+                        "shard_balances": shards,
                     }
+                    if cache is not None:
+                        now_mono = time.monotonic()
+                        lock = cache.get("lock")
+                        if lock is not None:
+                            with lock:
+                                if int(cache.get("generation", 0)) == req_gen:
+                                    cache["data"] = {
+                                        "total_balance_dollars": total_dollars,
+                                        "shard_balances": dict(shards),
+                                    }
+                                    cache["raw"] = data
+                                    cache["ts"] = now_mono
+                        elif int(cache.get("generation", 0)) == req_gen:
+                            cache["data"] = {
+                                "total_balance_dollars": total_dollars,
+                                "shard_balances": dict(shards),
+                            }
+                            cache["raw"] = data
+                            cache["ts"] = now_mono
+                    return parsed
                 elif resp.status_code == 429:
                     if attempt < max_retries:
                         delay = base_delay * (2 ** attempt)
+                        retry_after = (getattr(resp, "headers", None) or {}).get("Retry-After")
+                        if retry_after:
+                            try:
+                                delay = float(retry_after)
+                            except (TypeError, ValueError):
+                                pass
+                        delay = max(0.25, min(10.0, delay)) + random.uniform(0.0, 0.35)
                         logger.warning(
-                            f"Rate limited (429) fetching portfolio balances. Retrying in {delay}s (Attempt {attempt+1}/{max_retries})"
+                            f"Rate limited (429) fetching portfolio balances. Retrying in {delay:.2f}s (Attempt {attempt+1}/{max_retries})"
                         )
                         time.sleep(delay)
                         continue
@@ -1173,15 +1260,15 @@ class OrderManager:
                         logger.error(
                             f"Failed to fetch portfolio balances after {max_retries} retries due to 429 rate limit."
                         )
-                        return {"total_balance_dollars": 0.0, "shard_balances": {}}
+                        return None
                 else:
                     logger.error(f"Failed to fetch portfolio balances: {resp.status_code} - {resp.text}")
-                    return {"total_balance_dollars": 0.0, "shard_balances": {}}
+                    return None
             except Exception as e:
                 logger.error(f"Exception fetching portfolio balances: {e}")
-                return {"total_balance_dollars": 0.0, "shard_balances": {}}
+                return None
 
-        return {"total_balance_dollars": 0.0, "shard_balances": {}}
+        return None
 
     def transfer_intra_exchange(
         self,
@@ -1220,6 +1307,7 @@ class OrderManager:
         )
         resp = self._post_request(sign_path, payload)
         if resp is not None and resp.status_code in (200, 201):
+            self.invalidate_balance_cache()
             logger.info(
                 f"Successfully transferred ${amount_dollars:.2f} from Shard {source_shard} to Shard {destination_shard}"
             )

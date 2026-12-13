@@ -11,6 +11,7 @@ import requests
 import asyncio
 import os
 import math
+import random
 import time
 import threading
 from datetime import datetime, timezone
@@ -73,11 +74,17 @@ class InventoryManager:
         fill_store=None,
         fill_spool_path: Optional[str] = None,
         rate_limiter=None,
+        portfolio_rate_limiter=None,
+        balance_cache: Optional[Dict[str, Any]] = None,
+        balance_cache_ttl: float = 5.0,
     ):
         self.ws_client = ws_client
         self.fill_store = fill_store
         self._fill_spool_path = fill_spool_path
         self.rate_limiter = rate_limiter
+        self.portfolio_rate_limiter = portfolio_rate_limiter
+        self._balance_cache = balance_cache
+        self._balance_cache_ttl = balance_cache_ttl
         self._fill_spool = None
         self._spool_lock = asyncio.Lock()
         self._fill_wakeup = asyncio.Event()
@@ -99,6 +106,7 @@ class InventoryManager:
         self._fill_count: int = 0
         self._pending_fills: int = 0
         self._last_fill_time: float = 0.0
+        self._last_fill_monotonic: float = 0.0
         self._last_fill_times: Dict[str, float] = {}
         self._delivered_qty_by_order_id: Dict[str, Decimal] = {}
         self._delivered_qty_by_client_order_id: Dict[str, Decimal] = {}
@@ -134,8 +142,12 @@ class InventoryManager:
                 by_client = self._delivered_qty_by_client_order_id.get(client_order_id.strip(), Decimal("0"))
             return max(by_order, by_client)
 
-    def _acquire_rate_limit(self) -> None:
-        """Acquire a token from the shared sync rate limiter when configured."""
+    def _acquire_rate_limit(self, sign_path: Optional[str] = None) -> None:
+        """Acquire tokens from the shared portfolio (when applicable) and global sync rate limiters."""
+        if sign_path and sign_path.startswith("/trade-api/v2/portfolio/"):
+            p_limiter = getattr(self, "portfolio_rate_limiter", None)
+            if p_limiter is not None:
+                p_limiter.acquire_sync()
         limiter = getattr(self, "rate_limiter", None)
         if limiter is not None:
             limiter.acquire_sync()
@@ -146,9 +158,9 @@ class InventoryManager:
         params: Optional[Dict[str, Any]] = None,
         max_retries: int = 3,
     ):
-        """Perform a rate-limited GET with bounded backoff retry on HTTP 429."""
+        """Perform a rate-limited GET with bounded backoff retry + jitter on HTTP 429."""
         for attempt in range(max_retries + 1):
-            self._acquire_rate_limit()
+            self._acquire_rate_limit(sign_path)
             headers = get_auth_headers(method="GET", sign_path=sign_path)
             with measure_latency("GET", sign_path):
                 response = requests.get(
@@ -168,15 +180,72 @@ class InventoryManager:
                 except (TypeError, ValueError):
                     pass
             delay = max(0.1, min(10.0, delay))
+            if not retry_after:
+                delay += random.uniform(0.0, 0.35)
             logger.warning(
                 f"Rate limited (429) on {sign_path}; retrying in {delay:.2f}s "
                 f"(attempt {attempt + 1}/{max_retries})."
             )
             time.sleep(delay)
 
+    def _parse_balance_payload(self, data: Any) -> Optional[int]:
+        if isinstance(data, dict) and "balance" in data and isinstance(data["balance"], (int, float)) and not isinstance(data["balance"], bool):
+            if not math.isfinite(data["balance"]):
+                logger.error(f"Balance response contains non-finite balance: {data['balance']}")
+                return None
+            pv = data.get("portfolio_value")
+            if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(pv):
+                self.positions_value_cents = float(pv)
+            return int(round(data["balance"]))
+        logger.error(f"Balance response missing or invalid 'balance' field: {data}")
+        return None
+
+    def _invalidate_balance_cache(self) -> None:
+        """Invalidate the shared balance cache and advance its generation token."""
+        cache = getattr(self, "_balance_cache", None)
+        if not cache:
+            return
+        lock = cache.get("lock")
+        if lock is not None:
+            with lock:
+                cache["generation"] = int(cache.get("generation", 0)) + 1
+                cache["data"] = None
+                cache["raw"] = None
+                cache["ts"] = 0.0
+        else:
+            cache["generation"] = int(cache.get("generation", 0)) + 1
+            cache["data"] = None
+            cache["raw"] = None
+            cache["ts"] = 0.0
+
     def _fetch_balance(self) -> Optional[int]:
-        """Fetch cash balance via REST."""
+        """Fetch cash balance via REST, reusing the shared short-TTL balance cache when fresh and post-fill."""
         sign_path = "/trade-api/v2/portfolio/balance"
+        cache = getattr(self, "_balance_cache", None)
+        ttl = float(getattr(self, "_balance_cache_ttl", 5.0) or 0.0)
+        last_fill_mono = float(getattr(self, "_last_fill_monotonic", 0.0) or 0.0)
+        req_gen = 0
+        if cache is not None:
+            lock = cache.get("lock")
+            if lock is not None:
+                with lock:
+                    cached_raw = cache.get("raw")
+                    cached_ts = float(cache.get("ts") or 0.0)
+                    req_gen = int(cache.get("generation", 0))
+            else:
+                cached_raw = cache.get("raw")
+                cached_ts = float(cache.get("ts") or 0.0)
+                req_gen = int(cache.get("generation", 0))
+            if (
+                ttl > 0.0
+                and cached_raw is not None
+                and cached_ts > last_fill_mono
+                and (time.monotonic() - cached_ts) < ttl
+            ):
+                parsed = self._parse_balance_payload(cached_raw)
+                if parsed is not None:
+                    return parsed
+
         response = self._get_with_rate_limit_retry(sign_path)
         if response.status_code == 200:
             try:
@@ -184,16 +253,33 @@ class InventoryManager:
             except Exception as e:
                 logger.error(f"Failed to parse balance JSON: {e}")
                 return None
-            if isinstance(data, dict) and "balance" in data and isinstance(data["balance"], (int, float)) and not isinstance(data["balance"], bool):
-                if not math.isfinite(data["balance"]):
-                    logger.error(f"Balance response contains non-finite balance: {data['balance']}")
-                    return None
-                pv = data.get("portfolio_value")
-                if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(pv):
-                    self.positions_value_cents = float(pv)
-                return int(round(data["balance"]))
-            logger.error(f"Balance response missing or invalid 'balance' field: {data}")
-            return None
+            parsed = self._parse_balance_payload(data)
+            if parsed is not None and cache is not None:
+                shards: Dict[int, float] = {}
+                for b in data.get("balance_breakdown", []):
+                    idx = b.get("exchange_index")
+                    if idx is not None:
+                        shards[int(idx)] = float(b.get("balance", 0.0))
+                total_dollars = float(data.get("balance_dollars") or (data.get("balance", 0) / 100.0))
+                now_mono = time.monotonic()
+                lock = cache.get("lock")
+                if lock is not None:
+                    with lock:
+                        if int(cache.get("generation", 0)) == req_gen:
+                            cache["raw"] = data
+                            cache["data"] = {
+                                "total_balance_dollars": total_dollars,
+                                "shard_balances": shards,
+                            }
+                            cache["ts"] = now_mono
+                elif int(cache.get("generation", 0)) == req_gen:
+                    cache["raw"] = data
+                    cache["data"] = {
+                        "total_balance_dollars": total_dollars,
+                        "shard_balances": shards,
+                    }
+                    cache["ts"] = now_mono
+            return parsed
         else:
             logger.error(f"Failed to fetch balance: {response.text}")
             return None
@@ -1238,7 +1324,9 @@ class InventoryManager:
                 )
         now = time.time()
         self._last_fill_time = now
+        self._last_fill_monotonic = time.monotonic()
         self._last_fill_times[ticker] = now
+        self._invalidate_balance_cache()
         fee = round(fee, 4)
 
         # Parse timestamp and sequence index for chronological ordering

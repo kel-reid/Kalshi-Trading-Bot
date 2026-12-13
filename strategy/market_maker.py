@@ -407,6 +407,9 @@ class AvellanedaStoikovBot:
         self.inv_manager = InventoryManager(self.ws_client, fill_spool_path=fill_spool_path)
         self.om = OrderManager()
         self.inv_manager.rate_limiter = getattr(self.om, "rate_limiter", None)
+        self.inv_manager.portfolio_rate_limiter = getattr(self.om, "portfolio_rate_limiter", None)
+        self.inv_manager._balance_cache = getattr(self.om, "_balance_cache", None)
+        self.inv_manager._balance_cache_ttl = getattr(self.om, "_balance_cache_ttl", 5.0)
         self.inv_manager.fill_store = FillStore(self.om.db_pool)
         self.fill_store = self.inv_manager.fill_store
         
@@ -535,6 +538,12 @@ class AvellanedaStoikovBot:
 
         try:
             balances = await asyncio.to_thread(self.om.get_portfolio_balances)
+            if balances is None:
+                logger.warning(
+                    f"Unable to fetch portfolio balances for Shard {target_shard} on {self.ticker} "
+                    f"(rate-limited or API error). Deferring collateral check."
+                )
+                return False
             shard_balances = balances.get("shard_balances", {})
             current_shard_balance = float(shard_balances.get(target_shard, 0.0))
             shard0_balance = float(shard_balances.get(0, 0.0))
@@ -628,7 +637,12 @@ class AvellanedaStoikovBot:
                 baseline_balance = current_shard_balance
                 for attempt in range(6):
                     await asyncio.sleep(2.0)
+                    invalidate_cache = getattr(self.om, "invalidate_balance_cache", None)
+                    if callable(invalidate_cache):
+                        invalidate_cache()
                     balances = await asyncio.to_thread(self.om.get_portfolio_balances)
+                    if balances is None:
+                        continue
                     shard_balances = balances.get("shard_balances", {})
                     current_shard_balance = float(shard_balances.get(target_shard, 0.0))
                     if needed_dollars > 0:
@@ -681,6 +695,12 @@ class AvellanedaStoikovBot:
         retain = retain_dollars if retain_dollars is not None else self.shard_retain_dollars
         try:
             balances = await asyncio.to_thread(self.om.get_portfolio_balances)
+            if balances is None:
+                logger.warning(
+                    f"Unable to fetch portfolio balances for reverse sweep from Shard {target_source} "
+                    f"(rate-limited or API error)."
+                )
+                return False
             shard_balances = balances.get("shard_balances", {})
             current_source_bal = float(shard_balances.get(target_source, 0.0))
 
@@ -1464,6 +1484,14 @@ class AvellanedaStoikovBot:
                                 f"⚠️ Inactive market liquidation retry failed for {self.ticker} "
                                 f"(position={self.inv_manager.get_position(self.ticker)})."
                             )
+                    elif not self.auto_rotate and self._is_inventory_flat() and not (self.current_bid_id or self.current_ask_id):
+                        logger.info(
+                            f"Inactive market {self.ticker} is confirmed flat on exchange with auto_rotate=False; "
+                            f"stopping bot cleanly."
+                        )
+                        self.running = False
+                        self._maybe_schedule_pnl_snapshot(now, inventory)
+                        return
 
                 if self.auto_rotate and not self._global_stop_loss_triggered:
                     logger.info(f"Retrying market discovery for inactive market {self.ticker}...")
@@ -2122,8 +2150,20 @@ class AvellanedaStoikovBot:
         # Progressively steps down position risk in the window leading up to expiration blackout.
         # When within the latter half of the taper window (taper_factor < 0.50) and holding open inventory,
         # suppress quotes on the accumulating side to guarantee that remaining resting orders can ONLY reduce inventory.
-        if self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0:
-            if inventory > 0 and optimal_bid is not None:
+        if self.inventory_taper_enabled and taper_factor < 0.5:
+            if inventory == 0:
+                if optimal_bid is not None or optimal_ask is not None:
+                    logger.info(
+                        f"[INVENTORY TAPER - NO NEW ENTRY] Taper factor {taper_factor:.2f} < 0.50 "
+                        f"with flat inventory. Suppressing new entry quotes before expiration blackout."
+                    )
+                    optimal_bid = None
+                    optimal_ask = None
+                    try:
+                        SAFEGUARD_EVENTS_TOTAL.labels(safeguard="inventory_taper", ticker=self.ticker).inc()
+                    except Exception:
+                        pass
+            elif inventory > 0 and optimal_bid is not None:
                 logger.info(
                     f"[INVENTORY TAPER - REDUCE ONLY] Taper factor {taper_factor:.2f} < 0.50. "
                     f"Suppressing BUY YES quote to unwind long inventory ({inventory})."
