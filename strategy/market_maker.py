@@ -99,6 +99,12 @@ from config import (
     POLYMARKET_MAX_AGE_SECONDS,
     POLYMARKET_MAX_SPREAD_CENTS,
     POLYMARKET_MAX_DIVERGENCE_CENTS,
+    KALSHI_MICROPRICE_ENABLED,
+    KALSHI_MICROPRICE_MAX_SHIFT_CENTS,
+    POLYMARKET_SHIELD_ENABLED,
+    POLYMARKET_SHIELD_WIDEN_CENTS,
+    POLYMARKET_SHIELD_PULL_CENTS,
+    POLYMARKET_SHIELD_BUFFER_CENTS,
 )
 from strategy.dynamic_spread import (
     RollingVolatilityEstimator,
@@ -106,7 +112,13 @@ from strategy.dynamic_spread import (
     calculate_fee_cents,
     calculate_spread_floor_cents,
 )
-from strategy.fair_value import FairValueEstimate, compute_blended_fair_value
+from strategy.fair_value import (
+    FairValueEstimate,
+    ShieldResult,
+    apply_polymarket_stale_side_shield,
+    compute_blended_fair_value,
+    compute_orderbook_microprice,
+)
 
 logger = logging.getLogger("MarketMaker")
 logger.setLevel(logging.INFO)
@@ -176,6 +188,12 @@ class AvellanedaStoikovBot:
         polymarket_max_age_seconds: Optional[float] = None,
         polymarket_max_spread_cents: Optional[float] = None,
         polymarket_max_divergence_cents: Optional[float] = None,
+        kalshi_microprice_enabled: Optional[bool] = None,
+        kalshi_microprice_max_shift_cents: Optional[float] = None,
+        polymarket_shield_enabled: Optional[bool] = None,
+        polymarket_shield_widen_cents: Optional[float] = None,
+        polymarket_shield_pull_cents: Optional[float] = None,
+        polymarket_shield_buffer_cents: Optional[float] = None,
         skip_startup_recovery: bool = False,
         fill_spool_path: Optional[str] = None,
     ):
@@ -378,6 +396,36 @@ class AvellanedaStoikovBot:
             if polymarket_max_divergence_cents is not None
             else POLYMARKET_MAX_DIVERGENCE_CENTS
         )
+        self.kalshi_microprice_enabled = (
+            bool(kalshi_microprice_enabled)
+            if kalshi_microprice_enabled is not None
+            else KALSHI_MICROPRICE_ENABLED
+        )
+        self.kalshi_microprice_max_shift_cents = (
+            max(0.0, float(kalshi_microprice_max_shift_cents))
+            if kalshi_microprice_max_shift_cents is not None
+            else KALSHI_MICROPRICE_MAX_SHIFT_CENTS
+        )
+        self.polymarket_shield_enabled = (
+            bool(polymarket_shield_enabled)
+            if polymarket_shield_enabled is not None
+            else POLYMARKET_SHIELD_ENABLED
+        )
+        self.polymarket_shield_widen_cents = (
+            max(0.0, float(polymarket_shield_widen_cents))
+            if polymarket_shield_widen_cents is not None
+            else POLYMARKET_SHIELD_WIDEN_CENTS
+        )
+        self.polymarket_shield_pull_cents = (
+            max(0.0, float(polymarket_shield_pull_cents))
+            if polymarket_shield_pull_cents is not None
+            else POLYMARKET_SHIELD_PULL_CENTS
+        )
+        self.polymarket_shield_buffer_cents = (
+            max(0.0, float(polymarket_shield_buffer_cents))
+            if polymarket_shield_buffer_cents is not None
+            else POLYMARKET_SHIELD_BUFFER_CENTS
+        )
         self.polymarket_feed: Optional[PolymarketFeed] = None
         self.polymarket_match: Optional[PolymarketMatch] = None
         self._polymarket_task: Optional[asyncio.Task] = None
@@ -455,7 +503,16 @@ class AvellanedaStoikovBot:
 
         # Fast Market / Price Velocity Circuit Breaker tracking
         self._mid_price_history: deque = deque()
+        # Independent adverse-drift buffer preserved across Fast Market triggers
+        self._drift_price_history: deque = deque()
         self._fast_market_until: float = 0.0
+        # Tick-loop INFO log throttling (prevents 80ms event-driven log spam while logging state changes immediately)
+        self._last_as_math_log_time: float = 0.0
+        self._last_as_math_log_sig: Optional[tuple] = None
+        self._last_danger_zone_log_time: float = 0.0
+        self._last_poly_shield_log_time: float = 0.0
+        self._last_poly_shield_action: str = "none"
+        self._last_pause_log_time: float = 0.0
         self._current_hedge_threshold: int = 5
         self._current_effective_max_position: Optional[int] = None
         self._global_stop_loss_triggered: bool = False
@@ -1996,6 +2053,14 @@ class AvellanedaStoikovBot:
             return
 
         # 2c. Fast Market / Price Velocity Circuit Breaker:
+        # Maintain an independent adverse-drift buffer that persists across Fast Market triggers
+        # and quiesce periods so momentum skew remains fully active while unwinding inventory.
+        drift_window = self.price_velocity_window_seconds if self.price_velocity_window_seconds > 0 else 20.0
+        drift_cutoff = now - drift_window
+        while self._drift_price_history and self._drift_price_history[0][0] < drift_cutoff:
+            self._drift_price_history.popleft()
+        self._drift_price_history.append((now, mid_price))
+
         # When flat (inventory == 0), withdraw all quotes during velocity spikes or post-fill backoff.
         # When holding open inventory (inventory != 0), suppress ONLY the accumulating side so the
         # unwinding exit side remains active rather than trapping exposure until collar liquidation.
@@ -2005,17 +2070,21 @@ class AvellanedaStoikovBot:
         if self._fast_market_until > now:
             remaining = self._fast_market_until - now
             if inventory == 0:
-                logger.info(
-                    f"[FAST MARKET ACTIVE] Volatility circuit breaker active for {self.ticker} "
-                    f"({remaining:.1f}s remaining). Withdrawing quotes."
-                )
+                if (now - self._last_pause_log_time) >= 2.0:
+                    self._last_pause_log_time = now
+                    logger.info(
+                        f"[FAST MARKET ACTIVE] Volatility circuit breaker active for {self.ticker} "
+                        f"({remaining:.1f}s remaining). Withdrawing quotes."
+                    )
                 if self.current_bid_id or self.current_ask_id:
                     await self._cancel_all_quotes()
                 return
-            logger.info(
-                f"[FAST MARKET ACTIVE] Volatility circuit breaker active for {self.ticker} "
-                f"({remaining:.1f}s remaining) with inventory={inventory}. Suppressing accumulating side; keeping exit active."
-            )
+            if (now - self._last_pause_log_time) >= 2.0:
+                self._last_pause_log_time = now
+                logger.info(
+                    f"[FAST MARKET ACTIVE] Volatility circuit breaker active for {self.ticker} "
+                    f"({remaining:.1f}s remaining) with inventory={inventory}. Suppressing accumulating side; keeping exit active."
+                )
             pause_accumulating_side = True
         # Evaluate orderbook midpoint velocity over rolling window
         elif self.price_velocity_threshold_cents > 0 and self.price_velocity_window_seconds > 0:
@@ -2053,17 +2122,21 @@ class AvellanedaStoikovBot:
             if last_fill_time > 0 and (now - last_fill_time) < self.post_fill_pause_seconds:
                 remaining = self.post_fill_pause_seconds - (now - last_fill_time)
                 if inventory == 0:
-                    logger.info(
-                        f"Post-fill adverse selection pause active for {self.ticker} "
-                        f"({remaining:.2f}s remaining). Withdrawing quotes."
-                    )
+                    if (now - self._last_pause_log_time) >= 2.0:
+                        self._last_pause_log_time = now
+                        logger.info(
+                            f"Post-fill adverse selection pause active for {self.ticker} "
+                            f"({remaining:.2f}s remaining). Withdrawing quotes."
+                        )
                     if self.current_bid_id or self.current_ask_id:
                         await self._cancel_all_quotes()
                     return
-                logger.info(
-                    f"Post-fill adverse selection pause active for {self.ticker} "
-                    f"({remaining:.2f}s remaining) with inventory={inventory}. Suppressing accumulating side; keeping exit active."
-                )
+                if (now - self._last_pause_log_time) >= 2.0:
+                    self._last_pause_log_time = now
+                    logger.info(
+                        f"Post-fill adverse selection pause active for {self.ticker} "
+                        f"({remaining:.2f}s remaining) with inventory={inventory}. Suppressing accumulating side; keeping exit active."
+                    )
                 pause_accumulating_side = True
 
         # 4. Calculate Reservation Price (R)
@@ -2083,11 +2156,11 @@ class AvellanedaStoikovBot:
             effective_gamma = effective_gamma * gamma_scale
 
         # Adverse Momentum / Drift Skew:
-        # If orderbook mid price has drifted adversely against current inventory position,
-        # apply an additional directional shift to reservation price to retreat further from toxic flow.
+        # Uses _drift_price_history (preserved across Fast Market triggers) so adverse
+        # runs continue to retreat reservation price aggressively while unwinding inventory.
         adverse_drift_shift = 0.0
-        if self.momentum_skew_enabled and normalized_q != 0 and len(self._mid_price_history) >= 2:
-            start_price = self._mid_price_history[0][1]
+        if self.momentum_skew_enabled and normalized_q != 0 and len(self._drift_price_history) >= 2:
+            start_price = self._drift_price_history[0][1]
             drift = mid_price - start_price
             # If long (q > 0) and price is falling (drift < 0), market is moving against us
             if normalized_q > 0 and drift < 0:
@@ -2096,7 +2169,17 @@ class AvellanedaStoikovBot:
             elif normalized_q < 0 and drift > 0:
                 adverse_drift_shift = -abs(drift) * 0.5
 
-        effective_mid, _ = self._compute_effective_mid(mid_price, now)
+        # Kalshi L1 Microprice: shifts fair value toward orderbook imbalance when sizes diverge
+        # while keeping mark-to-market accounting anchored on arithmetic mid_price.
+        if self.kalshi_microprice_enabled and best_bid and best_ask:
+            micro = compute_orderbook_microprice(
+                best_bid, best_ask, max_shift_cents=self.kalshi_microprice_max_shift_cents
+            )
+            kalshi_quote_mid = micro if micro is not None else mid_price
+        else:
+            kalshi_quote_mid = mid_price
+
+        effective_mid, fv_estimate = self._compute_effective_mid(kalshi_quote_mid, now)
         reservation_price = effective_mid - (normalized_q * effective_gamma) - adverse_drift_shift
 
         # 5. Determine Quoting Spread (Dynamic Volatility & Fee-Aware Spread vs. Static Fallback)
@@ -2142,6 +2225,41 @@ class AvellanedaStoikovBot:
         if self.passive_maker_clamp_enabled and abs(inventory) < hedge_threshold:
             optimal_bid, optimal_ask = self._clamp_passive_prices(optimal_bid, optimal_ask, best_bid, best_ask)
 
+        # Polymarket Asymmetric Stale-Side Shield (Non-Hedge Mode):
+        # When a fresh, tight Polymarket anchor diverges materially from Kalshi, widen or pull
+        # ONLY the exposed stale side while leaving the safe side quoting (never obstructs active hedges).
+        if self.polymarket_shield_enabled and abs(inventory) < hedge_threshold:
+            shield = apply_polymarket_stale_side_shield(
+                optimal_bid=optimal_bid,
+                optimal_ask=optimal_ask,
+                kalshi_ref_cents=kalshi_quote_mid,
+                fair_value_estimate=fv_estimate,
+                inventory=inventory,
+                widen_threshold_cents=self.polymarket_shield_widen_cents,
+                pull_threshold_cents=self.polymarket_shield_pull_cents,
+                buffer_cents=self.polymarket_shield_buffer_cents,
+                shadow_mode=self.polymarket_anchor_shadow_mode,
+            )
+            if shield.action != "none":
+                prev_bid, prev_ask = optimal_bid, optimal_ask
+                optimal_bid, optimal_ask = shield.bid, shield.ask
+                if shield.action != self._last_poly_shield_action or (now - self._last_poly_shield_log_time) >= 5.0:
+                    self._last_poly_shield_action = shield.action
+                    self._last_poly_shield_log_time = now
+                    poly_px = fv_estimate.anchor_price_cents if fv_estimate is not None else float("nan")
+                    logger.info(
+                        f"[POLYMARKET SHIELD] {shield.action} on {self.ticker}: "
+                        f"div={shield.divergence_cents:+.2f}c (Kalshi={kalshi_quote_mid:.2f}c, "
+                        f"Poly={poly_px:.2f}c, inv={inventory}) | "
+                        f"Bid {prev_bid}c->{optimal_bid}c, Ask {prev_ask}c->{optimal_ask}c"
+                    )
+                try:
+                    SAFEGUARD_EVENTS_TOTAL.labels(safeguard="polymarket_shield", ticker=self.ticker).inc()
+                except Exception:
+                    pass
+            else:
+                self._last_poly_shield_action = "none"
+
         # Active Inventory Mitigation:
         # If inventory is skewed too far, stop quoting the skew direction and aggressively cross/tighten on the other.
         if inventory >= hedge_threshold:
@@ -2159,10 +2277,12 @@ class AvellanedaStoikovBot:
         # Suppress BUY YES quotes when mid_price or the resulting bid quote enters the low danger zone,
         # preventing resting bids from getting filled immediately prior to collar liquidation.
         if self._is_danger_zone_suppressed("bid", optimal_bid, mid_price, inventory):
-            logger.info(
-                f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c / Bid {optimal_bid}c <= {self.blackout_danger_price_low}c. "
-                f"Suppressing BUY YES quote to prevent adverse accumulation."
-            )
+            if (now - self._last_danger_zone_log_time) >= 2.0:
+                self._last_danger_zone_log_time = now
+                logger.info(
+                    f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c / Bid {optimal_bid}c <= {self.blackout_danger_price_low}c. "
+                    f"Suppressing BUY YES quote to prevent adverse accumulation."
+                )
             optimal_bid = None
             try:
                 SAFEGUARD_EVENTS_TOTAL.labels(safeguard="blackout_danger_zone", ticker=self.ticker).inc()
@@ -2171,10 +2291,12 @@ class AvellanedaStoikovBot:
 
         # Similarly, suppress SELL YES quotes when mid_price or the resulting ask quote enters the high danger zone.
         if self._is_danger_zone_suppressed("ask", optimal_ask, mid_price, inventory):
-            logger.info(
-                f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c / Ask {optimal_ask}c >= {self.blackout_danger_price_high}c. "
-                f"Suppressing SELL YES quote to prevent adverse short accumulation."
-            )
+            if (now - self._last_danger_zone_log_time) >= 2.0:
+                self._last_danger_zone_log_time = now
+                logger.info(
+                    f"[DANGER-ZONE BLACKOUT] Mid {mid_price:.1f}c / Ask {optimal_ask}c >= {self.blackout_danger_price_high}c. "
+                    f"Suppressing SELL YES quote to prevent adverse short accumulation."
+                )
             optimal_ask = None
             try:
                 SAFEGUARD_EVENTS_TOTAL.labels(safeguard="blackout_danger_zone", ticker=self.ticker).inc()
@@ -2283,20 +2405,24 @@ class AvellanedaStoikovBot:
 
         realized_pnl = self.inv_manager.get_realized_pnl(self.ticker)
         unrealized_pnl = self.inv_manager.get_unrealized_pnl(self.ticker)
-        if optimal_bid is not None and optimal_ask is not None:
-            logger.info(
-                f"[A-S MATH] Mid={mid_price:.1f}c | Size={quote_size} | Inventory={inventory} | Gamma={self.gamma} | "
-                f"ReservationPrice={reservation_price:.2f}c | {spread_log_info} "
-                f"→ Bid={optimal_bid}c  Ask={optimal_ask}c | "
-                f"Realized={realized_pnl:+.1f}c | Unrealized={unrealized_pnl:+.1f}c"
-            )
-        else:
-            active_size = target_ask_size if optimal_ask is not None else target_bid_size
-            logger.info(
-                f"[A-S MATH] Mid={mid_price:.1f}c | Size={active_size} | Inventory={inventory} | "
-                f"→ Bid={optimal_bid}c  Ask={optimal_ask}c (Hedged) | "
-                f"Realized={realized_pnl:+.1f}c | Unrealized={unrealized_pnl:+.1f}c"
-            )
+        log_sig = (optimal_bid, optimal_ask, inventory, target_bid_size, target_ask_size, round(mid_price, 1))
+        if log_sig != self._last_as_math_log_sig or (now - self._last_as_math_log_time) >= 1.0:
+            self._last_as_math_log_sig = log_sig
+            self._last_as_math_log_time = now
+            if optimal_bid is not None and optimal_ask is not None:
+                logger.info(
+                    f"[A-S MATH] Mid={mid_price:.1f}c | Micro={kalshi_quote_mid:.2f}c | Size={quote_size} | Inventory={inventory} | Gamma={self.gamma} | "
+                    f"ReservationPrice={reservation_price:.2f}c | {spread_log_info} "
+                    f"→ Bid={optimal_bid}c  Ask={optimal_ask}c | "
+                    f"Realized={realized_pnl:+.1f}c | Unrealized={unrealized_pnl:+.1f}c"
+                )
+            else:
+                active_size = target_ask_size if optimal_ask is not None else target_bid_size
+                logger.info(
+                    f"[A-S MATH] Mid={mid_price:.1f}c | Micro={kalshi_quote_mid:.2f}c | Size={active_size} | Inventory={inventory} | "
+                    f"→ Bid={optimal_bid}c  Ask={optimal_ask}c (Hedged) | "
+                    f"Realized={realized_pnl:+.1f}c | Unrealized={unrealized_pnl:+.1f}c"
+                )
             
         # 5. Execute Output
         await self._update_quotes(optimal_bid, optimal_ask)
@@ -3246,6 +3372,13 @@ class AvellanedaStoikovBot:
         self._market_close_time = None
         self._last_pnl_snapshot = time.time()
         self._mid_price_history.clear()
+        self._drift_price_history.clear()
+        self._last_as_math_log_time = 0.0
+        self._last_as_math_log_sig = None
+        self._last_danger_zone_log_time = 0.0
+        self._last_poly_shield_log_time = 0.0
+        self._last_poly_shield_action = "none"
+        self._last_pause_log_time = 0.0
         self._unsettled_cancelled_asks.clear()
         self._unsettled_cancelled_bids.clear()
         self._current_effective_max_position = None
@@ -3689,6 +3822,8 @@ class AvellanedaStoikovBot:
             return kalshi_mid_cents, None
 
         poly_book = self.polymarket_feed.get_top_of_book(self.polymarket_match.target_token_id)
+        # NOTE: Do NOT pass wall-clock `now` (time.time()) into compute_blended_fair_value:
+        # PolymarketTopOfBook.updated_at and age_seconds(now=None) use time.monotonic().
         fv = compute_blended_fair_value(
             kalshi_mid_cents=kalshi_mid_cents,
             polymarket_book=poly_book,

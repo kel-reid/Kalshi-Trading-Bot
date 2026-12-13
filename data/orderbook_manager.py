@@ -9,6 +9,8 @@ and incremental delta updates received from the Kalshi WebSocket feeds.
 import logging
 from typing import Dict, Any, Optional
 
+from strategy.fair_value import compute_orderbook_microprice
+
 logger = logging.getLogger("OrderbookManager")
 
 
@@ -195,3 +197,16 @@ class OrderbookManager:
         implied_ask_price = round(100.0 - highest_no_bid, 4)
         
         return implied_ask_price, self.books[ticker]["no"][highest_no_bid]
+
+    def get_microprice(
+        self,
+        ticker: str,
+        max_shift_cents: Optional[float] = 1.5,
+    ) -> Optional[float]:
+        """
+        Returns the L1 imbalance-weighted microprice for 'yes' shares in cents,
+        falling back to arithmetic midpoint if quantities are unavailable.
+        """
+        best_bid = self.get_best_bid(ticker)
+        best_ask = self.get_best_ask(ticker)
+        return compute_orderbook_microprice(best_bid, best_ask, max_shift_cents=max_shift_cents)
