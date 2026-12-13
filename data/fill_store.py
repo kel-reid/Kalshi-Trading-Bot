@@ -321,14 +321,25 @@ class FillStore:
                     replace_trade_id = True
                 elif existing["fill_id"] != values["trade_id"]:
                     raise ValueError("conflicting trade_id for existing fill")
+            has_meta_conflict = any(
+                existing[m] is not None and values[m] is not None and existing[m] != values[m]
+                for m in ("action", "book_side", "outcome_side")
+            )
+            merged_action = existing["action"] if existing["action"] is not None else values["action"]
+            merged_book_side = existing["book_side"] if existing["book_side"] is not None else values["book_side"]
+            merged_outcome_side = existing["outcome_side"] if existing["outcome_side"] is not None else values["outcome_side"]
             upgrade_canonical_ask_side = (
-                isinstance(existing["side"], str)
+                not has_meta_conflict
+                and isinstance(existing["side"], str)
                 and existing["side"].strip().lower() == "no"
-                and values["side"] == "yes"
+                and values["side"] in (None, "yes")
                 and canonicalize_kalshi_fill_side(
-                    existing["side"], existing["action"], existing["book_side"], existing["outcome_side"]
+                    existing["side"], merged_action, merged_book_side, merged_outcome_side
                 ) == "yes"
             )
+            update_values = dict(values)
+            if upgrade_canonical_ask_side:
+                update_values["side"] = "yes"
             for name in _COLUMNS:
                 if name == "trade_id" and (replace_trade_id or existing["fill_id"] == values["trade_id"]):
                     continue
@@ -346,6 +357,6 @@ class FillStore:
                 ", raw_events = CASE WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(raw_events) AS event "
                 "WHERE event = %s::jsonb) THEN raw_events "
                 "ELSE raw_events || %s::jsonb END WHERE id = %s",
-                tuple(values[name] for name in _COLUMNS) + (Json(event, dumps=_json_dumps), audit, row[0]),
+                tuple(update_values[name] for name in _COLUMNS) + (Json(event, dumps=_json_dumps), audit, row[0]),
             )
         return self._transaction(write)
