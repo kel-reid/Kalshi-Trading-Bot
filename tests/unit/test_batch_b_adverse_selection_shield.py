@@ -19,6 +19,7 @@ from strategy.fair_value import (
     compute_orderbook_microprice,
 )
 from strategy.market_maker import AvellanedaStoikovBot
+from utils.metrics import KALSHI_MID_PRICE_CENTS
 from utils.polymarket_discovery import PolymarketMatch
 
 
@@ -532,3 +533,180 @@ async def test_as_math_info_log_throttled_for_identical_fast_ticks(caplog):
             await bot._tick()
         as_logs = [r for r in caplog.records if "[A-S MATH]" in r.getMessage()]
         assert len(as_logs) == 3
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #99 Review Regression Tests (Metrics, Pause Ratchet, Tolerance, Hedge Intent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_kalshi_mid_price_metric_publishes_arithmetic_mid_not_microprice():
+    """KALSHI_MID_PRICE_CENTS reports arithmetic mid (50.0c) while quoting uses microprice (48.5c)."""
+    now = 1_700_000_000.0
+    ticker_no_anchor = "KXMETRIC-MID-NO-ANCHOR"
+    ticker_with_anchor = "KXMETRIC-MID-WITH-ANCHOR"
+
+    for ticker, with_anchor in ((ticker_no_anchor, False), (ticker_with_anchor, True)):
+        bot = AvellanedaStoikovBot(
+            ticker=ticker,
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            kalshi_microprice_enabled=True,
+            kalshi_microprice_max_shift_cents=1.5,
+            polymarket_anchor_enabled=with_anchor,
+            polymarket_anchor_shadow_mode=False,
+            polymarket_anchor_weight=0.20,
+            polymarket_max_age_seconds=5.0,
+            polymarket_max_spread_cents=6.0,
+            passive_maker_clamp_enabled=False,
+            blackout_enabled=False,
+        )
+        bot.inv_manager.get_balance = MagicMock(return_value=10000)
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+        bot._update_quotes = AsyncMock()
+        # Arithmetic mid = 50.0c, capped microprice = 48.5c
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 2))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 500))
+        if with_anchor:
+            _attach_polymarket_feed(bot, 49.5, 50.5)
+        with patch("time.time", return_value=now):
+            await bot._tick()
+        assert KALSHI_MID_PRICE_CENTS.labels(ticker=ticker)._value.get() == 50.0
+
+
+@pytest.mark.asyncio
+async def test_shield_ratchet_replaces_unsafe_resting_pause_exit_and_keeps_safe_exit():
+    """
+    During a Fast Market pause, a resting exit ask below shield's min_safe_ask MUST be replaced
+    (with full cancel + pause-exit verification), while an already-safe exit ask stays untouched.
+    """
+    bot = AvellanedaStoikovBot(
+        ticker="KXSHIELD-PAUSE-RATCHET",
+        gamma=0.5,
+        min_spread=4,
+        order_size=1,
+        quote_replacement_tolerance_cents=1,
+        blackout_enabled=False,
+    )
+    bot.inv_manager.get_position = MagicMock(return_value=2)
+    bot._pause_accumulating_side = True
+    bot._current_ask_quote_size = 1
+    bot.current_ask_id = "ask-stale-52"
+    bot.current_ask_price = 52
+    bot.current_ask_size = 1
+    bot.om.cancel_order = AsyncMock(return_value=True)
+    bot.om.place_order = AsyncMock(return_value="ask-ratchet-56")
+    bot._verify_pause_exit_inventory = AsyncMock(return_value=2)
+
+    # Shield demands min_safe_ask=56; resting 52 violates it -> MUST cancel, verify, and replace at 56
+    bot._shield_min_ask = 56
+    bot._shield_max_bid = None
+    await bot._update_quotes(new_bid=None, new_ask=56)
+
+    bot.om.cancel_order.assert_awaited_once_with("ask-stale-52")
+    bot._verify_pause_exit_inventory.assert_awaited_once()
+    bot.om.place_order.assert_awaited_once()
+    assert bot.current_ask_id == "ask-ratchet-56"
+    assert bot.current_ask_price == 56
+
+    # Next tick: resting ask is already 56 (>= 56) -> pause guard keeps it untouched without churn
+    bot.om.cancel_order.reset_mock()
+    bot.om.place_order.reset_mock()
+    bot._verify_pause_exit_inventory.reset_mock()
+    await bot._update_quotes(new_bid=None, new_ask=56)
+    bot.om.cancel_order.assert_not_awaited()
+    bot.om.place_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shield_safety_bounds_override_quote_replacement_tolerance():
+    """
+    With quote_replacement_tolerance_cents=3, a resting 54c ask MUST still be replaced
+    when shield requires 55c (delta=1 < 3), and a resting 46c bid MUST be replaced when
+    shield requires 45c, while ordinary non-violating moves still respect tolerance.
+    """
+    bot = AvellanedaStoikovBot(
+        ticker="KXSHIELD-TOLERANCE",
+        gamma=0.5,
+        min_spread=4,
+        order_size=1,
+        quote_replacement_tolerance_cents=3,
+        blackout_enabled=False,
+    )
+    bot.inv_manager.get_position = MagicMock(return_value=0)
+    bot.om.cancel_order = AsyncMock(return_value=True)
+    bot.om.place_order = AsyncMock(side_effect=["ask-55", "bid-45"])
+
+    # 1. Resting ask at 54c violates shield_min_ask=55c -> replaced despite tolerance=3
+    bot.current_ask_id = "ask-54"
+    bot.current_ask_price = 54
+    bot.current_ask_size = 1
+    bot.current_bid_id = "bid-48"
+    bot.current_bid_price = 48
+    bot.current_bid_size = 1
+    bot._shield_min_ask = 55
+    bot._shield_max_bid = None
+    await bot._update_quotes(new_bid=48, new_ask=55)
+    bot.om.cancel_order.assert_awaited_once_with("ask-54")
+    assert bot.current_ask_price == 55
+    assert bot.current_bid_id == "bid-48"
+
+    # 2. Resting bid at 46c violates shield_max_bid=45c -> replaced despite tolerance=3
+    bot.om.cancel_order.reset_mock()
+    bot.current_bid_price = 46
+    bot._shield_min_ask = None
+    bot._shield_max_bid = 45
+    await bot._update_quotes(new_bid=45, new_ask=55)
+    bot.om.cancel_order.assert_awaited_once_with("bid-48")
+    assert bot.current_bid_price == 45
+
+    # 3. Ordinary 1c ask move without shield violation stays suppressed by tolerance=3
+    bot.om.cancel_order.reset_mock()
+    bot._shield_min_ask = None
+    bot._shield_max_bid = None
+    await bot._update_quotes(new_bid=45, new_ask=54)
+    bot.om.cancel_order.assert_not_awaited()
+    assert bot.current_ask_price == 55
+
+
+@pytest.mark.asyncio
+async def test_flat_inventory_shield_entry_quote_uses_ordinary_failure_handling():
+    """
+    When inventory is flat and the shield pulls one side (leaving bid-only entry quote),
+    ordinary placement failures MUST respect error cooldown and MUST NOT increment
+    _consecutive_hedge_failures or trigger the synchronous KillSwitch.
+    """
+    with patch("strategy.market_maker.get_market_exchange_index", return_value=0):
+        bot = AvellanedaStoikovBot(
+            ticker="KXSHIELD-FLAT-ENTRY",
+            gamma=0.5,
+            min_spread=4,
+            order_size=1,
+            blackout_enabled=False,
+        )
+        bot.inv_manager.get_position = MagicMock(return_value=0)
+        bot.om.place_order = AsyncMock(return_value=None)
+        bot.ensure_shard_collateral = AsyncMock(return_value=False)
+
+        kill_switch_mock = MagicMock()
+        kill_switch_mock.trigger_synchronous = MagicMock()
+
+        with patch("execution.kill_switch.KillSwitch", return_value=kill_switch_mock):
+            with patch("strategy.market_maker.send_alert", new_callable=AsyncMock) as alert_mock:
+                # Simulate 4 consecutive ticks with shield bid-only entry quote (past error cooldown)
+                for _ in range(4):
+                    bot._last_order_error_time = 0.0
+                    await bot._update_quotes(new_bid=48, new_ask=None)
+
+                assert bot._consecutive_hedge_failures == 0
+                assert bot._market_inactive is False
+                kill_switch_mock.trigger_synchronous.assert_not_called()
+                alert_mock.assert_not_awaited()
+
+                # And within error cooldown, subsequent flat single-sided placement IS throttled
+                bot.om.place_order.reset_mock()
+                await bot._update_quotes(new_bid=48, new_ask=None)
+                bot.om.place_order.assert_not_awaited()
+

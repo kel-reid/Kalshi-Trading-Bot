@@ -512,6 +512,8 @@ class AvellanedaStoikovBot:
         self._last_danger_zone_log_time: float = 0.0
         self._last_poly_shield_log_time: float = 0.0
         self._last_poly_shield_action: str = "none"
+        self._shield_min_ask: Optional[int] = None
+        self._shield_max_bid: Optional[int] = None
         self._last_pause_log_time: float = 0.0
         self._current_hedge_threshold: int = 5
         self._current_effective_max_position: Optional[int] = None
@@ -1861,6 +1863,8 @@ class AvellanedaStoikovBot:
         taper_factor = self.get_inventory_taper_factor()
         self._current_taper_factor = taper_factor
         self._is_reduce_only = False
+        self._shield_min_ask = None
+        self._shield_max_bid = None
         quote_size = self.calculate_order_size(mid_price, taper_factor=taper_factor)
         self._current_quote_size = quote_size
         base_hedge_threshold = (5 * quote_size) if self.order_dollars else 5
@@ -2179,7 +2183,9 @@ class AvellanedaStoikovBot:
         else:
             kalshi_quote_mid = mid_price
 
-        effective_mid, fv_estimate = self._compute_effective_mid(kalshi_quote_mid, now)
+        effective_mid, fv_estimate = self._compute_effective_mid(
+            kalshi_quote_mid, now, raw_mid_cents=mid_price
+        )
         reservation_price = effective_mid - (normalized_q * effective_gamma) - adverse_drift_shift
 
         # 5. Determine Quoting Spread (Dynamic Volatility & Fee-Aware Spread vs. Static Fallback)
@@ -2240,6 +2246,8 @@ class AvellanedaStoikovBot:
                 buffer_cents=self.polymarket_shield_buffer_cents,
                 shadow_mode=self.polymarket_anchor_shadow_mode,
             )
+            self._shield_min_ask = shield.min_safe_ask
+            self._shield_max_bid = shield.max_safe_bid
             if shield.action != "none":
                 prev_bid, prev_ask = optimal_bid, optimal_ask
                 optimal_bid, optimal_ask = shield.bid, shield.ask
@@ -2427,7 +2435,13 @@ class AvellanedaStoikovBot:
         # 5. Execute Output
         await self._update_quotes(optimal_bid, optimal_ask)
 
-    async def _update_quotes(self, new_bid: Optional[Union[int, float]], new_ask: Optional[Union[int, float]]):
+    async def _update_quotes(
+        self,
+        new_bid: Optional[Union[int, float]],
+        new_ask: Optional[Union[int, float]],
+        shield_min_ask: Optional[int] = None,
+        shield_max_bid: Optional[int] = None,
+    ):
         """Places or replaces quotes if the optimal prices or contract sizes have shifted."""
         cancel_tasks = []
         cancel_bid = False
@@ -2457,7 +2471,28 @@ class AvellanedaStoikovBot:
             raw_ask_size = getattr(self, "_current_quote_size", None)
         target_ask_size = raw_ask_size if _is_valid_size(raw_ask_size) else default_size
 
-        # Check whether quotes need update (price change >= tolerance OR contract size change on active quote)
+        effective_shield_max_bid = (
+            shield_max_bid if shield_max_bid is not None else getattr(self, "_shield_max_bid", None)
+        )
+        effective_shield_min_ask = (
+            shield_min_ask if shield_min_ask is not None else getattr(self, "_shield_min_ask", None)
+        )
+        bid_violates_shield = (
+            new_bid is not None
+            and effective_shield_max_bid is not None
+            and self.current_bid_price is not None
+            and self.current_bid_price > effective_shield_max_bid
+            and new_bid < self.current_bid_price
+        )
+        ask_violates_shield = (
+            new_ask is not None
+            and effective_shield_min_ask is not None
+            and self.current_ask_price is not None
+            and self.current_ask_price < effective_shield_min_ask
+            and new_ask > self.current_ask_price
+        )
+
+        # Check whether quotes need update (price change >= tolerance, shield safety violation, OR contract size change)
         bid_price_changed = False
         if new_bid is None and self.current_bid_price is not None:
             bid_price_changed = True
@@ -2465,7 +2500,10 @@ class AvellanedaStoikovBot:
             bid_price_changed = True
         elif new_bid is not None and self.current_bid_price is not None:
             bid_delta = abs(new_bid - self.current_bid_price)
-            bid_price_changed = bid_delta > 0 and bid_delta >= self.quote_replacement_tolerance_cents
+            bid_price_changed = (
+                (bid_delta > 0 and bid_delta >= self.quote_replacement_tolerance_cents)
+                or bid_violates_shield
+            )
 
         ask_price_changed = False
         if new_ask is None and self.current_ask_price is not None:
@@ -2474,13 +2512,18 @@ class AvellanedaStoikovBot:
             ask_price_changed = True
         elif new_ask is not None and self.current_ask_price is not None:
             ask_delta = abs(new_ask - self.current_ask_price)
-            ask_price_changed = ask_delta > 0 and ask_delta >= self.quote_replacement_tolerance_cents
+            ask_price_changed = (
+                (ask_delta > 0 and ask_delta >= self.quote_replacement_tolerance_cents)
+                or ask_violates_shield
+            )
 
         bid_needs_update = bid_price_changed or (new_bid is not None and target_bid_size != self.current_bid_size)
         ask_needs_update = ask_price_changed or (new_ask is not None and target_ask_size != self.current_ask_size)
 
         # In pause-only single-sided mode, avoid cancel-replacing an already-resting exit order
-        # when its resting size already fits within open inventory (eliminates cancel-replace fill races).
+        # when its resting size already fits within open inventory AND it still satisfies any active
+        # Polymarket shield price bound (eliminates unnecessary cancel-replace fill races while
+        # still enforcing safety ratchets).
         is_pause_single_sided = bool(getattr(self, "_pause_accumulating_side", False)) and (
             (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
         )
@@ -2492,6 +2535,7 @@ class AvellanedaStoikovBot:
                 and self.current_ask_size is not None
                 and pre_cancel_inv > 0
                 and Decimal(str(self.current_ask_size)) <= Decimal(str(pre_cancel_inv))
+                and not ask_violates_shield
             ):
                 ask_needs_update = False
             if (
@@ -2500,6 +2544,7 @@ class AvellanedaStoikovBot:
                 and self.current_bid_size is not None
                 and pre_cancel_inv < 0
                 and Decimal(str(self.current_bid_size)) <= abs(Decimal(str(pre_cancel_inv)))
+                and not bid_violates_shield
             ):
                 bid_needs_update = False
 
@@ -2588,7 +2633,13 @@ class AvellanedaStoikovBot:
         # Re-sample inventory post-cancellation to safeguard against fills that arrived while cancels were in flight
         pre_verify_fill_count, _ = self._fill_state_counters()
         current_inv = self.inv_manager.get_position(self.ticker)
-        is_hedge = (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
+        is_single_sided = (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
+        # Only classify a single-sided quote as an emergency hedge when its execution intent reduces
+        # open inventory; flat-inventory shield/blackout entry quotes use ordinary failure handling.
+        is_hedge = (
+            (new_bid is None and new_ask is not None and current_inv > 0)
+            or (new_ask is None and new_bid is not None and current_inv < 0)
+        )
         is_reduce_only = bool(getattr(self, "_is_reduce_only", False))
         is_passive_exit = bool(
             self.inventory_taper_enabled and getattr(self, "_current_taper_factor", 1.0) < 0.5
@@ -2622,13 +2673,13 @@ class AvellanedaStoikovBot:
                         f"Aborting hedge BID placement on {self.ticker}: opposing ASK quote {self.current_ask_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_hedge)) and current_inv >= 0:
+                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_single_sided)) and current_inv >= 0:
                     logger.info(
                         f"Skipping BID quote placement on {self.ticker}: short position already closed or flipped "
                         f"(current inventory: {current_inv})."
                     )
                 else:
-                    if is_pause_exit and is_hedge and not is_exit_bid:
+                    if is_pause_exit and is_single_sided and not is_exit_bid:
                         verified_inv = await self._verify_pause_exit_inventory(
                             current_inv, "buy", start_fill_count=pre_verify_fill_count
                         )
@@ -2747,13 +2798,13 @@ class AvellanedaStoikovBot:
                         f"Aborting hedge ASK placement on {self.ticker}: opposing BID quote {self.current_bid_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_hedge)) and current_inv <= 0:
+                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_single_sided)) and current_inv <= 0:
                     logger.info(
                         f"Skipping ASK quote placement on {self.ticker}: long position already closed or flipped "
                         f"(current inventory: {current_inv})."
                     )
                 else:
-                    if is_pause_exit and is_hedge and not is_exit_ask:
+                    if is_pause_exit and is_single_sided and not is_exit_ask:
                         verified_inv = await self._verify_pause_exit_inventory(
                             current_inv, "sell", start_fill_count=pre_verify_fill_count
                         )
@@ -3378,6 +3429,8 @@ class AvellanedaStoikovBot:
         self._last_danger_zone_log_time = 0.0
         self._last_poly_shield_log_time = 0.0
         self._last_poly_shield_action = "none"
+        self._shield_min_ask = None
+        self._shield_max_bid = None
         self._last_pause_log_time = 0.0
         self._unsettled_cancelled_asks.clear()
         self._unsettled_cancelled_bids.clear()
@@ -3805,12 +3858,14 @@ class AvellanedaStoikovBot:
         self,
         kalshi_mid_cents: float,
         now: Optional[float] = None,
+        raw_mid_cents: Optional[float] = None,
     ) -> tuple[float, Optional[FairValueEstimate]]:
         """Computes the effective fair-value mid (blended or shadow-logged pure Kalshi)."""
+        reported_mid_cents = kalshi_mid_cents if raw_mid_cents is None else raw_mid_cents
         if not self.polymarket_anchor_enabled or self.polymarket_feed is None or self.polymarket_match is None:
             fallback_reason = "disabled" if not self.polymarket_anchor_enabled else "no_match"
             try:
-                KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(kalshi_mid_cents)
+                KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(reported_mid_cents)
                 HYBRID_FAIR_VALUE_CENTS.labels(ticker=self.ticker).set(kalshi_mid_cents)
                 HYBRID_ANCHOR_WEIGHT.labels(ticker=self.ticker).set(0.0)
                 HYBRID_ANCHOR_CANDIDATE_WEIGHT.labels(ticker=self.ticker).set(0.0)
@@ -3834,7 +3889,7 @@ class AvellanedaStoikovBot:
         )
         applied_weight = 0.0 if self.polymarket_anchor_shadow_mode else fv.effective_weight
         try:
-            KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(fv.kalshi_mid_cents)
+            KALSHI_MID_PRICE_CENTS.labels(ticker=self.ticker).set(reported_mid_cents)
             HYBRID_FAIR_VALUE_CENTS.labels(ticker=self.ticker).set(fv.fair_value_cents)
             HYBRID_ANCHOR_WEIGHT.labels(ticker=self.ticker).set(applied_weight)
             HYBRID_ANCHOR_CANDIDATE_WEIGHT.labels(ticker=self.ticker).set(fv.effective_weight)

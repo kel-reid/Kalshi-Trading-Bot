@@ -31,6 +31,8 @@ class ShieldResult:
     ask: Optional[int]
     action: str
     divergence_cents: float
+    min_safe_ask: Optional[int] = None
+    max_safe_bid: Optional[int] = None
 
 
 def compute_orderbook_microprice(
@@ -159,73 +161,99 @@ def apply_polymarket_stale_side_shield(
     # Positive divergence: Polymarket is higher -> ASK is exposed to sniping
     if divergence > 0.0 and optimal_ask is not None:
         if pull_th > 0.0 and divergence >= pull_th:
+            min_safe_ask = min(99, math.ceil(anchor + buf))
             if inventory <= 0:
                 return ShieldResult(
                     bid=optimal_bid,
                     ask=None,
                     action="pull_ask",
                     divergence_cents=divergence,
+                    min_safe_ask=min_safe_ask,
                 )
-            safe_ask = min(99, max(optimal_ask, math.ceil(anchor + buf)))
+            safe_ask = max(optimal_ask, min_safe_ask)
             if safe_ask > optimal_ask:
                 return ShieldResult(
                     bid=optimal_bid,
                     ask=safe_ask,
                     action="ratchet_exit_ask",
                     divergence_cents=divergence,
+                    min_safe_ask=min_safe_ask,
                 )
             return ShieldResult(
                 bid=optimal_bid,
                 ask=optimal_ask,
                 action="none",
                 divergence_cents=divergence,
+                min_safe_ask=min_safe_ask,
             )
 
         if widen_th > 0.0 and divergence >= widen_th:
-            safe_ask = min(99, max(optimal_ask, math.ceil(anchor + buf)))
+            min_safe_ask = min(99, math.ceil(anchor + buf))
+            safe_ask = max(optimal_ask, min_safe_ask)
             if safe_ask > optimal_ask:
                 return ShieldResult(
                     bid=optimal_bid,
                     ask=safe_ask,
                     action="widen_ask",
                     divergence_cents=divergence,
-                )
-
-    # Negative divergence: Polymarket is lower -> BID is exposed to toxic dumps
-    elif divergence < 0.0 and optimal_bid is not None:
-        abs_div = abs(divergence)
-        if pull_th > 0.0 and abs_div >= pull_th:
-            if inventory >= 0:
-                return ShieldResult(
-                    bid=None,
-                    ask=optimal_ask,
-                    action="pull_bid",
-                    divergence_cents=divergence,
-                )
-            safe_bid = max(1, min(optimal_bid, math.floor(anchor - buf)))
-            if safe_bid < optimal_bid:
-                return ShieldResult(
-                    bid=safe_bid,
-                    ask=optimal_ask,
-                    action="ratchet_exit_bid",
-                    divergence_cents=divergence,
+                    min_safe_ask=min_safe_ask,
                 )
             return ShieldResult(
                 bid=optimal_bid,
                 ask=optimal_ask,
                 action="none",
                 divergence_cents=divergence,
+                min_safe_ask=min_safe_ask,
+            )
+
+    # Negative divergence: Polymarket is lower -> BID is exposed to toxic dumps
+    elif divergence < 0.0 and optimal_bid is not None:
+        abs_div = abs(divergence)
+        if pull_th > 0.0 and abs_div >= pull_th:
+            max_safe_bid = max(1, math.floor(anchor - buf))
+            if inventory >= 0:
+                return ShieldResult(
+                    bid=None,
+                    ask=optimal_ask,
+                    action="pull_bid",
+                    divergence_cents=divergence,
+                    max_safe_bid=max_safe_bid,
+                )
+            safe_bid = min(optimal_bid, max_safe_bid)
+            if safe_bid < optimal_bid:
+                return ShieldResult(
+                    bid=safe_bid,
+                    ask=optimal_ask,
+                    action="ratchet_exit_bid",
+                    divergence_cents=divergence,
+                    max_safe_bid=max_safe_bid,
+                )
+            return ShieldResult(
+                bid=optimal_bid,
+                ask=optimal_ask,
+                action="none",
+                divergence_cents=divergence,
+                max_safe_bid=max_safe_bid,
             )
 
         if widen_th > 0.0 and abs_div >= widen_th:
-            safe_bid = max(1, min(optimal_bid, math.floor(anchor - buf)))
+            max_safe_bid = max(1, math.floor(anchor - buf))
+            safe_bid = min(optimal_bid, max_safe_bid)
             if safe_bid < optimal_bid:
                 return ShieldResult(
                     bid=safe_bid,
                     ask=optimal_ask,
                     action="widen_bid",
                     divergence_cents=divergence,
+                    max_safe_bid=max_safe_bid,
                 )
+            return ShieldResult(
+                bid=optimal_bid,
+                ask=optimal_ask,
+                action="none",
+                divergence_cents=divergence,
+                max_safe_bid=max_safe_bid,
+            )
 
     return ShieldResult(
         bid=optimal_bid,

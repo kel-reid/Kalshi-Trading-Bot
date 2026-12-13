@@ -346,6 +346,7 @@ async def test_market_maker_ensure_shard_collateral_shard3_settlement_timeout():
 async def test_stop_loss_hedge_failure_trips_kill_switch():
     with patch("strategy.market_maker.get_market_exchange_index", return_value=3):
         bot = AvellanedaStoikovBot("NBA-GAME-1")
+        bot.inv_manager.get_position = MagicMock(return_value=10)
         bot.om.place_order = AsyncMock(return_value=None)  # Simulates order rejection/failure
         bot.ensure_shard_collateral = AsyncMock(return_value=False)
 
@@ -377,6 +378,7 @@ async def test_stop_loss_hedge_failure_trips_kill_switch():
 async def test_stop_loss_hedge_success_resets_failure_counter():
     with patch("strategy.market_maker.get_market_exchange_index", return_value=3):
         bot = AvellanedaStoikovBot("NBA-GAME-1")
+        bot.inv_manager.get_position = MagicMock(return_value=10)
         bot._consecutive_hedge_failures = 2
 
         bot.om.place_order = AsyncMock(return_value="order-success-123")
@@ -417,6 +419,7 @@ def test_kill_switch_sync_retries_failed_deletion_in_step_4():
 async def test_market_maker_hedge_failure_uses_dynamic_collateral_floor():
     with patch("strategy.market_maker.get_market_exchange_index", return_value=3):
         bot = AvellanedaStoikovBot("NBA-GAME-1")
+        bot.inv_manager.get_position = MagicMock(return_value=50)
         bot.om.place_order = AsyncMock(return_value=None)
         bot.ensure_shard_collateral = AsyncMock(return_value=False)
 
