@@ -2464,6 +2464,9 @@ class AvellanedaStoikovBot:
         current_inv = self.inv_manager.get_position(self.ticker)
         is_hedge = (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
         is_reduce_only = bool(getattr(self, "_is_reduce_only", False))
+        is_passive_exit = bool(
+            self.inventory_taper_enabled and getattr(self, "_current_taper_factor", 1.0) < 0.5
+        )
         is_pause_exit = bool(getattr(self, "_pause_accumulating_side", False))
 
         is_exit_bid = bool(is_reduce_only and current_inv < 0)
@@ -2487,13 +2490,13 @@ class AvellanedaStoikovBot:
             if not (bid_needs_update and not in_error_cooldown):
                 return
             if new_bid is not None and self.current_bid_id is None:
-                # If entering single-sided hedge, confirm withdrawal of opposing quote first
-                if (is_reduce_only or is_pause_exit) and self.current_ask_id is not None:
+                # If entering single-sided hedge or exit-only mode, confirm withdrawal of opposing quote first
+                if (is_reduce_only or is_passive_exit or is_pause_exit) and self.current_ask_id is not None:
                     logger.warning(
                         f"Aborting hedge BID placement on {self.ticker}: opposing ASK quote {self.current_ask_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or (is_pause_exit and is_hedge)) and current_inv >= 0:
+                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_hedge)) and current_inv >= 0:
                     logger.info(
                         f"Skipping BID quote placement on {self.ticker}: short position already closed or flipped "
                         f"(current inventory: {current_inv})."
@@ -2507,7 +2510,7 @@ class AvellanedaStoikovBot:
                             target_bid_size = None
                         else:
                             target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, verified_inv)
-                    elif is_exit_bid:
+                    elif is_exit_bid or is_passive_exit:
                         target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, current_inv)
                     else:
                         capped_bid = self._apply_position_cap_headroom(
@@ -2612,13 +2615,13 @@ class AvellanedaStoikovBot:
             if not (ask_needs_update and not in_error_cooldown):
                 return
             if new_ask is not None and self.current_ask_id is None:
-                # If entering single-sided hedge, confirm withdrawal of opposing quote first
-                if (is_reduce_only or is_pause_exit) and self.current_bid_id is not None:
+                # If entering single-sided hedge or exit-only mode, confirm withdrawal of opposing quote first
+                if (is_reduce_only or is_passive_exit or is_pause_exit) and self.current_bid_id is not None:
                     logger.warning(
                         f"Aborting hedge ASK placement on {self.ticker}: opposing BID quote {self.current_bid_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or (is_pause_exit and is_hedge)) and current_inv <= 0:
+                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_hedge)) and current_inv <= 0:
                     logger.info(
                         f"Skipping ASK quote placement on {self.ticker}: long position already closed or flipped "
                         f"(current inventory: {current_inv})."
@@ -2632,7 +2635,7 @@ class AvellanedaStoikovBot:
                             target_ask_size = None
                         else:
                             target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, verified_inv)
-                    elif is_exit_ask:
+                    elif is_exit_ask or is_passive_exit:
                         target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, current_inv)
                     else:
                         capped_ask = self._apply_position_cap_headroom(

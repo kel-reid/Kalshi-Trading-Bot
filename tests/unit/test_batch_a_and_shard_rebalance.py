@@ -220,3 +220,134 @@ def test_update_quotes_places_bid_and_ask_concurrently():
     assert max_concurrent == 2
     assert bot.current_bid_id == "cid-buy"
     assert bot.current_ask_id == "cid-sell"
+
+
+def test_rebalance_shards_skips_when_any_shard_unconfirmed_none():
+    om = MagicMock()
+    om.get_portfolio_balances = MagicMock(return_value={
+        "total_balance_dollars": 100.0,
+        "shard_balances": {0: 0.0, 3: 100.0},
+    })
+    om.transfer_intra_exchange = MagicMock(return_value=True)
+
+    async def _run():
+        await bot_main._rebalance_shards_on_startup(om, {"KXNBAGAME-A": None})
+
+    asyncio.run(_run())
+    om.transfer_intra_exchange.assert_not_called()
+
+
+def test_rebalance_shards_waits_for_full_expected_settlement_not_partial():
+    om = MagicMock()
+    om.get_portfolio_balances = MagicMock(side_effect=[
+        {
+            "total_balance_dollars": 100.0,
+            "shard_balances": {0: 0.0, 2: 1.0, 3: 99.0},
+        },
+        # Poll 1: only the $1 transfer settled so far -> MUST continue polling
+        {
+            "total_balance_dollars": 100.0,
+            "shard_balances": {0: 1.0, 2: 0.0, 3: 99.0},
+        },
+        # Poll 2: full $100 settled -> confirmed
+        {
+            "total_balance_dollars": 100.0,
+            "shard_balances": {0: 100.0, 2: 0.0, 3: 0.0},
+        },
+    ])
+    om.transfer_intra_exchange = MagicMock(return_value=True)
+    om.invalidate_balance_cache = MagicMock()
+
+    async def _run():
+        with patch("main.asyncio.sleep", new_callable=AsyncMock):
+            await bot_main._rebalance_shards_on_startup(om, {"KXNFLGAME-A": 0})
+
+    asyncio.run(_run())
+    assert om.transfer_intra_exchange.call_count == 2
+    assert om.get_portfolio_balances.call_count == 3
+
+
+def test_single_market_startup_recovers_orphans_before_rebalancing(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "MAX_CONCURRENT_MARKETS", 1)
+    call_order = []
+
+    class FakeSingleBot:
+        def __init__(self, **kwargs):
+            self.ticker = kwargs["ticker"]
+            self.exchange_index = 0
+            self.skip_startup_recovery = False
+            self.om = MagicMock()
+            self.om.sync_and_recover_state = AsyncMock(side_effect=lambda: call_order.append("recover"))
+            self.om.get_portfolio_balances = MagicMock(side_effect=[
+                {"total_balance_dollars": 50.0, "shard_balances": {0: 0.0, 3: 50.0}},
+                {"total_balance_dollars": 50.0, "shard_balances": {0: 50.0, 3: 0.0}},
+            ])
+            self.om.transfer_intra_exchange = MagicMock(side_effect=lambda **kw: call_order.append("transfer") or True)
+            self.om.invalidate_balance_cache = MagicMock()
+            self.inv_manager = MagicMock()
+            self.request_stop = MagicMock()
+            self.stop = AsyncMock(return_value=True)
+            self.start = AsyncMock(side_effect=lambda: call_order.append("start"))
+
+    created = []
+    orig_init = FakeSingleBot.__init__
+
+    def _track(self, **kwargs):
+        orig_init(self, **kwargs)
+        created.append(self)
+
+    FakeSingleBot.__init__ = _track
+
+    async def _run():
+        with (
+            patch("utils.market_discovery.discover_active_market_async", AsyncMock(return_value="KXNFLGAME-ONLY")),
+            patch.object(bot_main, "AvellanedaStoikovBot", FakeSingleBot),
+            patch.object(bot_main, "KillSwitch", return_value=MagicMock(trigger=AsyncMock(), trigger_synchronous=MagicMock())),
+            patch.object(bot_main.signal, "signal"),
+            patch("main.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await bot_main.main()
+
+    asyncio.run(_run())
+    assert call_order == ["recover", "transfer", "start"]
+    assert created[0].skip_startup_recovery is True
+
+
+def test_late_taper_passive_exit_skips_replacement_if_filled_during_cancel():
+    bot = AvellanedaStoikovBot(
+        ticker="KXTEST-TAPER-RACE",
+        order_size=10,
+        max_position_contracts=0,  # Position cap disabled -> exit guard alone must protect
+        max_hedge_inventory=20,
+        inventory_taper_enabled=True,
+        auto_rotate=False,
+    )
+    bot._current_taper_factor = 0.25
+    bot._is_reduce_only = False
+    bot._pause_accumulating_side = False
+    bot.current_ask_id = "old-ask"
+    bot.current_ask_price = 52
+    bot.current_ask_size = 1
+    bot._current_ask_quote_size = 1
+
+    # Simulate old ASK filling during cancellation -> inventory drops to 0 before placement
+    inv_state = {"pos": 1}
+
+    async def _cancel_that_triggers_fill(cid):
+        inv_state["pos"] = 0
+        return True
+
+    bot.inv_manager.get_position = MagicMock(side_effect=lambda _t: inv_state["pos"])
+    bot.om.cancel_order = AsyncMock(side_effect=_cancel_that_triggers_fill)
+    bot.om.place_order = AsyncMock(return_value="should-not-place")
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(49, 100))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(51, 100))
+
+    async def _run():
+        await bot._update_quotes(None, 51)
+
+    asyncio.run(_run())
+    bot.om.cancel_order.assert_awaited_once_with("old-ask")
+    bot.om.place_order.assert_not_awaited()

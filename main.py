@@ -9,6 +9,7 @@ quotes on termination, and launches the websocket and quoting loops.
 """
 
 import asyncio
+import inspect
 import math
 import os
 import signal
@@ -74,12 +75,17 @@ async def _rebalance_shards_on_startup(om, ticker_shards: dict) -> None:
         except (TypeError, ValueError):
             continue
 
-    normalized_ticker_shards = {
-        t: (0 if s is None else int(s))
-        for t, s in (ticker_shards or {}).items()
-    }
-    if not normalized_ticker_shards:
+    if not ticker_shards or any(s is None or isinstance(s, bool) for s in ticker_shards.values()):
+        print("Warning: startup shard rebalance deferred because one or more market shard identities are unconfirmed.")
         return
+
+    normalized_ticker_shards = {}
+    for t, s in ticker_shards.items():
+        try:
+            normalized_ticker_shards[t] = int(s)
+        except (TypeError, ValueError):
+            print(f"Warning: startup shard rebalance deferred due to invalid shard identity for {t}: {s!r}.")
+            return
 
     active_shards = set(normalized_ticker_shards.values())
     total_count = len(normalized_ticker_shards)
@@ -154,7 +160,7 @@ async def _rebalance_shards_on_startup(om, ticker_shards: dict) -> None:
             if isinstance(refreshed, dict):
                 ref_shards = refreshed.get("shard_balances") or {}
                 cur_s0 = float(ref_shards.get(0, 0.0))
-                if cur_s0 >= expected_shard0 or cur_s0 > baseline_shard0 + 0.50:
+                if cur_s0 >= expected_shard0:
                     print(
                         f"Startup Shard Rebalance confirmed: Shard 0 balance is now ${cur_s0:.2f} "
                         f"(attempt {attempt + 1}/6)."
@@ -285,8 +291,18 @@ async def main():
             await _reconcile_all_existing_spools(bot.inv_manager, base_spool_path)
 
         try:
-            single_shard = await asyncio.to_thread(get_market_exchange_index, ticker)
-            if single_shard in (0, None):
+            raw_shard = getattr(bot, "exchange_index", None)
+            if isinstance(raw_shard, int) and not isinstance(raw_shard, bool):
+                single_shard = raw_shard
+            else:
+                single_shard = await asyncio.to_thread(get_market_exchange_index, ticker)
+            if isinstance(single_shard, int) and not isinstance(single_shard, bool) and single_shard == 0:
+                sync_fn = getattr(bot.om, "sync_and_recover_state", None)
+                if callable(sync_fn):
+                    res = sync_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                        bot.skip_startup_recovery = True
                 await _rebalance_shards_on_startup(bot.om, {ticker: 0})
         except Exception as exc:
             print(f"Warning: single-market startup shard rebalance skipped ({exc}).")
