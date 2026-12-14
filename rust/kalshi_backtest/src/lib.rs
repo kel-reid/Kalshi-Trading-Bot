@@ -42,7 +42,49 @@ fn extract_bool(dict: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<
     }
 }
 
+const KNOWN_CONFIG_KEYS: &[&str] = &[
+    "gamma",
+    "order_size",
+    "min_dynamic_spread_cents",
+    "max_dynamic_spread_cents",
+    "target_edge_cents",
+    "maker_fee_rate",
+    "taker_fee_rate",
+    "volatility_window_seconds",
+    "volatility_bucket_seconds",
+    "max_position_contracts",
+    "max_hedge_inventory",
+    "min_mid_price",
+    "max_mid_price",
+    "blackout_danger_price_low",
+    "blackout_danger_price_high",
+    "price_velocity_threshold_cents",
+    "price_velocity_window_seconds",
+    "price_velocity_quiesce_seconds",
+    "post_fill_pause_seconds",
+    "max_session_loss_cents",
+    "quote_replacement_tolerance_cents",
+    "quote_advance_tolerance_cents",
+    "cancel_latency_ms",
+    "require_trade_through",
+    "polymarket_shield_enabled",
+    "polymarket_anchor_weight",
+    "polymarket_max_age_seconds",
+    "polymarket_shield_widen_cents",
+    "polymarket_shield_pull_cents",
+    "polymarket_shield_buffer_cents",
+    "passive_maker_clamp_enabled",
+];
+
 fn parse_strategy_config(dict: &Bound<'_, PyDict>) -> PyResult<StrategyConfig> {
+    for (k, _) in dict.iter() {
+        let key_str = k.extract::<String>()?;
+        if !KNOWN_CONFIG_KEYS.contains(&key_str.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "Unknown strategy config key: {key_str:?}"
+            )));
+        }
+    }
     let d = StrategyConfig::default();
     Ok(StrategyConfig {
         gamma: extract_f64(dict, "gamma", d.gamma)?,
@@ -195,6 +237,13 @@ fn build_events(
     }
     let mut events = Vec::with_capacity(n);
     for i in 0..n {
+        if i > 0 && ts_ms[i] < ts_ms[i - 1] {
+            return Err(PyValueError::new_err(format!(
+                "Event timestamps must be non-decreasing (index {i}: {} < {})",
+                ts_ms[i],
+                ts_ms[i - 1]
+            )));
+        }
         events.push(MarketEvent {
             ts_ms: ts_ms[i],
             kind: kind[i],
@@ -320,8 +369,13 @@ fn simulate_fifo_fills<'py>(
     fills: Vec<(String, i64, f64, f64, bool)>,
     mark_price_cents: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if !mark_price_cents.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "mark_price_cents must be finite, got {mark_price_cents}"
+        )));
+    }
     let mut fifo = FifoAccounting::new();
-    for (action, qty, price, fee, is_maker) in fills {
+    for (idx, (action, qty, price, fee, is_maker)) in fills.into_iter().enumerate() {
         let act = match action.trim().to_ascii_lowercase().as_str() {
             "buy" => FillAction::Buy,
             "sell" => FillAction::Sell,
@@ -331,6 +385,21 @@ fn simulate_fifo_fills<'py>(
                 )));
             }
         };
+        if qty <= 0 {
+            return Err(PyValueError::new_err(format!(
+                "Invalid fill at index {idx}: qty must be > 0, got {qty}"
+            )));
+        }
+        if !price.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "Invalid fill at index {idx}: price_cents must be finite, got {price}"
+            )));
+        }
+        if !fee.is_finite() || fee < 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "Invalid fill at index {idx}: fee_cents must be finite and >= 0, got {fee}"
+            )));
+        }
         fifo.record_fill(act, qty, price, fee, is_maker);
     }
     let out = PyDict::new(py);

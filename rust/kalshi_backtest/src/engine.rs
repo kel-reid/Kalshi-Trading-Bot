@@ -280,7 +280,10 @@ pub fn run_replay(cfg: &StrategyConfig, events: &[MarketEvent]) -> ReplayResult 
                 if !ev.trade_px.is_finite() || !ev.trade_qty.is_finite() || ev.trade_qty <= 0.0 {
                     continue;
                 }
-                let avail_qty = (ev.trade_qty.floor() as i64).max(1);
+                let avail_qty = ev.trade_qty.floor() as i64;
+                if avail_qty <= 0 {
+                    continue;
+                }
 
                 // Conservative passive BID fill check:
                 // Requires strict trade-through (`trade_px < bid_px`) when `require_trade_through`
@@ -367,11 +370,12 @@ pub fn run_replay(cfg: &StrategyConfig, events: &[MarketEvent]) -> ReplayResult 
                 // Opposing top-of-book cross fills resting maker quotes immediately
                 if let (Some((ask_px, ask_sz)), Some(ref mut bid_ord)) = (best_ask, &mut resting_bid)
                 {
+                    let avail = ask_sz.floor() as i64;
                     if now_ms >= bid_ord.active_ts_ms
                         && bid_ord.remaining_qty > 0
+                        && avail > 0
                         && ask_px <= (bid_ord.price as f64)
                     {
-                        let avail = (ask_sz.floor() as i64).max(1);
                         let fill_qty = bid_ord.remaining_qty.min(avail);
                         let fee_cents = calculate_order_fee_cents_int(
                             bid_ord.price as f64,
@@ -397,11 +401,12 @@ pub fn run_replay(cfg: &StrategyConfig, events: &[MarketEvent]) -> ReplayResult 
                 }
                 if let (Some((bid_px, bid_sz)), Some(ref mut ask_ord)) = (best_bid, &mut resting_ask)
                 {
+                    let avail = bid_sz.floor() as i64;
                     if now_ms >= ask_ord.active_ts_ms
                         && ask_ord.remaining_qty > 0
+                        && avail > 0
                         && bid_px >= (ask_ord.price as f64)
                     {
-                        let avail = (bid_sz.floor() as i64).max(1);
                         let fill_qty = ask_ord.remaining_qty.min(avail);
                         let fee_cents = calculate_order_fee_cents_int(
                             ask_ord.price as f64,
@@ -574,22 +579,41 @@ pub fn run_replay(cfg: &StrategyConfig, events: &[MarketEvent]) -> ReplayResult 
         let hedge_threshold = cfg.max_hedge_inventory.max(1);
         if inv.abs() >= hedge_threshold {
             inc_safeguard(&mut safeguard_counts, "max_hedge_inventory");
-            let hedge_qty = cfg.order_size.max(1).min(inv.abs());
-            if inv > 0 {
-                let exec_px = b_px;
-                let fee_cents =
-                    calculate_order_fee_cents_int(exec_px, hedge_qty, cfg.taker_fee_rate) as f64;
-                fifo.record_fill(FillAction::Sell, hedge_qty, exec_px, fee_cents, false);
+            let avail_depth = if inv > 0 {
+                b_sz.floor() as i64
             } else {
-                let exec_px = a_px;
-                let fee_cents =
-                    calculate_order_fee_cents_int(exec_px, hedge_qty, cfg.taker_fee_rate) as f64;
-                fifo.record_fill(FillAction::Buy, hedge_qty, exec_px, fee_cents, false);
+                a_sz.floor() as i64
+            };
+            let hedge_qty = cfg.order_size.max(1).min(inv.abs()).min(avail_depth.max(0));
+            if hedge_qty > 0 {
+                if inv > 0 {
+                    let exec_px = b_px;
+                    let fee_cents =
+                        calculate_order_fee_cents_int(exec_px, hedge_qty, cfg.taker_fee_rate)
+                            as f64;
+                    fifo.record_fill(FillAction::Sell, hedge_qty, exec_px, fee_cents, false);
+                } else {
+                    let exec_px = a_px;
+                    let fee_cents =
+                        calculate_order_fee_cents_int(exec_px, hedge_qty, cfg.taker_fee_rate)
+                            as f64;
+                    fifo.record_fill(FillAction::Buy, hedge_qty, exec_px, fee_cents, false);
+                }
+                total_fills += 1;
+                taker_fills += 1;
+                contracts_traded += hedge_qty;
+                last_fill_ts_ms = now_ms;
+
+                // Update equity & drawdown immediately so final-event IOC taker fees are reflected
+                let post_equity_micro = fifo.total_pnl_micro(mid_price);
+                if post_equity_micro > peak_equity_micro {
+                    peak_equity_micro = post_equity_micro;
+                }
+                let post_dd = peak_equity_micro - post_equity_micro;
+                if post_dd > max_drawdown_micro {
+                    max_drawdown_micro = post_dd;
+                }
             }
-            total_fills += 1;
-            taker_fills += 1;
-            contracts_traded += hedge_qty;
-            last_fill_ts_ms = now_ms;
             schedule_cancel_all(
                 now_ms,
                 &mut resting_bid,
@@ -797,15 +821,17 @@ pub fn run_replay(cfg: &StrategyConfig, events: &[MarketEvent]) -> ReplayResult 
                 let delta = (new_px - cur.price).abs();
                 let tol = if new_px > cur.price { bid_adv_tol } else { retreat_tol };
                 let needs_replace = delta >= tol || target_bid_qty != cur.remaining_qty;
-                if needs_replace {
+                if needs_replace || cur.cancel_effective_ts_ms.is_some() {
                     if cur.cancel_effective_ts_ms.is_none() {
                         cur.cancel_effective_ts_ms = Some(now_ms + cancel_latency);
                     }
-                    pending_bid = Some(PendingQuote {
-                        price: new_px,
-                        qty: target_bid_qty,
-                        active_ts_ms: now_ms + cancel_latency,
-                    });
+                    if pending_bid.as_ref().map(|p| (p.price, p.qty)) != Some((new_px, target_bid_qty)) {
+                        pending_bid = Some(PendingQuote {
+                            price: new_px,
+                            qty: target_bid_qty,
+                            active_ts_ms: now_ms + cancel_latency,
+                        });
+                    }
                 }
             }
         }
@@ -834,15 +860,17 @@ pub fn run_replay(cfg: &StrategyConfig, events: &[MarketEvent]) -> ReplayResult 
                 let delta = (new_px - cur.price).abs();
                 let tol = if new_px < cur.price { ask_adv_tol } else { retreat_tol };
                 let needs_replace = delta >= tol || target_ask_qty != cur.remaining_qty;
-                if needs_replace {
+                if needs_replace || cur.cancel_effective_ts_ms.is_some() {
                     if cur.cancel_effective_ts_ms.is_none() {
                         cur.cancel_effective_ts_ms = Some(now_ms + cancel_latency);
                     }
-                    pending_ask = Some(PendingQuote {
-                        price: new_px,
-                        qty: target_ask_qty,
-                        active_ts_ms: now_ms + cancel_latency,
-                    });
+                    if pending_ask.as_ref().map(|p| (p.price, p.qty)) != Some((new_px, target_ask_qty)) {
+                        pending_ask = Some(PendingQuote {
+                            price: new_px,
+                            qty: target_ask_qty,
+                            active_ts_ms: now_ms + cancel_latency,
+                        });
+                    }
                 }
             }
         }
@@ -921,22 +949,34 @@ mod tests {
         cfg.cancel_latency_ms = 200;
         cfg.post_fill_pause_seconds = 0.0;
         cfg.price_velocity_threshold_cents = 4.0;
-        cfg.min_dynamic_spread_cents = 4;
+        cfg.min_dynamic_spread_cents = 12; // Bid=44c, Ask=56c on 50c mid
         cfg.order_size = 5;
 
-        // 1. Place passive quotes around 50c (Bid=48, Ask=52) at t=1000ms (active at t=1200ms)
-        // 2. At t=1500ms, mid crashes 5c to 45c (triggers price_velocity -> cancel lands at t=1700ms)
-        // 3. At t=1600ms (inside cancel latency window!), a trade prints at 46c (< resting bid 48c) -> adverse fill!
-        let events = vec![
+        // 1. Place passive quotes at 44c/56c (t=1000ms -> active at t=1200ms).
+        // 2. At t=1500ms, book drops 4c to 45c/47c (mid 46c): trips price_velocity WITHOUT crossing 44c bid!
+        //    Cancel is scheduled for t=1700ms.
+        // 3a. Qualifying trade at 43c (< 44c) at t=1600ms (BEFORE cancel deadline) MUST fill.
+        let events_before = vec![
             book_ev(1000, 49.0, 51.0),
             book_ev(1250, 49.0, 51.0),
-            book_ev(1500, 44.0, 46.0), // velocity breach triggers cancel effective at 1700ms (and book crosses 46<=48!)
-            trade_ev(1600, 45.0, 5.0),
+            book_ev(1500, 45.0, 47.0),
+            trade_ev(1600, 43.0, 5.0),
         ];
-        let res = run_replay(&cfg, &events);
-        assert!(res.maker_fills >= 1, "expected adverse fill during cancel latency");
-        assert!((res.net_pnl_cents - (res.realized_pnl_cents + res.unrealized_pnl_cents)).abs() < 1e-6);
-        assert!((res.net_pnl_cents - (res.gross_pnl_cents - res.total_fees_cents)).abs() < 1e-6);
+        let res_before = run_replay(&cfg, &events_before);
+        assert_eq!(res_before.maker_fills, 1, "expected adverse fill before cancel deadline");
+        assert!(res_before.safeguard_counts.get("price_velocity").copied().unwrap_or(0) >= 1);
+        assert!((res_before.net_pnl_cents - (res_before.realized_pnl_cents + res_before.unrealized_pnl_cents)).abs() < 1e-6);
+        assert!((res_before.net_pnl_cents - (res_before.gross_pnl_cents - res_before.total_fees_cents)).abs() < 1e-6);
+
+        // 3b. Same 43c trade arriving at t=1700ms (AT cancel deadline) must NOT fill.
+        let events_after = vec![
+            book_ev(1000, 49.0, 51.0),
+            book_ev(1250, 49.0, 51.0),
+            book_ev(1500, 45.0, 47.0),
+            trade_ev(1700, 43.0, 5.0),
+        ];
+        let res_after = run_replay(&cfg, &events_after);
+        assert_eq!(res_after.maker_fills, 0, "expected no fill once cancel deadline has elapsed");
     }
 
     #[test]

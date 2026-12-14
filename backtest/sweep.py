@@ -55,8 +55,8 @@ def _import_rust_engine() -> Any:
 
 def _read_stream_frames(data_dir: Path, stream: str) -> pd.DataFrame:
     root = Path(data_dir)
-    parquet_files = sorted(root.glob(f"date=*/stream={stream}/*.parquet"))
-    jsonl_files = sorted(root.glob(f"date=*/stream={stream}/*.jsonl"))
+    parquet_files = sorted(root.glob(f"date=*/stream={stream}/part-*.parquet"))
+    jsonl_files = sorted(root.glob(f"date=*/stream={stream}/part-*.jsonl"))
 
     frames: List[pd.DataFrame] = []
     for path in parquet_files:
@@ -95,11 +95,29 @@ def build_dataset_from_frames(
     """
     Merge book, trades, and optional Polymarket DataFrames into a chronologically
     ordered `ReplayDataset` for a single Kalshi ticker.
+
+    When ``ticker`` is omitted, infers the single unique ticker across all non-empty
+    frames and raises ``ValueError`` if multiple distinct tickers are present.
     """
+    resolved_ticker = ticker.strip() if isinstance(ticker, str) and ticker.strip() else None
+    if resolved_ticker is None:
+        observed_tickers: set[str] = set()
+        for frame, col in ((book_df, "ticker"), (trades_df, "ticker"), (polymarket_df, "kalshi_ticker")):
+            if frame is not None and not frame.empty and col in frame.columns:
+                vals = {str(v).strip() for v in frame[col].dropna().unique() if str(v).strip()}
+                observed_tickers.update(vals)
+        if len(observed_tickers) > 1:
+            raise ValueError(
+                f"Mixed-market frames detected ({sorted(observed_tickers)}); "
+                "pass an explicit `ticker` to build_dataset_from_frames()."
+            )
+        if len(observed_tickers) == 1:
+            resolved_ticker = next(iter(observed_tickers))
+
     records: List[tuple] = []
 
     if book_df is not None and not book_df.empty:
-        df = book_df if ticker is None else book_df[book_df["ticker"] == ticker]
+        df = book_df if resolved_ticker is None else book_df[book_df["ticker"] == resolved_ticker]
         for row in df.itertuples(index=False):
             ts_ms = int(getattr(row, "ts_ms"))
             records.append(
@@ -118,7 +136,7 @@ def build_dataset_from_frames(
             )
 
     if polymarket_df is not None and not polymarket_df.empty:
-        df = polymarket_df if ticker is None else polymarket_df[polymarket_df["kalshi_ticker"] == ticker]
+        df = polymarket_df if resolved_ticker is None else polymarket_df[polymarket_df["kalshi_ticker"] == resolved_ticker]
         for row in df.itertuples(index=False):
             ts_ms = int(getattr(row, "ts_ms"))
             records.append(
@@ -137,7 +155,7 @@ def build_dataset_from_frames(
             )
 
     if trades_df is not None and not trades_df.empty:
-        df = trades_df if ticker is None else trades_df[trades_df["ticker"] == ticker]
+        df = trades_df if resolved_ticker is None else trades_df[trades_df["ticker"] == resolved_ticker]
         for row in df.itertuples(index=False):
             ts_ms = int(getattr(row, "ts_ms"))
             raw_side = str(getattr(row, "taker_side", "") or "").strip().lower()
@@ -161,7 +179,7 @@ def build_dataset_from_frames(
     records.sort(key=lambda r: (r[0], r[1]))
 
     return ReplayDataset(
-        ticker=ticker or "",
+        ticker=resolved_ticker or "",
         ts_ms=[r[0] for r in records],
         kind=[r[2] for r in records],
         bid_px=[r[3] for r in records],

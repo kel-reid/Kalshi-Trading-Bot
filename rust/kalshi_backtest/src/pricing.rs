@@ -15,7 +15,17 @@ pub const DEFAULT_BASELINE_VOLATILITY_CENTS: f64 = 1.0;
 
 #[inline]
 fn round_to_decimals(val: f64, scale: f64) -> f64 {
-    (val * scale).round() / scale
+    (val * scale).round_ties_even() / scale
+}
+
+/// Round an IEEE-754 float to 4 decimal places using exact decimal round-half-to-even
+/// (no pre-scaling artifacts), matching Python's `round(val, 4)`.
+#[inline]
+fn round_py_4(val: f64) -> f64 {
+    if !val.is_finite() {
+        return val;
+    }
+    format!("{val:.4}").parse::<f64>().unwrap_or(val)
 }
 
 /// Calculate single-leg Kalshi quadratic fee in cents per contract.
@@ -31,7 +41,7 @@ pub fn calculate_fee_cents(price_cents: f64, fee_rate: f64) -> f64 {
     };
     let bounded_p = price_cents.clamp(1.0, 99.0);
     let raw_fee = rate * bounded_p * (100.0 - bounded_p) / 100.0;
-    round_to_decimals(raw_fee, 10_000.0).max(0.0)
+    round_py_4(raw_fee).max(0.0)
 }
 
 /// Calculate exact integer-cent order fee charged by Kalshi:
@@ -234,7 +244,7 @@ impl RollingVolatilityEstimator {
             .sum::<f64>()
             / ((m - 1) as f64);
         let stdev = variance.sqrt();
-        round_to_decimals(stdev, 10_000.0).max(0.1)
+        round_py_4(stdev).max(0.1)
     }
 
     pub fn sample_count(&self) -> usize {
