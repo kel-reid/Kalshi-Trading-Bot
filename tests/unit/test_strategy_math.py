@@ -652,6 +652,7 @@ async def test_post_cancel_position_cap_headroom_prevents_overshoot():
         order_dollars=2.5,
         max_hedge_inventory=10,
         max_position_contracts=5,
+        quote_advance_tolerance_cents=1,
     )
     bot_bid.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
     bot_bid.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))
@@ -701,6 +702,7 @@ async def test_post_cancel_position_cap_headroom_prevents_overshoot():
         order_dollars=2.5,
         max_hedge_inventory=10,
         max_position_contracts=5,
+        quote_advance_tolerance_cents=1,
     )
     bot_ask.ob_manager.get_best_bid = MagicMock(return_value=(47, 10))
     bot_ask.ob_manager.get_best_ask = MagicMock(return_value=(53, 10))

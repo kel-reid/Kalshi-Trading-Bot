@@ -50,6 +50,8 @@ from utils.metrics import (
     HYBRID_ANCHOR_CANDIDATE_WEIGHT,
     POLYMARKET_ANCHOR_DIVERGENCE_CENTS,
     HYBRID_ANCHOR_STATES_TOTAL,
+    KALSHI_FILL_MARKOUT_CENTS,
+    KALSHI_MARKOUT_SPREAD_PADDING_CENTS,
 )
 from config import (
     RISK_GAMMA,
@@ -75,7 +77,9 @@ from config import (
     MIN_DYNAMIC_SPREAD_CENTS,
     MAX_DYNAMIC_SPREAD_CENTS,
     VOLATILITY_WINDOW_SECONDS,
+    VOLATILITY_BUCKET_SECONDS,
     KALSHI_FEE_RATE,
+    KALSHI_MAKER_FEE_RATE,
     MAX_LOW_PRICE_CONTRACTS,
     LOW_PRICE_THRESHOLD_CENTS,
     MOMENTUM_SKEW_ENABLED,
@@ -86,6 +90,7 @@ from config import (
     SHARD0_RESERVE_DOLLARS,
     SHARD_RETAIN_DOLLARS,
     QUOTE_REPLACEMENT_TOLERANCE_CENTS,
+    QUOTE_ADVANCE_TOLERANCE_CENTS,
     BLACKOUT_ENABLED,
     EXPIRATION_BLACKOUT_SECONDS,
     BLACKOUT_DANGER_PRICE_LOW,
@@ -105,7 +110,12 @@ from config import (
     POLYMARKET_SHIELD_WIDEN_CENTS,
     POLYMARKET_SHIELD_PULL_CENTS,
     POLYMARKET_SHIELD_BUFFER_CENTS,
+    MARKOUT_ADAPTIVE_SPREAD_ENABLED,
+    MARKOUT_ADVERSE_THRESHOLD_CENTS,
+    MARKOUT_MAX_PADDING_CENTS,
+    MARKOUT_MIN_SAMPLES,
 )
+from data.fill_store import canonicalize_kalshi_fill_side
 from strategy.dynamic_spread import (
     RollingVolatilityEstimator,
     calculate_optimal_spread,
@@ -119,6 +129,7 @@ from strategy.fair_value import (
     compute_blended_fair_value,
     compute_orderbook_microprice,
 )
+from strategy.markout_tracker import FillMarkoutTracker
 
 logger = logging.getLogger("MarketMaker")
 logger.setLevel(logging.INFO)
@@ -175,6 +186,12 @@ class AvellanedaStoikovBot:
         shard0_reserve_dollars: Optional[float] = None,
         shard_retain_dollars: Optional[float] = None,
         quote_replacement_tolerance_cents: Optional[int] = None,
+        quote_advance_tolerance_cents: Optional[int] = None,
+        volatility_bucket_seconds: Optional[float] = None,
+        markout_adaptive_spread_enabled: Optional[bool] = None,
+        markout_adverse_threshold_cents: Optional[float] = None,
+        markout_max_padding_cents: Optional[int] = None,
+        markout_min_samples: Optional[int] = None,
         blackout_enabled: Optional[bool] = None,
         expiration_blackout_seconds: Optional[int] = None,
         blackout_danger_price_low: Optional[int] = None,
@@ -265,14 +282,42 @@ class AvellanedaStoikovBot:
             if volatility_window_seconds is not None
             else VOLATILITY_WINDOW_SECONDS
         )
+        self.volatility_bucket_seconds = (
+            max(0.0, float(volatility_bucket_seconds))
+            if volatility_bucket_seconds is not None
+            else VOLATILITY_BUCKET_SECONDS
+        )
+        # Resting quotes use post_only maker execution (0.0175 fee rate by default)
         self.kalshi_fee_rate = (
             float(kalshi_fee_rate)
             if kalshi_fee_rate is not None
-            else KALSHI_FEE_RATE
+            else KALSHI_MAKER_FEE_RATE
         )
         self.volatility_estimator = RollingVolatilityEstimator(
-            window_seconds=self.volatility_window_seconds
+            window_seconds=self.volatility_window_seconds,
+            bucket_seconds=self.volatility_bucket_seconds,
         )
+        self.markout_adaptive_spread_enabled = (
+            bool(markout_adaptive_spread_enabled)
+            if markout_adaptive_spread_enabled is not None
+            else MARKOUT_ADAPTIVE_SPREAD_ENABLED
+        )
+        self.markout_adverse_threshold_cents = (
+            float(markout_adverse_threshold_cents)
+            if markout_adverse_threshold_cents is not None
+            else MARKOUT_ADVERSE_THRESHOLD_CENTS
+        )
+        self.markout_max_padding_cents = (
+            max(0, int(markout_max_padding_cents))
+            if markout_max_padding_cents is not None
+            else MARKOUT_MAX_PADDING_CENTS
+        )
+        self.markout_min_samples = (
+            max(1, int(markout_min_samples))
+            if markout_min_samples is not None
+            else MARKOUT_MIN_SAMPLES
+        )
+        self.markout_tracker = FillMarkoutTracker(min_samples=self.markout_min_samples)
 
         # Collateral-constrained sizing ceiling for low-price contracts
         self.max_low_price_contracts = (
@@ -324,12 +369,23 @@ class AvellanedaStoikovBot:
             else SHARD_RETAIN_DOLLARS
         )
 
-        # Quote Replacement Tolerance
+        # Asymmetric Queue-Preserving Quote Replacement Tolerance:
+        # - quote_replacement_tolerance_cents governs retreating (protective) moves.
+        # - quote_advance_tolerance_cents governs advancing (tightening) moves to preserve FIFO queue priority.
         self.quote_replacement_tolerance_cents = (
             max(0, int(quote_replacement_tolerance_cents))
             if quote_replacement_tolerance_cents is not None
             else QUOTE_REPLACEMENT_TOLERANCE_CENTS
         )
+        if quote_advance_tolerance_cents is not None:
+            self.quote_advance_tolerance_cents = max(0, int(quote_advance_tolerance_cents))
+        elif quote_replacement_tolerance_cents is not None:
+            # Explicit legacy single-tolerance callers keep symmetric behavior
+            self.quote_advance_tolerance_cents = self.quote_replacement_tolerance_cents
+        else:
+            self.quote_advance_tolerance_cents = max(
+                self.quote_replacement_tolerance_cents, QUOTE_ADVANCE_TOLERANCE_CENTS
+            )
 
         # Trading Blackout Safeguards (Late-Game & Collar Approach)
         self.blackout_enabled = (
@@ -1314,6 +1370,73 @@ class AvellanedaStoikovBot:
         finally:
             self.ws_client.message_handlers.remove(on_response)
 
+    def _record_ws_fill_for_markout(self, payload: Dict[str, Any]) -> None:
+        """Extracts canonical fill attributes from a live WS fill event for markout tracking."""
+        try:
+            ticker = payload.get("market_ticker") or payload.get("ticker")
+            if not isinstance(ticker, str) or ticker.strip() != self.ticker:
+                return
+            action_raw = payload.get("action")
+            side_raw = canonicalize_kalshi_fill_side(
+                payload.get("side"),
+                action_raw,
+                payload.get("book_side"),
+                payload.get("outcome_side"),
+            )
+            action = action_raw.strip().lower() if isinstance(action_raw, str) else ""
+            side = side_raw.strip().lower() if isinstance(side_raw, str) else ""
+            if action not in ("buy", "sell") or side not in ("yes", "no"):
+                return
+            raw_count = payload.get("count_fp") if payload.get("count_fp") is not None else payload.get("count")
+            if raw_count is None or isinstance(raw_count, bool):
+                return
+            count_f = float(raw_count)
+            if not math.isfinite(count_f) or count_f <= 0.0:
+                return
+
+            price: Optional[float] = None
+            if side == "yes":
+                if payload.get("yes_price_dollars") is not None:
+                    price = round(float(payload["yes_price_dollars"]) * 100.0, 4)
+                elif payload.get("no_price_dollars") is not None:
+                    price = round(100.0 - float(payload["no_price_dollars"]) * 100.0, 4)
+                elif payload.get("price_dollars") is not None:
+                    price = round(float(payload["price_dollars"]) * 100.0, 4)
+                elif payload.get("price") is not None:
+                    price = float(payload["price"])
+                elif payload.get("yes_price") is not None:
+                    price = float(payload["yes_price"])
+                elif payload.get("no_price") is not None:
+                    price = round(100.0 - float(payload["no_price"]), 4)
+            else:
+                if payload.get("no_price_dollars") is not None:
+                    price = round(float(payload["no_price_dollars"]) * 100.0, 4)
+                elif payload.get("yes_price_dollars") is not None:
+                    price = round(100.0 - float(payload["yes_price_dollars"]) * 100.0, 4)
+                elif payload.get("price_dollars") is not None:
+                    price = round(float(payload["price_dollars"]) * 100.0, 4)
+                elif payload.get("price") is not None:
+                    price = float(payload["price"])
+                elif payload.get("no_price") is not None:
+                    price = float(payload["no_price"])
+                elif payload.get("yes_price") is not None:
+                    price = round(100.0 - float(payload["yes_price"]), 4)
+
+            if price is None or not math.isfinite(price) or price <= 0.0 or price >= 100.0:
+                return
+            fill_identity = payload.get("trade_id") or payload.get("fill_id")
+            self.markout_tracker.record_fill(
+                ticker=self.ticker,
+                action=action,
+                side=side,
+                fill_price_cents=price,
+                count=count_f,
+                timestamp=time.time(),
+                fill_identity=fill_identity if isinstance(fill_identity, str) else None,
+            )
+        except Exception as exc:
+            logger.debug(f"[MARKOUT] Skipping fill parse on {self.ticker}: {exc}")
+
     async def _on_ws_tick_event(self, message: Dict[str, Any]) -> None:
         """Wakes the strategy loop immediately on relevant orderbook or fill messages."""
         if not isinstance(message, dict):
@@ -1324,6 +1447,15 @@ class AvellanedaStoikovBot:
         payload = message.get("msg")
         msg_ticker = payload.get("market_ticker") if isinstance(payload, dict) else None
         if msg_ticker is None or msg_ticker == self.ticker:
+            if msg_type in ("orderbook_delta", "orderbook_snapshot") and self.dynamic_spread_enabled:
+                try:
+                    live_mid = self._get_live_mid_price()
+                    if live_mid is not None:
+                        self.volatility_estimator.update(live_mid, timestamp=time.time())
+                except Exception:
+                    pass
+            elif msg_type == "fill" and isinstance(payload, dict):
+                self._record_ws_fill_for_markout(payload)
             self._tick_event.set()
 
     async def _wait_for_next_tick(self, tick_start: float) -> None:
@@ -1844,6 +1976,26 @@ class AvellanedaStoikovBot:
         
         # 2. Mark open inventory to market against current mid price and update unrealized PnL gauge
         self.inv_manager.update_orderbook_mid(self.ticker, mid_price)
+        # Evaluate any pending 5s/15s/30s post-fill markouts against arithmetic mid_price
+        settled_markouts = self.markout_tracker.on_mid_price(self.ticker, mid_price, now=now)
+        if settled_markouts:
+            try:
+                for h in self.markout_tracker.horizons:
+                    rolling_m = self.markout_tracker.get_rolling_markout(horizon_seconds=h, now=now)
+                    if rolling_m is not None:
+                        KALSHI_FILL_MARKOUT_CENTS.labels(ticker=self.ticker, horizon=f"{int(h)}s").set(rolling_m)
+                last_m = settled_markouts[-1]
+                r5 = self.markout_tracker.get_rolling_markout(5.0, now=now)
+                r15 = self.markout_tracker.get_rolling_markout(15.0, now=now)
+                r30 = self.markout_tracker.get_rolling_markout(30.0, now=now)
+                fmt = lambda v: f"{v:+.2f}c" if v is not None else "n/a"
+                logger.info(
+                    f"[MARKOUT] {self.ticker} {int(last_m.horizon_seconds)}s={last_m.markout_cents:+.2f}c "
+                    f"(fill={last_m.fill_price_cents:.1f}c -> mid={last_m.eval_mid_cents:.1f}c, qty={last_m.count:g}) | "
+                    f"Rolling 5s={fmt(r5)} 15s={fmt(r15)} 30s={fmt(r30)}"
+                )
+            except Exception as e_mk:
+                logger.debug(f"[MARKOUT] Telemetry update skipped for {self.ticker}: {e_mk}")
         try:
             KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=self.ticker).set(
                 self.inv_manager.pnl_tracker.get_unrealized_pnl(self.ticker)
@@ -2189,6 +2341,21 @@ class AvellanedaStoikovBot:
         reservation_price = effective_mid - (normalized_q * effective_gamma) - adverse_drift_shift
 
         # 5. Determine Quoting Spread (Dynamic Volatility & Fee-Aware Spread vs. Static Fallback)
+        markout_padding = (
+            self.markout_tracker.get_adaptive_spread_padding_cents(
+                horizon_seconds=15.0,
+                adverse_threshold_cents=self.markout_adverse_threshold_cents,
+                max_padding_cents=self.markout_max_padding_cents,
+                now=now,
+            )
+            if self.markout_adaptive_spread_enabled
+            else 0
+        )
+        try:
+            KALSHI_MARKOUT_SPREAD_PADDING_CENTS.labels(ticker=self.ticker).set(markout_padding)
+        except Exception as e_mk:
+            logger.debug(f"[MARKOUT] Padding gauge update skipped for {self.ticker}: {e_mk}")
+
         if self.dynamic_spread_enabled:
             self.volatility_estimator.update(mid_price, timestamp=now)
             realized_vol = self.volatility_estimator.get_realized_volatility(now=now)
@@ -2207,8 +2374,11 @@ class AvellanedaStoikovBot:
                 fee_rate=self.kalshi_fee_rate,
                 min_spread_cents=self.min_dynamic_spread_cents,
                 max_spread_cents=self.max_dynamic_spread_cents,
+                order_size=quote_size,
+                markout_padding_cents=markout_padding,
             )
-            spread_log_info = f"Spread={effective_spread}c (Vol={realized_vol:.2f}c)"
+            pad_str = f" +Pad={markout_padding}c" if markout_padding > 0 else ""
+            spread_log_info = f"Spread={effective_spread}c (Vol={realized_vol:.2f}c{pad_str})"
         else:
             effective_spread = self.min_spread
             spread_log_info = f"Spread={effective_spread}c"
@@ -2492,7 +2662,24 @@ class AvellanedaStoikovBot:
             and new_ask > self.current_ask_price
         )
 
-        # Check whether quotes need update (price change >= tolerance, shield safety violation, OR contract size change)
+        is_reduce_only_pre = bool(getattr(self, "_is_reduce_only", False))
+        is_passive_exit_pre = bool(
+            self.inventory_taper_enabled and getattr(self, "_current_taper_factor", 1.0) < 0.5
+        )
+        pre_inv_tol = self.inv_manager.get_position(self.ticker)
+        retreat_tol = self.quote_replacement_tolerance_cents
+        base_advance_tol = getattr(self, "quote_advance_tolerance_cents", retreat_tol)
+        # Never delay stepping an inventory-reducing exit quote 1c tighter; only apply
+        # queue-preserving advance tolerance on flat/accumulating entry quotes.
+        bid_advance_tol = (
+            retreat_tol if (is_reduce_only_pre or is_passive_exit_pre or pre_inv_tol < 0) else base_advance_tol
+        )
+        ask_advance_tol = (
+            retreat_tol if (is_reduce_only_pre or is_passive_exit_pre or pre_inv_tol > 0) else base_advance_tol
+        )
+
+        # Check whether quotes need update (asymmetric retreat vs queue-preserving advance tolerance,
+        # shield safety violation, OR contract size change)
         bid_price_changed = False
         if new_bid is None and self.current_bid_price is not None:
             bid_price_changed = True
@@ -2500,10 +2687,8 @@ class AvellanedaStoikovBot:
             bid_price_changed = True
         elif new_bid is not None and self.current_bid_price is not None:
             bid_delta = abs(new_bid - self.current_bid_price)
-            bid_price_changed = (
-                (bid_delta > 0 and bid_delta >= self.quote_replacement_tolerance_cents)
-                or bid_violates_shield
-            )
+            bid_tol = bid_advance_tol if new_bid > self.current_bid_price else retreat_tol
+            bid_price_changed = (bid_delta > 0 and bid_delta >= bid_tol) or bid_violates_shield
 
         ask_price_changed = False
         if new_ask is None and self.current_ask_price is not None:
@@ -2512,10 +2697,8 @@ class AvellanedaStoikovBot:
             ask_price_changed = True
         elif new_ask is not None and self.current_ask_price is not None:
             ask_delta = abs(new_ask - self.current_ask_price)
-            ask_price_changed = (
-                (ask_delta > 0 and ask_delta >= self.quote_replacement_tolerance_cents)
-                or ask_violates_shield
-            )
+            ask_tol = ask_advance_tol if new_ask < self.current_ask_price else retreat_tol
+            ask_price_changed = (ask_delta > 0 and ask_delta >= ask_tol) or ask_violates_shield
 
         bid_needs_update = bid_price_changed or (new_bid is not None and target_bid_size != self.current_bid_size)
         ask_needs_update = ask_price_changed or (new_ask is not None and target_ask_size != self.current_ask_size)
@@ -3437,6 +3620,8 @@ class AvellanedaStoikovBot:
         self._current_effective_max_position = None
         if hasattr(self, "volatility_estimator"):
             self.volatility_estimator.reset()
+        if hasattr(self, "markout_tracker"):
+            self.markout_tracker.reset()
         self._fast_market_until = 0.0
         self._market_attached_time = time.time()
         self._last_slate_check = time.time()

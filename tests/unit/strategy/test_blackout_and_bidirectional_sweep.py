@@ -966,6 +966,7 @@ async def test_post_clamp_danger_zone_check_suppresses_shifted_quotes_preserving
         blackout_danger_price_high=75,
         max_position_contracts=0,
         passive_maker_clamp_enabled=True,
+        quote_advance_tolerance_cents=1,
     )
     bot_bid.inv_manager.get_balance = MagicMock(return_value=10000)
     bot_bid.inv_manager.get_position = MagicMock(return_value=0)
@@ -1015,6 +1016,7 @@ async def test_post_clamp_danger_zone_check_suppresses_shifted_quotes_preserving
         blackout_danger_price_high=75,
         max_position_contracts=0,
         passive_maker_clamp_enabled=True,
+        quote_advance_tolerance_cents=1,
     )
     bot_ask.inv_manager.get_balance = MagicMock(return_value=10000)
     bot_ask.inv_manager.get_position = MagicMock(return_value=0)
