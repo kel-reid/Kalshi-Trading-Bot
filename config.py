@@ -112,8 +112,11 @@ MOMENTUM_GAMMA_FACTOR = _get_float_env("MOMENTUM_GAMMA_FACTOR", 0.5, allow_zero=
 MAX_GAMMA_MULTIPLIER = max(1.0, _get_float_env("MAX_GAMMA_MULTIPLIER", 2.5))
 
 # Quote Replacement Tolerance (Cents)
-# Prevents quote replacement churn and API fee/rate-limit waste when midpoint shift is within tolerance
+# Prevents quote replacement churn and API fee/rate-limit waste when midpoint shift is within tolerance.
+# QUOTE_REPLACEMENT_TOLERANCE_CENTS governs retreating (protective) moves; QUOTE_ADVANCE_TOLERANCE_CENTS
+# governs advancing (tightening) moves to preserve FIFO queue priority on 1c jitters.
 QUOTE_REPLACEMENT_TOLERANCE_CENTS = _get_int_env("QUOTE_REPLACEMENT_TOLERANCE_CENTS", 1, allow_zero=True)
+QUOTE_ADVANCE_TOLERANCE_CENTS = _get_int_env("QUOTE_ADVANCE_TOLERANCE_CENTS", 2, allow_zero=True)
 
 # Automated Inter-Shard Capital Sweep (Bidirectional)
 # Automatically sweeps idle capital from Shard 0 to active sports shard (Shard 3)
@@ -135,7 +138,9 @@ TARGET_EDGE_CENTS = _get_float_env("TARGET_EDGE_CENTS", 1.5, allow_zero=True)
 MIN_DYNAMIC_SPREAD_CENTS = _get_int_env("MIN_DYNAMIC_SPREAD_CENTS", MIN_SPREAD)
 MAX_DYNAMIC_SPREAD_CENTS = _get_int_env("MAX_DYNAMIC_SPREAD_CENTS", 15)
 VOLATILITY_WINDOW_SECONDS = _get_float_env("VOLATILITY_WINDOW_SECONDS", 30.0)
+VOLATILITY_BUCKET_SECONDS = _get_float_env("VOLATILITY_BUCKET_SECONDS", 1.0, allow_zero=True)
 KALSHI_FEE_RATE = _get_float_env("KALSHI_FEE_RATE", 0.07)
+KALSHI_MAKER_FEE_RATE = _get_float_env("KALSHI_MAKER_FEE_RATE", 0.0175)
 
 # Extreme Price Collar Safeguards (Cents)
 # In binary markets ($0-$1.00), quoting outside safe collars (e.g. < 20c or > 80c) introduces
@@ -241,6 +246,17 @@ POLYMARKET_SHIELD_ENABLED = os.getenv("POLYMARKET_SHIELD_ENABLED", "true").lower
 POLYMARKET_SHIELD_WIDEN_CENTS = _get_float_env("POLYMARKET_SHIELD_WIDEN_CENTS", 1.5, allow_zero=True)
 POLYMARKET_SHIELD_PULL_CENTS = _get_float_env("POLYMARKET_SHIELD_PULL_CENTS", 3.0, allow_zero=True)
 POLYMARKET_SHIELD_BUFFER_CENTS = _get_float_env("POLYMARKET_SHIELD_BUFFER_CENTS", 1.5, allow_zero=True)
+
+# Batch C Adaptive Edge: Real-Time 5s/15s/30s Fill Markout Tracker & Adaptive Spread Padding
+MARKOUT_ADAPTIVE_SPREAD_ENABLED = os.getenv("MARKOUT_ADAPTIVE_SPREAD_ENABLED", "true").lower() in ("true", "1", "yes")
+try:
+    MARKOUT_ADVERSE_THRESHOLD_CENTS = float(os.getenv("MARKOUT_ADVERSE_THRESHOLD_CENTS", "-1.0"))
+    if not math.isfinite(MARKOUT_ADVERSE_THRESHOLD_CENTS):
+        MARKOUT_ADVERSE_THRESHOLD_CENTS = -1.0
+except (ValueError, TypeError):
+    MARKOUT_ADVERSE_THRESHOLD_CENTS = -1.0
+MARKOUT_MAX_PADDING_CENTS = _get_int_env("MARKOUT_MAX_PADDING_CENTS", 4, allow_zero=True)
+MARKOUT_MIN_SAMPLES = _get_int_env("MARKOUT_MIN_SAMPLES", 3)
 
 # Database Configurations (PostgreSQL)
 DB_HOST = os.getenv("DB_HOST", "localhost")

@@ -16,8 +16,11 @@ import time
 from typing import Deque, Optional, Tuple
 
 
-# Default Kalshi fee rate (0.07 * P * (1 - P)) for standard retail contracts
+# Default Kalshi taker fee rate (0.07 * P * (1 - P)) for standard retail contracts
 DEFAULT_KALSHI_FEE_RATE = 0.07
+
+# Default Kalshi maker fee rate (0.0175 * P * (1 - P)) for resting post_only liquidity
+DEFAULT_KALSHI_MAKER_FEE_RATE = 0.0175
 
 # Default target edge in cents retained after round-trip fees
 DEFAULT_TARGET_EDGE_CENTS = 2.0
@@ -67,26 +70,47 @@ def calculate_spread_floor_cents(
     target_edge_cents: float = DEFAULT_TARGET_EDGE_CENTS,
     fee_rate: float = DEFAULT_KALSHI_FEE_RATE,
     min_floor_cents: int = DEFAULT_MIN_DYNAMIC_SPREAD_CENTS,
+    order_size: int = 1,
+    opposing_order_size: Optional[int] = None,
 ) -> int:
     """
     Calculate the minimum spread in integer cents required to clear round-trip
     exchange transaction fees plus a target profit edge:
         spread_floor = ceil(round_trip_fee + target_edge)
 
-    Kalshi rounds transaction fees up to the next integer cent per execution fill leg.
-    Guarantees that any filled round-trip (buy at bid, sell at ask) locks in
-    net positive expected value >= target_edge_cents after fees.
+    Kalshi rounds transaction fees up to the next integer cent per order execution
+    (`ceil(order_size * per_contract_fee) / order_size`), which is non-monotonic
+    in order quantity (sawtooth). Passing ``order_size=1`` preserves the strict
+    global upper bound (single-contract rounding); passing distinct ``order_size``
+    and ``opposing_order_size`` sums each leg's exact rounded fee independently.
     """
     if not isinstance(mid_price_cents, (int, float)) or isinstance(mid_price_cents, bool) or not math.isfinite(mid_price_cents):
         return max(1, min_floor_cents)
 
     edge = target_edge_cents if (isinstance(target_edge_cents, (int, float)) and math.isfinite(target_edge_cents) and target_edge_cents >= 0.0) else DEFAULT_TARGET_EDGE_CENTS
     one_way_fee = calculate_fee_cents(mid_price_cents, fee_rate=fee_rate)
-    # Account for Kalshi integer cent fee rounding on each fill leg
-    per_leg_fee = math.ceil(one_way_fee)
-    round_trip_fee = 2 * per_leg_fee
 
-    calculated_floor = math.ceil(round_trip_fee + edge)
+    def _per_leg_rounded_fee(qty: object) -> float:
+        safe_qty = (
+            int(qty)
+            if isinstance(qty, (int, float))
+            and not isinstance(qty, bool)
+            and math.isfinite(qty)
+            and qty >= 1
+            else 1
+        )
+        return math.ceil(round(one_way_fee * safe_qty, 9)) / safe_qty
+
+    # Account for Kalshi integer cent fee rounding per leg independently
+    leg_a_fee = _per_leg_rounded_fee(order_size)
+    leg_b_fee = (
+        _per_leg_rounded_fee(opposing_order_size)
+        if opposing_order_size is not None
+        else leg_a_fee
+    )
+    round_trip_fee = leg_a_fee + leg_b_fee
+
+    calculated_floor = math.ceil(round(round_trip_fee + edge, 9))
     return max(min_floor_cents, calculated_floor)
 
 
@@ -94,6 +118,11 @@ class RollingVolatilityEstimator:
     """
     Sliding-window realized volatility estimator for orderbook midpoint prices.
     Maintains a time-indexed deque of observations over a configurable window.
+
+    When ``bucket_seconds > 0`` (e.g. 1.0s bars), sub-second ticks within the same
+    time bucket update that bar's close price in-place instead of appending zero-diff
+    duplicates. This keeps realized volatility invariant to high-frequency event-driven
+    tick rates (e.g. 80 ms WebSocket wakeups).
     """
 
     def __init__(
@@ -101,19 +130,39 @@ class RollingVolatilityEstimator:
         window_seconds: float = DEFAULT_VOLATILITY_WINDOW_SECONDS,
         min_samples: int = MIN_VOLATILITY_SAMPLES,
         baseline_volatility: float = DEFAULT_BASELINE_VOLATILITY_CENTS,
+        bucket_seconds: float = 0.0,
     ):
         self.window_seconds = max(5.0, float(window_seconds)) if math.isfinite(window_seconds) else DEFAULT_VOLATILITY_WINDOW_SECONDS
         self.min_samples = max(2, int(min_samples))
         self.baseline_volatility = max(0.1, float(baseline_volatility)) if math.isfinite(baseline_volatility) else DEFAULT_BASELINE_VOLATILITY_CENTS
+        self.bucket_seconds = (
+            max(0.0, float(bucket_seconds))
+            if isinstance(bucket_seconds, (int, float)) and not isinstance(bucket_seconds, bool) and math.isfinite(bucket_seconds)
+            else 0.0
+        )
         self._history: Deque[Tuple[float, float]] = deque()  # (timestamp, mid_price)
 
     def update(self, mid_price: float, timestamp: Optional[float] = None) -> None:
-        """Record a new midpoint observation and prune expired entries."""
+        """Record a new midpoint observation (collapsing within bucket_seconds if enabled) and prune expired entries."""
         if not isinstance(mid_price, (int, float)) or isinstance(mid_price, bool) or not math.isfinite(mid_price):
             return
 
         now = timestamp if (timestamp is not None and math.isfinite(timestamp)) else time.time()
-        self._history.append((now, float(mid_price)))
+        price_f = float(mid_price)
+        if self.bucket_seconds > 0.0 and self._history:
+            last_ts, _ = self._history[-1]
+            new_bucket = math.floor(now / self.bucket_seconds)
+            last_bucket = math.floor(last_ts / self.bucket_seconds)
+            if new_bucket < last_bucket:
+                # Ignore stale out-of-order observations to preserve chronological buckets
+                self._prune(last_ts)
+                return
+            if new_bucket == last_bucket:
+                if now >= last_ts:
+                    self._history[-1] = (now, price_f)
+                self._prune(max(now, last_ts))
+                return
+        self._history.append((now, price_f))
         self._prune(now)
 
     def _prune(self, now: float) -> None:
@@ -162,6 +211,9 @@ def calculate_optimal_spread(
     fee_rate: float = DEFAULT_KALSHI_FEE_RATE,
     min_spread_cents: int = DEFAULT_MIN_DYNAMIC_SPREAD_CENTS,
     max_spread_cents: int = DEFAULT_MAX_DYNAMIC_SPREAD_CENTS,
+    order_size: int = 1,
+    markout_padding_cents: int = 0,
+    opposing_order_size: Optional[int] = None,
 ) -> int:
     """
     Compute optimal dynamic spread (in whole cents) combining the Avellaneda-Stoikov
@@ -173,6 +225,7 @@ def calculate_optimal_spread(
     - gamma: risk aversion parameter (> 0)
     - sigma: realized midpoint volatility in cents
     - kappa: orderbook liquidity density / fill arrival intensity
+    - markout_padding_cents: optional adaptive widening added when rolling markout is negative
     - Spread is bounded from below by calculate_spread_floor_cents(mid_price)
     - Spread is bounded from above by max_spread_cents
     """
@@ -182,6 +235,8 @@ def calculate_optimal_spread(
         target_edge_cents=target_edge_cents,
         fee_rate=fee_rate,
         min_floor_cents=min_spread_cents,
+        order_size=order_size,
+        opposing_order_size=opposing_order_size,
     )
 
     safe_gamma = gamma if (isinstance(gamma, (int, float)) and math.isfinite(gamma) and gamma > 0.0) else 1.2
@@ -204,8 +259,14 @@ def calculate_optimal_spread(
     raw_as_spread = volatility_term + arrival_term
     as_spread_cents = math.ceil(raw_as_spread)
 
-    # Take the maximum between the fee floor and the volatility-driven A-S spread
-    optimal_spread = max(spread_floor, as_spread_cents)
+    safe_padding = (
+        max(0, int(markout_padding_cents))
+        if isinstance(markout_padding_cents, (int, float)) and not isinstance(markout_padding_cents, bool) and math.isfinite(markout_padding_cents)
+        else 0
+    )
+
+    # Take the maximum between the fee floor and the volatility-driven A-S spread, plus adaptive markout padding
+    optimal_spread = max(spread_floor, as_spread_cents) + safe_padding
 
     # The fee floor takes precedence over a conflicting upper bound
     return max(

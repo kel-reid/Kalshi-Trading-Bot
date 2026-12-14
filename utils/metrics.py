@@ -107,6 +107,16 @@ HYBRID_ANCHOR_STATES_TOTAL = Counter(
     "Count of hybrid anchor evaluations by outcome reason",
     ["ticker", "reason"]
 )
+KALSHI_FILL_MARKOUT_CENTS = Gauge(
+    "kalshi_fill_markout_cents",
+    "Rolling volume-weighted post-fill markout in cents by horizon",
+    ["ticker", "horizon"]
+)
+KALSHI_MARKOUT_SPREAD_PADDING_CENTS = Gauge(
+    "kalshi_markout_spread_padding_cents",
+    "Adaptive spread padding in cents added due to negative rolling fill markout",
+    ["ticker"]
+)
 
 _server_started = False
 

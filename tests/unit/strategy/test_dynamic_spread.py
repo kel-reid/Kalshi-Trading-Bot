@@ -203,6 +203,7 @@ class TestMarketMakerDynamicSpreadIntegration:
             gamma=1.0,
             dynamic_spread_enabled=True,
             target_edge_cents=2.0,
+            kalshi_fee_rate=DEFAULT_KALSHI_FEE_RATE,
             min_dynamic_spread_cents=2,
             max_dynamic_spread_cents=15,
             order_size=1,
@@ -236,8 +237,8 @@ class TestMarketMakerDynamicSpreadIntegration:
             ticker="OLD_TICKER",
             dynamic_spread_enabled=True,
         )
-        bot.volatility_estimator.update(50.0)
-        bot.volatility_estimator.update(52.0)
+        bot.volatility_estimator.update(50.0, timestamp=1000.0)
+        bot.volatility_estimator.update(52.0, timestamp=1001.0)
         assert bot.volatility_estimator.sample_count() == 2
 
         # Mock rotation dependencies
