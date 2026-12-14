@@ -1977,13 +1977,15 @@ class AvellanedaStoikovBot:
         # 2. Mark open inventory to market against current mid price and update unrealized PnL gauge
         self.inv_manager.update_orderbook_mid(self.ticker, mid_price)
         # Evaluate any pending 5s/15s/30s post-fill markouts against arithmetic mid_price
+        # and refresh gauges on every tick so expired samples clear to NaN instead of staying stale.
         settled_markouts = self.markout_tracker.on_mid_price(self.ticker, mid_price, now=now)
-        if settled_markouts:
-            try:
-                for h in self.markout_tracker.horizons:
-                    rolling_m = self.markout_tracker.get_rolling_markout(horizon_seconds=h, now=now)
-                    if rolling_m is not None:
-                        KALSHI_FILL_MARKOUT_CENTS.labels(ticker=self.ticker, horizon=f"{int(h)}s").set(rolling_m)
+        try:
+            for h in self.markout_tracker.horizons:
+                rolling_m = self.markout_tracker.get_rolling_markout(horizon_seconds=h, now=now)
+                KALSHI_FILL_MARKOUT_CENTS.labels(ticker=self.ticker, horizon=f"{int(h)}s").set(
+                    rolling_m if rolling_m is not None else float("nan")
+                )
+            if settled_markouts:
                 last_m = settled_markouts[-1]
                 r5 = self.markout_tracker.get_rolling_markout(5.0, now=now)
                 r15 = self.markout_tracker.get_rolling_markout(15.0, now=now)
@@ -1994,8 +1996,8 @@ class AvellanedaStoikovBot:
                     f"(fill={last_m.fill_price_cents:.1f}c -> mid={last_m.eval_mid_cents:.1f}c, qty={last_m.count:g}) | "
                     f"Rolling 5s={fmt(r5)} 15s={fmt(r15)} 30s={fmt(r30)}"
                 )
-            except Exception as e_mk:
-                logger.debug(f"[MARKOUT] Telemetry update skipped for {self.ticker}: {e_mk}")
+        except Exception as e_mk:
+            logger.debug(f"[MARKOUT] Telemetry update skipped for {self.ticker}: {e_mk}")
         try:
             KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=self.ticker).set(
                 self.inv_manager.pnl_tracker.get_unrealized_pnl(self.ticker)
@@ -2357,13 +2359,41 @@ class AvellanedaStoikovBot:
             logger.debug(f"[MARKOUT] Padding gauge update skipped for {self.ticker}: {e_mk}")
 
         if self.dynamic_spread_enabled:
-            self.volatility_estimator.update(mid_price, timestamp=now)
-            realized_vol = self.volatility_estimator.get_realized_volatility(now=now)
+            vol_now = time.time()
+            self.volatility_estimator.update(mid_price, timestamp=vol_now)
+            realized_vol = self.volatility_estimator.get_realized_volatility(now=vol_now)
             book_depth = 1
             if best_bid and len(best_bid) > 1 and isinstance(best_bid[1], (int, float)):
                 book_depth += int(best_bid[1])
             if best_ask and len(best_ask) > 1 and isinstance(best_ask[1], (int, float)):
                 book_depth += int(best_ask[1])
+
+            # Compute conservative effective order size AFTER position-cap / exit sizing
+            # so order-level fee rounding never under-prices the fee floor for capped legs.
+            pre_effective_max_pos = self._get_effective_max_position(taper_factor)
+            cand_bid_sz: Optional[int] = quote_size
+            cand_ask_sz: Optional[int] = quote_size
+            if pre_effective_max_pos is not None:
+                cand_bid_sz = self._apply_position_cap_headroom("bid", quote_size, inventory, pre_effective_max_pos)
+                cand_ask_sz = self._apply_position_cap_headroom("ask", quote_size, inventory, pre_effective_max_pos)
+                if inventory >= pre_effective_max_pos:
+                    cand_ask_sz = self._cap_quote_size_to_inventory(cand_ask_sz or quote_size, inventory)
+                elif inventory <= -pre_effective_max_pos:
+                    cand_bid_sz = self._cap_quote_size_to_inventory(cand_bid_sz or quote_size, inventory)
+            is_exit_sized = bool(
+                (abs(inventory) >= hedge_threshold)
+                or (self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0)
+                or (pause_accumulating_side and inventory != 0)
+            )
+            if is_exit_sized:
+                if inventory > 0:
+                    cand_bid_sz = None
+                    cand_ask_sz = self._cap_quote_size_to_inventory(quote_size, inventory)
+                elif inventory < 0:
+                    cand_ask_sz = None
+                    cand_bid_sz = self._cap_quote_size_to_inventory(quote_size, inventory)
+            active_fee_sizes = [sz for sz in (cand_bid_sz, cand_ask_sz) if sz is not None and sz > 0]
+            fee_order_size = min(active_fee_sizes) if active_fee_sizes else 1
 
             effective_spread = calculate_optimal_spread(
                 mid_price_cents=mid_price,
@@ -2374,7 +2404,7 @@ class AvellanedaStoikovBot:
                 fee_rate=self.kalshi_fee_rate,
                 min_spread_cents=self.min_dynamic_spread_cents,
                 max_spread_cents=self.max_dynamic_spread_cents,
-                order_size=quote_size,
+                order_size=fee_order_size,
                 markout_padding_cents=markout_padding,
             )
             pad_str = f" +Pad={markout_padding}c" if markout_padding > 0 else ""

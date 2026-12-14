@@ -66,9 +66,9 @@ class FillMarkoutTracker:
             }
         )
         self.horizons: Tuple[float, ...] = tuple(clean_horizons) if clean_horizons else DEFAULT_MARKOUT_HORIZONS
-        self.rolling_window_size = max(1, int(rolling_window_size))
-        self.max_age_seconds = max(30.0, float(max_age_seconds)) if math.isfinite(max_age_seconds) else 1800.0
         self.min_samples = max(1, int(min_samples))
+        self.rolling_window_size = max(self.min_samples, int(rolling_window_size))
+        self.max_age_seconds = max(30.0, float(max_age_seconds)) if math.isfinite(max_age_seconds) else 1800.0
         self._max_seen_ids = max(10, int(max_seen_ids))
 
         self._pending: List[_PendingFill] = []

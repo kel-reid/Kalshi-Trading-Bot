@@ -359,3 +359,141 @@ async def test_asymmetric_quote_replacement_tolerance_retreats_fast_and_preserve
     await bot._update_quotes(None, 52)
     bot.om.cancel_order.assert_awaited_once_with("ord-new")
     bot.om.place_order.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #100 CodeRabbit Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_docker_compose_forwards_all_batch_b_and_c_env_vars():
+    """All Batch B & Batch C config variables must be forwarded by docker-compose.yml."""
+    from pathlib import Path
+
+    compose_text = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text()
+    required_vars = [
+        "VOLATILITY_BUCKET_SECONDS",
+        "KALSHI_MAKER_FEE_RATE",
+        "QUOTE_ADVANCE_TOLERANCE_CENTS",
+        "MARKOUT_ADAPTIVE_SPREAD_ENABLED",
+        "MARKOUT_ADVERSE_THRESHOLD_CENTS",
+        "MARKOUT_MAX_PADDING_CENTS",
+        "MARKOUT_MIN_SAMPLES",
+        "KALSHI_MICROPRICE_ENABLED",
+        "KALSHI_MICROPRICE_MAX_SHIFT_CENTS",
+        "POLYMARKET_SHIELD_ENABLED",
+        "POLYMARKET_SHIELD_WIDEN_CENTS",
+        "POLYMARKET_SHIELD_PULL_CENTS",
+        "POLYMARKET_SHIELD_BUFFER_CENTS",
+    ]
+    for var in required_vars:
+        assert f"- {var}" in compose_text, f"{var} missing from docker-compose.yml"
+
+
+def test_bucketed_volatility_rejects_out_of_order_stale_buckets():
+    """Stale pre-await timestamps must not append behind newer WS buckets or distort volatility."""
+    est = RollingVolatilityEstimator(window_seconds=30.0, min_samples=3, bucket_seconds=1.0)
+    est.update(50.0, timestamp=1000.2)
+    est.update(51.0, timestamp=1001.5)
+    est.update(52.0, timestamp=1002.8)
+    assert est.sample_count() == 3
+
+    # Out-of-order stale bucket (1001.1 < 1002) must be ignored
+    est.update(99.0, timestamp=1001.1)
+    assert est.sample_count() == 3
+    assert [p for _, p in est._history] == [50.0, 51.0, 52.0]
+
+    # Older timestamp within current bucket (1002.2 < 1002.8) must not overwrite newer close
+    est.update(99.0, timestamp=1002.2)
+    assert est._history[-1] == (1002.8, 52.0)
+
+    # Newer timestamp within current bucket (1002.9 >= 1002.8) updates close in-place
+    est.update(52.5, timestamp=1002.9)
+    assert est._history[-1] == (1002.9, 52.5)
+
+
+@pytest.mark.asyncio
+async def test_markout_gauge_clears_to_nan_after_samples_expire():
+    """When settled markout samples expire without new fills, the Prometheus gauge clears to NaN."""
+    import math
+
+    now = 1_700_000_000.0
+    ticker = "KXMARKOUT-EXPIRE-GAUGE"
+    bot = AvellanedaStoikovBot(
+        ticker=ticker,
+        gamma=1.0,
+        min_spread=4,
+        order_size=1,
+        markout_min_samples=3,
+        polymarket_anchor_enabled=False,
+        blackout_enabled=False,
+        post_fill_pause_seconds=0.0,
+    )
+    bot.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot.inv_manager.get_position = MagicMock(return_value=0)
+    bot._update_quotes = AsyncMock()
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(49, 10))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(51, 10))
+
+    for idx in range(3):
+        bot.markout_tracker.record_fill(ticker, "sell", "yes", 48.0, 10.0, timestamp=now + idx, fill_identity=f"e-{idx}")
+
+    # Settle at t+20s -> 15s gauge publishes -2.0c (48 - 50)
+    with patch("time.time", return_value=now + 20.0):
+        await bot._tick()
+    assert KALSHI_FILL_MARKOUT_CENTS.labels(ticker=ticker, horizon="15s")._value.get() == pytest.approx(-2.0, abs=1e-4)
+
+    # Advance past max_age_seconds (1800s) with NO new fills -> gauge clears to NaN
+    with patch("time.time", return_value=now + 2000.0):
+        await bot._tick()
+    assert math.isnan(KALSHI_FILL_MARKOUT_CENTS.labels(ticker=ticker, horizon="15s")._value.get())
+
+
+@pytest.mark.asyncio
+async def test_dynamic_spread_fee_floor_uses_post_cap_submitted_quantity():
+    """
+    With order_size=10 but max_position_contracts=1 (so both submitted legs are capped to 1 contract),
+    the fee floor MUST use 1-contract rounding (4c at 50.5c with 1.5c target edge), not 10-contract (3c).
+    """
+    now = 1_700_000_000.0
+    bot = AvellanedaStoikovBot(
+        ticker="KXFEE-POST-CAP",
+        gamma=1.0,
+        dynamic_spread_enabled=True,
+        target_edge_cents=1.5,
+        min_dynamic_spread_cents=2,
+        max_dynamic_spread_cents=15,
+        order_size=10,
+        max_position_contracts=1,
+        polymarket_anchor_enabled=False,
+        blackout_enabled=False,
+    )
+    bot.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot.inv_manager.get_position = MagicMock(return_value=0)
+    bot._update_quotes = AsyncMock()
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(50, 200))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(51, 200))
+    for sec in range(5):
+        bot.volatility_estimator.update(50.5, timestamp=now - (5 - sec))
+
+    with patch("time.time", return_value=now):
+        await bot._tick()
+
+    bid, ask = bot._update_quotes.call_args[0]
+    assert (ask - bid) >= 4
+
+
+def test_markout_tracker_rolling_capacity_accommodates_large_min_samples():
+    """Setting min_samples > default 20 expands deque capacity so get_rolling_markout() can activate."""
+    tracker = FillMarkoutTracker(min_samples=21, rolling_window_size=20)
+    assert tracker.rolling_window_size == 21
+
+    t0 = 1000.0
+    for idx in range(21):
+        tracker.record_fill("KX-LARGE", "buy", "yes", 50.0, 1.0, timestamp=t0 + idx, fill_identity=f"l-{idx}")
+    tracker.on_mid_price("KX-LARGE", 47.0, now=t0 + 60.0)
+
+    assert tracker.settled_count(15.0) == 21
+    assert tracker.get_rolling_markout(15.0, now=t0 + 60.0) == pytest.approx(-3.0, abs=1e-4)
+    assert tracker.get_adaptive_spread_padding_cents(15.0, adverse_threshold_cents=-1.0, now=t0 + 60.0) == 2
+

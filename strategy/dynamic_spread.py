@@ -137,9 +137,16 @@ class RollingVolatilityEstimator:
         price_f = float(mid_price)
         if self.bucket_seconds > 0.0 and self._history:
             last_ts, _ = self._history[-1]
-            if math.floor(now / self.bucket_seconds) == math.floor(last_ts / self.bucket_seconds):
-                self._history[-1] = (now, price_f)
-                self._prune(now)
+            new_bucket = math.floor(now / self.bucket_seconds)
+            last_bucket = math.floor(last_ts / self.bucket_seconds)
+            if new_bucket < last_bucket:
+                # Ignore stale out-of-order observations to preserve chronological buckets
+                self._prune(last_ts)
+                return
+            if new_bucket == last_bucket:
+                if now >= last_ts:
+                    self._history[-1] = (now, price_f)
+                self._prune(max(now, last_ts))
                 return
         self._history.append((now, price_f))
         self._prune(now)
