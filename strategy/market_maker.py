@@ -1711,7 +1711,12 @@ class AvellanedaStoikovBot:
                                 f"⚠️ Inactive market liquidation retry failed for {self.ticker} "
                                 f"(position={self.inv_manager.get_position(self.ticker)})."
                             )
-                    elif not self.auto_rotate and self._is_inventory_flat() and not (self.current_bid_id or self.current_ask_id):
+                    elif (
+                        not self.auto_rotate
+                        and not self._global_stop_loss_triggered
+                        and self._is_inventory_flat()
+                        and not (self.current_bid_id or self.current_ask_id)
+                    ):
                         logger.info(
                             f"Inactive market {self.ticker} is confirmed flat on exchange with auto_rotate=False; "
                             f"stopping bot cleanly."
@@ -2866,6 +2871,29 @@ class AvellanedaStoikovBot:
         # Place new BID and ASK concurrently to minimize quote-refresh latency
         now = time.time()
         in_error_cooldown = (now - self._last_order_error_time < self._order_error_cooldown) and not is_hedge
+
+        # Gate new passive placements if a timed-out order left ambiguous exchange state
+        has_ambiguous = getattr(self.om, "has_ambiguous_orders", None)
+        if not is_hedge and callable(has_ambiguous) and has_ambiguous(self.ticker) is True:
+            if now - self._last_order_error_time >= self._order_error_cooldown:
+                logger.warning(
+                    f"Ambiguous timed-out order state for {self.ticker}; running immediate order reconciliation before quoting..."
+                )
+                reconcile_kwargs = {"ticker": self.ticker}
+                if getattr(self, "exchange_index", 0):
+                    reconcile_kwargs["exchange_index"] = self.exchange_index
+                reconciled = await self.om.reconcile_resting_orders(**reconcile_kwargs)
+                self._last_order_error_time = time.time()
+                if reconciled is None:
+                    logger.error(f"Immediate order reconciliation failed for {self.ticker}; keeping quotes paused.")
+                    return
+                if reconciled > 0:
+                    logger.warning(
+                        f"Immediate reconciliation cancelled {reconciled} untracked timed-out order(s) for {self.ticker}."
+                    )
+                in_error_cooldown = False
+            else:
+                return
 
         def _was_recent_post_only_cross(action: str, before_mono: float) -> bool:
             cross_map = getattr(self.om, "_post_only_cross_ts", None)

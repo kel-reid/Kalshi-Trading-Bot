@@ -91,6 +91,7 @@ class InventoryManager:
         self.portfolio_rate_limiter = portfolio_rate_limiter
         self._balance_cache = balance_cache
         self._balance_cache_ttl = balance_cache_ttl
+        self._global_pnl_provider = None
         self._fill_spool = None
         self._spool_lock = asyncio.Lock()
         self._fill_wakeup = asyncio.Event()
@@ -423,12 +424,26 @@ class InventoryManager:
                 new_positions[ticker] = position
                 if is_startup:
                     exposure = pos.get("market_exposure")
+                    exposure_is_dollars = False
+                    if exposure is None and pos.get("market_exposure_dollars") is not None:
+                        exposure = pos.get("market_exposure_dollars")
+                        exposure_is_dollars = True
                     cost_basis = None
                     if exposure is not None and not isinstance(exposure, bool):
                         try:
                             exp_val = float(exposure)
+                            if exposure_is_dollars:
+                                exp_val *= 100.0
                             if math.isfinite(exp_val) and exp_val > 0 and position != 0:
-                                cost_basis = round(exp_val / abs(position), 4)
+                                per_contract_cost = exp_val / abs(position)
+                                if 0.0 < per_contract_cost <= 100.0:
+                                    # Kalshi market_exposure is collateral/cost at risk:
+                                    # for long YES (position > 0) it is YES cost;
+                                    # for short YES / long NO (position < 0) it is NO cost = (100 - YES price) * qty.
+                                    if position < 0:
+                                        cost_basis = round(100.0 - per_contract_cost, 4)
+                                    else:
+                                        cost_basis = round(per_contract_cost, 4)
                         except (ValueError, TypeError):
                             cost_basis = None
                     self.pnl_tracker.seed_initial_inventory(ticker, position, cost_basis_cents=cost_basis)
@@ -1514,6 +1529,11 @@ class InventoryManager:
 
     def get_global_pnl_summary(self) -> Dict[str, float]:
         """Returns cumulative realized, unrealized, total PnL, and fees across all markets in this session."""
+        provider = getattr(self, "_global_pnl_provider", None)
+        if callable(provider):
+            pooled = provider()
+            if isinstance(pooled, dict):
+                return pooled
         return self.pnl_tracker.get_global_summary()
 
     def get_position(self, ticker: str) -> int:
