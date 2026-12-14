@@ -19,6 +19,7 @@ setup(
             "pyarrow>=15.0",
             "pandas>=2.2",
             "numpy>=1.26",
+            "maturin>=1.7",
         ],
     },
 )
