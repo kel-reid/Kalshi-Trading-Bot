@@ -12,6 +12,13 @@ setup(
         "cryptography",
         "certifi",
         "prometheus_client",
-        "psycopg2-binary"
-    ]
+        "psycopg2-binary",
+    ],
+    extras_require={
+        "backtest": [
+            "pyarrow>=15.0",
+            "pandas>=2.2",
+            "numpy>=1.26",
+        ],
+    },
 )
