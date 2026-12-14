@@ -20,6 +20,7 @@ Examples:
 import argparse
 import asyncio
 import logging
+import math
 import signal
 import sys
 from pathlib import Path
@@ -35,6 +36,26 @@ from backtest.recorder import MarketDataRecorder
 logger = logging.getLogger("RecordMarketDataCLI")
 
 
+def _positive_finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a finite positive number, got {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"Expected a finite positive number, got {raw!r}")
+    return val
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {raw!r}") from exc
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {raw!r}")
+    return val
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Read-only Kalshi (+ optional Polymarket) market data recorder for offline backtesting."
@@ -47,7 +68,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--max-markets",
-        type=int,
+        type=_positive_int,
         default=5,
         help="Number of top active markets to discover when --tickers is not provided (default: 5).",
     )
@@ -72,21 +93,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--flush-rows",
-        type=int,
+        type=_positive_int,
         default=2000,
         help="Flush a stream buffer to disk after this many rows (default: 2000).",
     )
     parser.add_argument(
         "--flush-interval",
-        type=float,
+        type=_positive_finite_float,
         default=60.0,
         help="Periodic flush interval in seconds (default: 60.0).",
     )
     parser.add_argument(
         "--duration-seconds",
-        type=float,
+        type=_positive_finite_float,
         default=None,
-        help="Optional maximum recording duration in seconds. Omit to record until SIGINT/SIGTERM.",
+        help="Optional maximum recording duration in seconds (finite > 0). Omit to record until SIGINT/SIGTERM.",
     )
     parser.add_argument(
         "--include-polymarket",

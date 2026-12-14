@@ -17,11 +17,13 @@ import json
 import logging
 import math
 import os
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from data.orderbook_manager import (
     OrderbookManager,
@@ -76,6 +78,7 @@ POLYMARKET_FIELDS: Tuple[str, ...] = (
 
 _VALID_STREAMS = ("book", "trades", "polymarket")
 _VALID_FORMATS = ("parquet", "jsonl")
+_MAX_INT64 = (1 << 63) - 1
 
 
 class _NullWsClient:
@@ -95,8 +98,19 @@ def _utc_now_ms() -> int:
     return int(time.time() * 1000.0)
 
 
+def _bound_int64_ms(value: int) -> Optional[int]:
+    """Return value if it fits in a positive signed 64-bit integer, else None."""
+    if 1 <= value <= _MAX_INT64:
+        return value
+    return None
+
+
 def _normalize_exchange_ts_ms(raw_ts: Any) -> Optional[int]:
-    """Normalize Kalshi exchange timestamp (Unix seconds, ms, or ISO-8601 string) to UTC ms."""
+    """
+    Normalize Kalshi exchange timestamp (Unix seconds, ms, or ISO-8601 string) to UTC ms.
+    Returns None if malformed or outside signed 64-bit integer bounds so valid trades
+    with corrupt optional exchange timestamps never poison Parquet flushes.
+    """
     if raw_ts is None or isinstance(raw_ts, bool):
         return None
     if isinstance(raw_ts, (int, float)):
@@ -104,8 +118,11 @@ def _normalize_exchange_ts_ms(raw_ts: Any) -> Optional[int]:
             return None
         # Unix seconds (~1.7e9) vs milliseconds (~1.7e12)
         if raw_ts < 10_000_000_000:
-            return int(round(raw_ts * 1000.0))
-        return int(round(raw_ts))
+            return _bound_int64_ms(int(round(raw_ts * 1000.0)))
+        try:
+            return _bound_int64_ms(int(round(raw_ts)))
+        except (OverflowError, ValueError):
+            return None
     if isinstance(raw_ts, str):
         text = raw_ts.strip()
         if not text:
@@ -119,8 +136,8 @@ def _normalize_exchange_ts_ms(raw_ts: Any) -> Optional[int]:
             dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return int(round(dt.timestamp() * 1000.0))
-        except ValueError:
+            return _bound_int64_ms(int(round(dt.timestamp() * 1000.0)))
+        except (ValueError, OverflowError):
             return None
     return None
 
@@ -135,7 +152,8 @@ def parse_kalshi_public_trade(
     Supports both Kalshi v2 fixed-point dollar/contract fields
     (``yes_price_dollars``, ``no_price_dollars``, ``count_fp``) and legacy cent/int
     fields (``yes_price``, ``no_price``, ``count``).
-    Returns ``None`` for malformed payloads (missing ticker, invalid price, count <= 0).
+    Returns ``None`` for malformed payloads (missing ticker, invalid price,
+    non-finite or non-positive count).
     """
     if not isinstance(msg, dict):
         return None
@@ -146,8 +164,10 @@ def parse_kalshi_public_trade(
     ticker = ticker.strip()
 
     raw_count = msg.get("count_fp") if msg.get("count_fp") is not None else msg.get("count")
+    if isinstance(raw_count, bool):
+        return None
     count = _normalize_qty(raw_count)
-    if count <= 0.0:
+    if not math.isfinite(count) or count <= 0.0:
         return None
 
     if "yes_price_dollars" in msg and msg.get("yes_price_dollars") is not None:
@@ -195,6 +215,37 @@ def parse_kalshi_public_trade(
         "count": float(count),
         "taker_side": taker_side,
     }
+
+
+def _is_valid_kalshi_delta(msg: Dict[str, Any]) -> bool:
+    """Validate whether an orderbook_delta payload will be accepted by OrderbookManager."""
+    side = msg.get("side")
+    if side not in ("yes", "no"):
+        return False
+
+    is_dollars = "price_dollars" in msg
+    raw_price = msg.get("price_dollars") if is_dollars else msg.get("price")
+    raw_delta = msg.get("delta_fp") if msg.get("delta_fp") is not None else msg.get("delta")
+    if raw_price is None or raw_delta is None or isinstance(raw_price, bool) or isinstance(raw_delta, bool):
+        return False
+
+    price_cents = _normalize_price_to_cents(raw_price, is_dollars=is_dollars)
+    if price_cents is None or not math.isfinite(price_cents) or not (0.0 < price_cents <= 100.0):
+        return False
+
+    try:
+        delta = float(raw_delta)
+    except (ValueError, TypeError):
+        return False
+    return math.isfinite(delta)
+
+
+def _is_valid_kalshi_snapshot(msg: Dict[str, Any]) -> bool:
+    """Validate that an orderbook_snapshot contains at least one valid level list."""
+    for key in ("yes_dollars_fp", "yes_dollars", "yes", "no_dollars_fp", "no_dollars", "no"):
+        if isinstance(msg.get(key), list):
+            return True
+    return False
 
 
 def _compute_book_depth_summary(
@@ -283,10 +334,12 @@ class PartitionedStreamWriter:
     Buffered, crash-safe writer for partitioned Parquet (or JSONL) market-data files.
 
     Directory layout:
-        <output_dir>/date=YYYY-MM-DD/stream=<book|trades|polymarket>/part-<ts_ms>-<seq>.<ext>
+        <output_dir>/date=YYYY-MM-DD/stream=<book|trades|polymarket>/part-<ts_ms>-<writer_id>-<seq>.<ext>
 
-    Writes atomically via a temporary sibling file followed by ``os.replace`` so
-    interrupted processes never leave partial/corrupt Parquet files on disk.
+    Each row is grouped into its own UTC date partition, written atomically via an
+    exclusively-created temporary sibling file followed by ``os.replace``, and
+    assigned a per-writer unique suffix so concurrent recorders sharing an output
+    directory never overwrite one another.
     """
 
     def __init__(
@@ -302,9 +355,11 @@ class PartitionedStreamWriter:
         self.output_dir = Path(output_dir)
         self.output_format = fmt
         self.flush_rows = max(1, int(flush_rows))
+        self._writer_id = uuid.uuid4().hex[:8]
         self._buffers: Dict[str, List[Dict[str, Any]]] = {s: [] for s in _VALID_STREAMS}
         self._part_seq: Dict[str, int] = {s: 0 for s in _VALID_STREAMS}
         self._pa_schemas: Optional[Dict[str, Any]] = None
+        self.last_flush_errors: Dict[str, str] = {}
         self.stats = RecorderStats()
 
         if self.output_format == "parquet":
@@ -316,7 +371,7 @@ class PartitionedStreamWriter:
                     "pip install -e '.[backtest]' (or pass --format jsonl)."
                 ) from exc
 
-    def append(self, stream: str, row: Dict[str, Any]) -> Optional[Path]:
+    def append(self, stream: str, row: Dict[str, Any]) -> List[Path]:
         """Buffer a row for ``stream`` and flush automatically if ``flush_rows`` is reached."""
         if stream not in self._buffers:
             raise ValueError(f"Unknown stream {stream!r}; expected one of {_VALID_STREAMS}")
@@ -324,67 +379,114 @@ class PartitionedStreamWriter:
         self.stats.rows_recorded[stream] += 1
         if len(self._buffers[stream]) >= self.flush_rows:
             return self.flush_stream(stream)
-        return None
+        return []
 
     def pending_rows(self, stream: Optional[str] = None) -> int:
         if stream is not None:
             return len(self._buffers[stream])
         return sum(len(buf) for buf in self._buffers.values())
 
-    def flush_stream(self, stream: str) -> Optional[Path]:
-        """Atomically flush all buffered rows for ``stream`` to a new partition file."""
+    def flush_stream(self, stream: str) -> List[Path]:
+        """
+        Atomically flush buffered rows for ``stream``, grouping rows into their
+        own UTC date partitions. Returns all written partition file paths.
+        """
         rows = self._buffers[stream]
         if not rows:
-            return None
+            return []
 
-        # Partition by UTC date of the first row in the batch
-        first_ts_ms = int(rows[0].get("ts_ms") or _utc_now_ms())
-        date_str = datetime.fromtimestamp(first_ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-        part_dir = self.output_dir / f"date={date_str}" / f"stream={stream}"
-        part_dir.mkdir(parents=True, exist_ok=True)
+        # Group rows by their own UTC date partition while preserving order
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            ts_ms = int(row.get("ts_ms") or _utc_now_ms())
+            date_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+            grouped.setdefault(date_str, []).append(row)
 
-        self._part_seq[stream] += 1
-        seq = self._part_seq[stream]
+        written: List[Path] = []
+        remaining_dates = list(grouped.keys())
         ext = "parquet" if self.output_format == "parquet" else "jsonl"
-        final_path = part_dir / f"part-{first_ts_ms}-{seq:05d}.{ext}"
-        tmp_path = part_dir / f".tmp-{first_ts_ms}-{seq:05d}.{ext}"
 
         try:
-            if self.output_format == "parquet":
-                import pyarrow as pa  # type: ignore[import-untyped]
-                import pyarrow.parquet as pq  # type: ignore[import-untyped]
+            for idx, date_str in enumerate(remaining_dates):
+                date_rows = grouped[date_str]
+                first_ts_ms = int(date_rows[0].get("ts_ms") or _utc_now_ms())
+                part_dir = self.output_dir / f"date={date_str}" / f"stream={stream}"
+                part_dir.mkdir(parents=True, exist_ok=True)
 
-                assert self._pa_schemas is not None
-                table = pa.Table.from_pylist(rows, schema=self._pa_schemas[stream])
-                pq.write_table(table, tmp_path, compression="snappy")
-            else:
-                with tmp_path.open("w", encoding="utf-8") as fh:
-                    for row in rows:
-                        fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+                self._part_seq[stream] += 1
+                seq = self._part_seq[stream]
+                final_path = part_dir / f"part-{first_ts_ms}-{self._writer_id}-{seq:05d}.{ext}"
 
-            os.replace(tmp_path, final_path)
-        except Exception:
-            if tmp_path.exists():
+                tmp_path: Optional[Path] = None
                 try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+                    with tempfile.NamedTemporaryFile(
+                        mode="w" if self.output_format == "jsonl" else "wb",
+                        encoding="utf-8" if self.output_format == "jsonl" else None,
+                        dir=part_dir,
+                        prefix=f".tmp-{self._writer_id}-",
+                        suffix=f".{ext}",
+                        delete=False,
+                    ) as tmp_fh:
+                        tmp_path = Path(tmp_fh.name)
+                        if self.output_format == "jsonl":
+                            for row in date_rows:
+                                tmp_fh.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+
+                    if self.output_format == "parquet":
+                        import pyarrow as pa  # type: ignore[import-untyped]
+                        import pyarrow.parquet as pq  # type: ignore[import-untyped]
+
+                        assert self._pa_schemas is not None
+                        table = pa.Table.from_pylist(date_rows, schema=self._pa_schemas[stream])
+                        pq.write_table(table, tmp_path, compression="snappy")
+
+                    os.replace(tmp_path, final_path)
+                except Exception:
+                    if tmp_path is not None and tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    # Preserve only unwritten date groups in the buffer
+                    unwritten_rows: List[Dict[str, Any]] = []
+                    for rem_date in remaining_dates[idx:]:
+                        unwritten_rows.extend(grouped[rem_date])
+                    self._buffers[stream] = unwritten_rows
+                    raise
+
+                flushed_count = len(date_rows)
+                self.stats.rows_flushed[stream] += flushed_count
+                self.stats.files_written[stream] += 1
+                written.append(final_path)
+                logger.info(f"[RECORDER] Flushed {flushed_count} {stream} rows -> {final_path}")
+
+            self._buffers[stream] = []
+            self.last_flush_errors.pop(stream, None)
+        except Exception:
             raise
 
-        flushed_count = len(rows)
-        self._buffers[stream] = []
-        self.stats.rows_flushed[stream] += flushed_count
-        self.stats.files_written[stream] += 1
-        logger.info(f"[RECORDER] Flushed {flushed_count} {stream} rows -> {final_path}")
-        return final_path
+        return written
 
-    def flush_all(self) -> List[Path]:
-        """Flush all non-empty stream buffers and return the written file paths."""
+    def flush_all(self, raise_on_error: bool = False) -> List[Path]:
+        """
+        Attempt to flush every non-empty stream independently so a failure in one
+        stream never blocks healthy streams from persisting. Retains failed stream
+        buffers in memory for later retry.
+        """
         written: List[Path] = []
+        errors: List[Tuple[str, Exception]] = []
         for stream in _VALID_STREAMS:
-            path = self.flush_stream(stream)
-            if path is not None:
-                written.append(path)
+            try:
+                paths = self.flush_stream(stream)
+                written.extend(paths)
+            except Exception as exc:
+                self.last_flush_errors[stream] = str(exc)
+                errors.append((stream, exc))
+                logger.error(f"[RECORDER] Failed to flush stream '{stream}': {exc}")
+
+        if raise_on_error and errors:
+            summary = "; ".join(f"{s}: {e}" for s, e in errors)
+            raise RuntimeError(f"Failed to flush stream(s): {summary}") from errors[0][1]
         return written
 
 
@@ -443,11 +545,37 @@ class MarketDataRecorder:
         if kalshi_ticker not in mapped:
             mapped.append(kalshi_ticker)
 
+    def _register_polymarket_callback(self, feed: PolymarketFeed) -> None:
+        """
+        Ensure ``self.handle_polymarket_update`` is registered on ``feed`` without
+        discarding any existing caller-supplied ``on_update`` callback.
+        """
+        registered = getattr(feed, "_recorder_callbacks", None)
+        if registered is None:
+            registered = set()
+            setattr(feed, "_recorder_callbacks", registered)
+        if id(self) in registered:
+            return
+
+        existing_cb = getattr(feed, "_on_update", None)
+        if existing_cb is None:
+            feed._on_update = self.handle_polymarket_update
+        elif existing_cb is not self.handle_polymarket_update:
+            def _chained(token_id: str) -> None:
+                try:
+                    existing_cb(token_id)
+                finally:
+                    self.handle_polymarket_update(token_id)
+
+            feed._on_update = _chained
+
+        registered.add(id(self))
+
     async def handle_kalshi_message(self, message: Dict[str, Any]) -> None:
         """
         Process a single incoming Kalshi WebSocket message deterministically:
-        - ``orderbook_snapshot`` / ``orderbook_delta``: apply to OrderbookManager first,
-          then snapshot L1/L2 summary into the ``book`` stream.
+        - ``orderbook_snapshot`` / ``orderbook_delta``: validate payload, apply to
+          OrderbookManager first, then snapshot L1/L2 summary into the ``book`` stream.
         - ``trade``: validate & normalize public trade print into the ``trades`` stream.
         """
         if not isinstance(message, dict):
@@ -460,6 +588,13 @@ class MarketDataRecorder:
         if msg_type in ("orderbook_snapshot", "orderbook_delta"):
             ticker = payload.get("market_ticker")
             if not isinstance(ticker, str) or ticker not in self.ticker_set:
+                self.stats.dropped_malformed["book"] += 1
+                return
+
+            if msg_type == "orderbook_delta" and not _is_valid_kalshi_delta(payload):
+                self.stats.dropped_malformed["book"] += 1
+                return
+            if msg_type == "orderbook_snapshot" and not _is_valid_kalshi_snapshot(payload):
                 self.stats.dropped_malformed["book"] += 1
                 return
 
@@ -522,13 +657,17 @@ class MarketDataRecorder:
         token_id: str,
         top: Optional[PolymarketTopOfBook] = None,
     ) -> None:
-        """Record a synchronized Polymarket CLOB top-of-book update for mapped Kalshi tickers."""
+        """
+        Record a synchronized Polymarket CLOB top-of-book update for mapped Kalshi tickers.
+        Empty books (best_bid_cents=None, best_ask_cents=None) are recorded as quote
+        withdrawals; only missing book state (``book is None``) is dropped as malformed.
+        """
         if not token_id or token_id not in self._poly_token_to_tickers:
             return
         book = top if top is not None else (
             self._polymarket_feed.get_top_of_book(token_id) if self._polymarket_feed is not None else None
         )
-        if book is None or (book.best_bid_cents is None and book.best_ask_cents is None):
+        if book is None:
             self.stats.dropped_malformed["polymarket"] += 1
             return
 
@@ -565,41 +704,67 @@ class MarketDataRecorder:
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.flush_interval_seconds)
             except asyncio.TimeoutError:
-                self.writer.flush_all()
+                try:
+                    self.writer.flush_all(raise_on_error=False)
+                except Exception as exc:
+                    logger.error(f"[RECORDER] Periodic flush failed (will retry): {exc}")
 
-    async def _setup_polymarket(self) -> Optional[asyncio.Task]:
-        if not self.include_polymarket:
-            return None
-
+    async def _run_polymarket_lifecycle(self) -> None:
+        """Discover Polymarket matches and stream CLOB updates until stopped/cancelled."""
         from utils.polymarket_discovery import discover_polymarket_match_async
 
         if self._polymarket_feed is None:
             self._polymarket_feed = PolymarketFeed(on_update=self.handle_polymarket_update)
+        self._register_polymarket_callback(self._polymarket_feed)
 
         matched_tokens: List[str] = []
         for ticker in self.tickers:
-            match = await discover_polymarket_match_async(ticker)
-            if match is not None and match.token_id:
-                self.attach_polymarket_token(ticker, match.token_id)
-                self._polymarket_feed.subscribe_token(match.token_id)
-                matched_tokens.append(match.token_id)
+            if self._stop_event.is_set():
+                return
+            try:
+                match = await discover_polymarket_match_async(ticker)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[RECORDER] Polymarket discovery failed for {ticker}: {exc}")
+                continue
+
+            if self._stop_event.is_set():
+                return
+
+            if match is not None and match.target_token_id:
+                self.attach_polymarket_token(ticker, match.target_token_id)
+                self._polymarket_feed.subscribe_token(match.target_token_id)
+                matched_tokens.append(match.target_token_id)
                 logger.info(
-                    f"[RECORDER] Mapped {ticker} -> Polymarket token {match.token_id} ({match.outcome_name})"
+                    f"[RECORDER] Mapped {ticker} -> Polymarket token "
+                    f"{match.target_token_id} ({match.target_outcome})"
                 )
             else:
                 logger.info(f"[RECORDER] No Polymarket match found for {ticker}; recording Kalshi streams only.")
 
-        if not matched_tokens:
-            return None
+        if not matched_tokens or self._stop_event.is_set():
+            return
 
-        return asyncio.create_task(self._polymarket_feed.connect())
+        await self._polymarket_feed.connect()
 
     async def run(self, duration_seconds: Optional[float] = None) -> RecorderStats:
         """
         Connect read-only to Kalshi WS (and optional Polymarket CLOB WS), record
         until ``duration_seconds`` elapses or ``stop()`` is called, and guarantee
-        a final atomic flush before returning.
+        task cleanup and a final atomic flush before returning.
         """
+        if duration_seconds is not None:
+            if (
+                isinstance(duration_seconds, bool)
+                or not isinstance(duration_seconds, (int, float))
+                or not math.isfinite(duration_seconds)
+                or duration_seconds <= 0.0
+            ):
+                raise ValueError(
+                    f"duration_seconds must be a finite positive number (or None), got {duration_seconds!r}"
+                )
+
         if self._ws_client is None:
             from data.websocket_client import KalshiWebsocketClient
 
@@ -608,11 +773,7 @@ class MarketDataRecorder:
         self._ws_client.add_message_handler(self.handle_kalshi_message)
         await self._ws_client.subscribe(["orderbook_delta", "trade"], self.tickers)
 
-        ws_task = asyncio.create_task(self._ws_client.connect())
-        flush_task = asyncio.create_task(self._periodic_flush_loop())
-        poly_task = await self._setup_polymarket()
-
-        tasks = [ws_task, flush_task] + ([poly_task] if poly_task is not None else [])
+        tasks: List[asyncio.Task] = []
         logger.info(
             f"[RECORDER] Recording {len(self.tickers)} market(s): {', '.join(self.tickers)} "
             f"-> {self.writer.output_dir} (format={self.writer.output_format}, "
@@ -620,20 +781,49 @@ class MarketDataRecorder:
         )
 
         try:
-            if duration_seconds is not None and duration_seconds > 0:
-                try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=duration_seconds)
-                except asyncio.TimeoutError:
-                    logger.info(f"[RECORDER] Duration {duration_seconds:.1f}s reached; stopping cleanly.")
-                    self.stop()
-            else:
-                await self._stop_event.wait()
+            ws_task = asyncio.create_task(self._ws_client.connect())
+            tasks.append(ws_task)
+
+            flush_task = asyncio.create_task(self._periodic_flush_loop())
+            tasks.append(flush_task)
+
+            if self.include_polymarket:
+                poly_task = asyncio.create_task(self._run_polymarket_lifecycle())
+                tasks.append(poly_task)
+
+            stop_wait_task = asyncio.create_task(self._stop_event.wait())
+            tasks.append(stop_wait_task)
+
+            # Supervise critical tasks alongside stop signal and duration deadline
+            watched = {stop_wait_task, ws_task, flush_task}
+            done, _ = await asyncio.wait(
+                watched,
+                timeout=duration_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if not done:
+                logger.info(f"[RECORDER] Duration {duration_seconds:.1f}s reached; stopping cleanly.")
+                self.stop()
+            elif ws_task in done and not self._stop_event.is_set():
+                exc = ws_task.exception() if not ws_task.cancelled() else None
+                if exc is not None:
+                    logger.error(f"[RECORDER] Kalshi WebSocket task exited unexpectedly: {exc}")
+                    raise exc
+                logger.warning("[RECORDER] Kalshi WebSocket task ended; stopping recorder.")
+                self.stop()
+            elif flush_task in done and not self._stop_event.is_set():
+                exc = flush_task.exception() if not flush_task.cancelled() else None
+                if exc is not None:
+                    logger.error(f"[RECORDER] Periodic flush task exited unexpectedly: {exc}")
+                    raise exc
         finally:
             self.stop()
             for task in tasks:
-                task.cancel()
+                if not task.done():
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            self.writer.flush_all()
+            self.writer.flush_all(raise_on_error=False)
             logger.info(
                 f"[RECORDER] Stopped cleanly. Flushed rows={self.stats.rows_flushed}, "
                 f"files={self.stats.files_written}, dropped={self.stats.dropped_malformed}"
