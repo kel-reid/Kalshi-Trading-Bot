@@ -118,6 +118,46 @@ services:
         max-size: "10m"
         max-file: "5"
 
+  recorder:
+    image: ghcr.io/kel-reid/kalshi-trading-bot:latest
+    container_name: kalshi-recorder
+    restart: unless-stopped
+    entrypoint:
+      - "python"
+      - "scripts/record_market_data.py"
+      - "--max-markets"
+      - "5"
+      - "--include-polymarket"
+      - "--format"
+      - "jsonl"
+      - "--flush-interval"
+      - "60"
+      - "--flush-rows"
+      - "2000"
+      - "--output-dir"
+      - "/var/lib/kalshi-recorded-data"
+    healthcheck:
+      disable: true
+    # Read-only auth and market-discovery settings only (no DB or order-execution vars)
+    environment:
+      - KALSHI_ENV
+      - KALSHI_API_KEY
+      - KALSHI_PRIVATE_KEY
+      - KALSHI_PRIVATE_KEY_PATH
+      - TARGET_PREFERENCE
+      - MAX_EXPIRATION_DAYS
+      - MIN_MID_PRICE
+      - MAX_MID_PRICE
+      - MIN_TIME_TO_CLOSE_SECONDS
+    volumes:
+      - recorded_data:/var/lib/kalshi-recorded-data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   postgres_data:
   fill_spool:
+  recorded_data:

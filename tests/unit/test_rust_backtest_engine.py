@@ -496,3 +496,67 @@ def test_pyo3_boundary_rejects_unknown_config_keys_decreasing_ts_and_invalid_fif
     zero_fee = kalshi_backtest_rs.simulate_fifo_fills([("buy", 2, 50.0, 0.0, True)], 50.0)
     assert zero_fee["net_position"] == 2
     assert zero_fee["total_pnl_cents"] == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. Droplet Recorder Sidecar Config & Sweep CLI Tests
+# ---------------------------------------------------------------------------
+
+
+def test_docker_compose_and_dockerfile_configure_read_only_recorder_sidecar():
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+
+    # Dockerfile must prepare /var/lib/kalshi-recorded-data owned by non-root trader user
+    assert "mkdir -p /var/lib/kalshi-recorded-data && chown trader:trader /var/lib/kalshi-recorded-data" in dockerfile_text
+
+    # docker-compose.yml must configure read-only kalshi-recorder with JSONL output & disabled healthcheck
+    assert "container_name: kalshi-recorder" in compose_text
+    assert "scripts/record_market_data.py" in compose_text
+    assert '"jsonl"' in compose_text
+    assert "disable: true" in compose_text
+    assert "recorded_data:/var/lib/kalshi-recorded-data" in compose_text
+
+
+def test_run_backtest_sweep_cli_lists_tickers_runs_sweep_and_exports_csv(tmp_path: Path):
+    from scripts.run_backtest_sweep import discover_recorded_tickers, main as sweep_main
+
+    book_dir = tmp_path / "date=2026-12-14" / "stream=book"
+    trade_dir = tmp_path / "date=2026-12-14" / "stream=trades"
+    book_dir.mkdir(parents=True, exist_ok=True)
+    trade_dir.mkdir(parents=True, exist_ok=True)
+
+    (book_dir / "part-1765700000000-abc-00001.jsonl").write_text(
+        '{"ts_ms":1765700000000,"ticker":"KX-CLI","best_bid":49.0,"best_bid_size":50.0,"best_ask":51.0,"best_ask_size":50.0}\n'
+        '{"ts_ms":1765700000500,"ticker":"KX-CLI","best_bid":49.0,"best_bid_size":50.0,"best_ask":51.0,"best_ask_size":50.0}\n',
+        encoding="utf-8",
+    )
+    (trade_dir / "part-1765700001000-abc-00001.jsonl").write_text(
+        '{"ts_ms":1765700001000,"ticker":"KX-CLI","yes_price_cents":45.0,"count":5.0,"taker_side":"no"}\n',
+        encoding="utf-8",
+    )
+
+    assert discover_recorded_tickers(tmp_path) == ["KX-CLI"]
+    assert sweep_main(["--data-dir", str(tmp_path), "--list-tickers"]) == 0
+
+    csv_out = tmp_path / "out" / "sweep.csv"
+    rc = sweep_main(
+        [
+            "--data-dir",
+            str(tmp_path),
+            "--gamma",
+            "1.0,1.5",
+            "--min-spread",
+            "4,5",
+            "--cancel-latency-ms",
+            "0",
+            "--csv-out",
+            str(csv_out),
+        ]
+    )
+    assert rc == 0
+    assert csv_out.exists()
+    df = pd.read_csv(csv_out)
+    assert len(df) == 4
+    assert "net_pnl_cents" in df.columns
