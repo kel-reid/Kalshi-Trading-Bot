@@ -71,6 +71,7 @@ def calculate_spread_floor_cents(
     fee_rate: float = DEFAULT_KALSHI_FEE_RATE,
     min_floor_cents: int = DEFAULT_MIN_DYNAMIC_SPREAD_CENTS,
     order_size: int = 1,
+    opposing_order_size: Optional[int] = None,
 ) -> int:
     """
     Calculate the minimum spread in integer cents required to clear round-trip
@@ -78,25 +79,38 @@ def calculate_spread_floor_cents(
         spread_floor = ceil(round_trip_fee + target_edge)
 
     Kalshi rounds transaction fees up to the next integer cent per order execution
-    (`ceil(order_size * per_contract_fee) / order_size`). Passing ``order_size=1``
-    preserves conservative single-contract rounding; passing the live order size
-    reflects actual order-level fee amortization on multi-contract maker quotes.
+    (`ceil(order_size * per_contract_fee) / order_size`), which is non-monotonic
+    in order quantity (sawtooth). Passing ``order_size=1`` preserves the strict
+    global upper bound (single-contract rounding); passing distinct ``order_size``
+    and ``opposing_order_size`` sums each leg's exact rounded fee independently.
     """
     if not isinstance(mid_price_cents, (int, float)) or isinstance(mid_price_cents, bool) or not math.isfinite(mid_price_cents):
         return max(1, min_floor_cents)
 
     edge = target_edge_cents if (isinstance(target_edge_cents, (int, float)) and math.isfinite(target_edge_cents) and target_edge_cents >= 0.0) else DEFAULT_TARGET_EDGE_CENTS
     one_way_fee = calculate_fee_cents(mid_price_cents, fee_rate=fee_rate)
-    safe_qty = (
-        int(order_size)
-        if isinstance(order_size, (int, float)) and not isinstance(order_size, bool) and math.isfinite(order_size) and order_size >= 1
-        else 1
-    )
-    # Account for Kalshi integer cent fee rounding at the order level
-    per_leg_fee = math.ceil(one_way_fee * safe_qty) / safe_qty
-    round_trip_fee = 2.0 * per_leg_fee
 
-    calculated_floor = math.ceil(round_trip_fee + edge)
+    def _per_leg_rounded_fee(qty: object) -> float:
+        safe_qty = (
+            int(qty)
+            if isinstance(qty, (int, float))
+            and not isinstance(qty, bool)
+            and math.isfinite(qty)
+            and qty >= 1
+            else 1
+        )
+        return math.ceil(round(one_way_fee * safe_qty, 9)) / safe_qty
+
+    # Account for Kalshi integer cent fee rounding per leg independently
+    leg_a_fee = _per_leg_rounded_fee(order_size)
+    leg_b_fee = (
+        _per_leg_rounded_fee(opposing_order_size)
+        if opposing_order_size is not None
+        else leg_a_fee
+    )
+    round_trip_fee = leg_a_fee + leg_b_fee
+
+    calculated_floor = math.ceil(round(round_trip_fee + edge, 9))
     return max(min_floor_cents, calculated_floor)
 
 
@@ -199,6 +213,7 @@ def calculate_optimal_spread(
     max_spread_cents: int = DEFAULT_MAX_DYNAMIC_SPREAD_CENTS,
     order_size: int = 1,
     markout_padding_cents: int = 0,
+    opposing_order_size: Optional[int] = None,
 ) -> int:
     """
     Compute optimal dynamic spread (in whole cents) combining the Avellaneda-Stoikov
@@ -221,6 +236,7 @@ def calculate_optimal_spread(
         fee_rate=fee_rate,
         min_floor_cents=min_spread_cents,
         order_size=order_size,
+        opposing_order_size=opposing_order_size,
     )
 
     safe_gamma = gamma if (isinstance(gamma, (int, float)) and math.isfinite(gamma) and gamma > 0.0) else 1.2

@@ -2368,32 +2368,31 @@ class AvellanedaStoikovBot:
             if best_ask and len(best_ask) > 1 and isinstance(best_ask[1], (int, float)):
                 book_depth += int(best_ask[1])
 
-            # Compute conservative effective order size AFTER position-cap / exit sizing
-            # so order-level fee rounding never under-prices the fee floor for capped legs.
+            # Compute conservative per-leg order sizes for fee rounding.
+            # Because ceil(q * fee) / q is non-monotonic (sawtooth) and attains its global
+            # upper bound at q = 1, whenever post-cancel headroom or exit sizing can shrink
+            # a submitted leg (e.g. from an in-flight fill during cancellation), use q = 1
+            # on both legs so the fee floor can never be under-priced.
             pre_effective_max_pos = self._get_effective_max_position(taper_factor)
-            cand_bid_sz: Optional[int] = quote_size
-            cand_ask_sz: Optional[int] = quote_size
-            if pre_effective_max_pos is not None:
-                cand_bid_sz = self._apply_position_cap_headroom("bid", quote_size, inventory, pre_effective_max_pos)
-                cand_ask_sz = self._apply_position_cap_headroom("ask", quote_size, inventory, pre_effective_max_pos)
-                if inventory >= pre_effective_max_pos:
-                    cand_ask_sz = self._cap_quote_size_to_inventory(cand_ask_sz or quote_size, inventory)
-                elif inventory <= -pre_effective_max_pos:
-                    cand_bid_sz = self._cap_quote_size_to_inventory(cand_bid_sz or quote_size, inventory)
-            is_exit_sized = bool(
-                (abs(inventory) >= hedge_threshold)
-                or (self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0)
-                or (pause_accumulating_side and inventory != 0)
+            can_shrink_post_cancel = bool(
+                pre_effective_max_pos is not None
+                or abs(inventory) >= hedge_threshold
+                or (self.inventory_taper_enabled and taper_factor < 0.5)
+                or pause_accumulating_side
             )
-            if is_exit_sized:
-                if inventory > 0:
-                    cand_bid_sz = None
-                    cand_ask_sz = self._cap_quote_size_to_inventory(quote_size, inventory)
-                elif inventory < 0:
-                    cand_ask_sz = None
-                    cand_bid_sz = self._cap_quote_size_to_inventory(quote_size, inventory)
-            active_fee_sizes = [sz for sz in (cand_bid_sz, cand_ask_sz) if sz is not None and sz > 0]
-            fee_order_size = min(active_fee_sizes) if active_fee_sizes else 1
+            if can_shrink_post_cancel:
+                fee_bid_size = 1
+                fee_ask_size = 1
+            else:
+                fee_bid_size = (
+                    int(quote_size)
+                    if isinstance(quote_size, (int, float))
+                    and not isinstance(quote_size, bool)
+                    and math.isfinite(quote_size)
+                    and quote_size >= 1
+                    else 1
+                )
+                fee_ask_size = fee_bid_size
 
             effective_spread = calculate_optimal_spread(
                 mid_price_cents=mid_price,
@@ -2404,8 +2403,9 @@ class AvellanedaStoikovBot:
                 fee_rate=self.kalshi_fee_rate,
                 min_spread_cents=self.min_dynamic_spread_cents,
                 max_spread_cents=self.max_dynamic_spread_cents,
-                order_size=fee_order_size,
+                order_size=fee_bid_size,
                 markout_padding_cents=markout_padding,
+                opposing_order_size=fee_ask_size,
             )
             pad_str = f" +Pad={markout_padding}c" if markout_padding > 0 else ""
             spread_log_info = f"Spread={effective_spread}c (Vol={realized_vol:.2f}c{pad_str})"

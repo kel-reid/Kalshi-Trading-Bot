@@ -452,7 +452,7 @@ async def test_markout_gauge_clears_to_nan_after_samples_expire():
 @pytest.mark.asyncio
 async def test_dynamic_spread_fee_floor_uses_post_cap_submitted_quantity():
     """
-    With order_size=10 but max_position_contracts=1 (so both submitted legs are capped to 1 contract),
+    With order_size=10 and max_position_contracts=1 (so both submitted legs are capped to 1 contract),
     the fee floor MUST use 1-contract rounding (4c at 50.5c with 1.5c target edge), not 10-contract (3c).
     """
     now = 1_700_000_000.0
@@ -481,6 +481,168 @@ async def test_dynamic_spread_fee_floor_uses_post_cap_submitted_quantity():
 
     bid, ask = bot._update_quotes.call_args[0]
     assert (ask - bid) >= 4
+
+
+def test_spread_floor_per_leg_rounding_handles_unequal_sawtooth_quantities():
+    """
+    At 50.5c (0.4375c maker fee) with 1.9c target edge:
+    - q=2 rounds to 0.50c/contract (symmetric 2 vs 2 -> ceil(1.0 + 1.9) = 3c)
+    - q=3 rounds to 0.6667c/contract (unequal 2 vs 3 -> ceil(0.5 + 0.6667 + 1.9) = 4c)
+    Per-leg rounding must produce 4c regardless of argument order and forward via calculate_optimal_spread.
+    """
+    floor_2_2 = calculate_spread_floor_cents(
+        50.5,
+        target_edge_cents=1.9,
+        fee_rate=DEFAULT_KALSHI_MAKER_FEE_RATE,
+        min_floor_cents=2,
+        order_size=2,
+        opposing_order_size=2,
+    )
+    assert floor_2_2 == 3
+
+    floor_2_3 = calculate_spread_floor_cents(
+        50.5,
+        target_edge_cents=1.9,
+        fee_rate=DEFAULT_KALSHI_MAKER_FEE_RATE,
+        min_floor_cents=2,
+        order_size=2,
+        opposing_order_size=3,
+    )
+    floor_3_2 = calculate_spread_floor_cents(
+        50.5,
+        target_edge_cents=1.9,
+        fee_rate=DEFAULT_KALSHI_MAKER_FEE_RATE,
+        min_floor_cents=2,
+        order_size=3,
+        opposing_order_size=2,
+    )
+    assert floor_2_3 == 4
+    assert floor_3_2 == 4
+
+    # Invalid opposing_order_size falls back to conservative 1-contract rounding (1.0c + 0.5c + 1.9c -> 4c)
+    assert (
+        calculate_spread_floor_cents(
+            50.5,
+            target_edge_cents=1.9,
+            fee_rate=DEFAULT_KALSHI_MAKER_FEE_RATE,
+            min_floor_cents=2,
+            order_size=2,
+            opposing_order_size=0,
+        )
+        == 4
+    )
+
+    # calculate_optimal_spread forwards opposing_order_size to the fee floor
+    spread_2_3 = calculate_optimal_spread(
+        mid_price_cents=50.5,
+        realized_volatility_cents=0.1,
+        gamma=1.0,
+        book_depth=500,
+        target_edge_cents=1.9,
+        fee_rate=DEFAULT_KALSHI_MAKER_FEE_RATE,
+        min_spread_cents=2,
+        max_spread_cents=15,
+        order_size=2,
+        opposing_order_size=3,
+    )
+    assert spread_2_3 == 4
+
+
+@pytest.mark.asyncio
+async def test_dynamic_spread_guards_unequal_headroom_and_post_cancel_shrink_while_preserving_uncapped_amortization():
+    """
+    1. With position caps active (e.g. max_position_contracts=5, inv=3 -> unequal headroom 2 vs 3,
+       or inv=0 where an in-flight fill during cancel can shrink headroom down to 1), _tick() uses
+       the strict single-contract upper bound (4c at 50.5c with 1.9c edge).
+    2. Without caps or exit-sizing active (max_position_contracts=0, inv=0, order_size=10),
+       post-cancel sizing cannot shrink, so _tick() preserves exact 10-contract amortization (3c).
+    """
+    now = 1_700_000_000.0
+
+    # Case A: Position-capped with unequal headroom (inv=3, max_pos=5, order_size=3 -> bid=2, ask=3)
+    bot_capped = AvellanedaStoikovBot(
+        ticker="KXFEE-UNEQUAL-CAP",
+        gamma=0.1,
+        dynamic_spread_enabled=True,
+        target_edge_cents=1.9,
+        min_dynamic_spread_cents=2,
+        max_dynamic_spread_cents=15,
+        order_size=3,
+        max_position_contracts=5,
+        polymarket_anchor_enabled=False,
+        blackout_enabled=False,
+    )
+    bot_capped.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot_capped.inv_manager.get_position = MagicMock(return_value=3)
+    bot_capped._update_quotes = AsyncMock()
+    bot_capped.ob_manager.get_best_bid = MagicMock(return_value=(50, 500))
+    bot_capped.ob_manager.get_best_ask = MagicMock(return_value=(51, 500))
+    for sec in range(5):
+        bot_capped.volatility_estimator.update(50.5, timestamp=now - (5 - sec))
+
+    with patch("time.time", return_value=now):
+        await bot_capped._tick()
+
+    bid_cap, ask_cap = bot_capped._update_quotes.call_args[0]
+    assert (ask_cap - bid_cap) >= 4
+
+    # Case B: Uncapped flat quoting (order_size=10, target_edge=1.5c -> exact 10-contract floor = 3c)
+    bot_uncapped = AvellanedaStoikovBot(
+        ticker="KXFEE-UNCAPPED",
+        gamma=0.1,
+        dynamic_spread_enabled=True,
+        target_edge_cents=1.5,
+        min_dynamic_spread_cents=2,
+        max_dynamic_spread_cents=15,
+        order_size=10,
+        max_position_contracts=0,
+        polymarket_anchor_enabled=False,
+        blackout_enabled=False,
+    )
+    bot_uncapped.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot_uncapped.inv_manager.get_position = MagicMock(return_value=0)
+    bot_uncapped._update_quotes = AsyncMock()
+    bot_uncapped.ob_manager.get_best_bid = MagicMock(return_value=(50, 500))
+    bot_uncapped.ob_manager.get_best_ask = MagicMock(return_value=(51, 500))
+    for sec in range(5):
+        bot_uncapped.volatility_estimator.update(50.5, timestamp=now - (5 - sec))
+
+    with patch("time.time", return_value=now):
+        await bot_uncapped._tick()
+
+    bid_uncap, ask_uncap = bot_uncapped._update_quotes.call_args[0]
+    assert (ask_uncap - bid_uncap) == 3
+
+    # Case C: Uncapped but in post-fill pause exit mode (inv=2 can shrink to 1 during cancel -> 4c floor)
+    bot_pause_exit = AvellanedaStoikovBot(
+        ticker="KXFEE-PAUSE-EXIT",
+        gamma=0.1,
+        dynamic_spread_enabled=True,
+        target_edge_cents=1.9,
+        min_dynamic_spread_cents=2,
+        max_dynamic_spread_cents=15,
+        order_size=10,
+        max_position_contracts=0,
+        post_fill_pause_seconds=10.0,
+        polymarket_anchor_enabled=False,
+        blackout_enabled=False,
+    )
+    bot_pause_exit.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot_pause_exit.inv_manager.get_position = MagicMock(return_value=2)
+    bot_pause_exit.inv_manager.get_last_fill_time = MagicMock(return_value=now - 1.0)
+    bot_pause_exit._update_quotes = AsyncMock()
+    bot_pause_exit.ob_manager.get_best_bid = MagicMock(return_value=(50, 500))
+    bot_pause_exit.ob_manager.get_best_ask = MagicMock(return_value=(51, 500))
+    for sec in range(5):
+        bot_pause_exit.volatility_estimator.update(50.5, timestamp=now - (5 - sec))
+
+    with patch("time.time", return_value=now):
+        await bot_pause_exit._tick()
+
+    bid_pe, ask_pe = bot_pause_exit._update_quotes.call_args[0]
+    assert bid_pe is None
+    # Reservation price ~ 50.5 - 2*0.1 = 50.3c; with 4c floor -> ask = ceil(50.3 + 2.0) = 53c (vs 52c at 3c floor)
+    assert ask_pe >= 53
 
 
 def test_markout_tracker_rolling_capacity_accommodates_large_min_samples():
