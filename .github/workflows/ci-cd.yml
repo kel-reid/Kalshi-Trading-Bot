@@ -51,11 +51,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pytest pytest-asyncio pytest-cov
-          pip install -e .
+          pip install -e ".[backtest]"
 
       - name: Run logic tests with pytest and generate coverage
         run: |
-          pytest -v --cov=strategy --cov=execution --cov=data --cov=utils --cov-branch --cov-report=xml
+          pytest -v --cov=strategy --cov=execution --cov=data --cov=utils --cov=backtest --cov-branch --cov-report=xml
 
       - name: Upload coverage reports to Codecov
         env:

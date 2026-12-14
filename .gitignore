@@ -50,3 +50,7 @@ htmlcov/
 *.tfvars
 
 .DS_Store
+
+# Recorded market data & local backtest artifacts
+recorded_data/
+*.parquet
