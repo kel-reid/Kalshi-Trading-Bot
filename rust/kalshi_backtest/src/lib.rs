@@ -440,7 +440,7 @@ fn run_replay_py<'py>(
     let events = build_events(
         ts_ms, kind, bid_px, bid_sz, ask_px, ask_sz, trade_px, trade_qty, taker_side,
     )?;
-    let result = py.allow_threads(|| run_replay(&cfg, &events));
+    let result = py.detach(|| run_replay(&cfg, &events));
     replay_result_to_pydict(py, &result)
 }
 
@@ -462,14 +462,14 @@ fn run_parameter_sweep<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let mut parsed_cfgs = Vec::with_capacity(configs.len());
     for item in configs.iter() {
-        let dict = item.downcast::<PyDict>()?;
+        let dict = item.cast::<PyDict>()?;
         parsed_cfgs.push(parse_strategy_config(dict)?);
     }
     let events = build_events(
         ts_ms, kind, bid_px, bid_sz, ask_px, ask_sz, trade_px, trade_qty, taker_side,
     )?;
 
-    let results: Vec<ReplayResult> = py.allow_threads(|| {
+    let results: Vec<ReplayResult> = py.detach(|| {
         parsed_cfgs
             .par_iter()
             .map(|cfg| run_replay(cfg, &events))
