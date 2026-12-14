@@ -59,7 +59,7 @@ jobs:
       - name: Run Rust unit tests and build PyO3 backtest extension
         run: |
           cargo test --manifest-path rust/kalshi_backtest/Cargo.toml
-          maturin develop --release --manifest-path rust/kalshi_backtest/Cargo.toml
+          pip install --no-build-isolation ./rust/kalshi_backtest
 
       - name: Run logic tests with pytest and generate coverage
         run: |
