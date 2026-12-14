@@ -113,10 +113,16 @@ def _normalize_exchange_ts_ms(raw_ts: Any) -> Optional[int]:
     """
     if raw_ts is None or isinstance(raw_ts, bool):
         return None
-    if isinstance(raw_ts, (int, float)):
+    if isinstance(raw_ts, int):
+        if raw_ts <= 0:
+            return None
+        # Unix seconds (~1.7e9) vs milliseconds (~1.7e12) — handle int directly without float conversion
+        if raw_ts < 10_000_000_000:
+            return _bound_int64_ms(raw_ts * 1000)
+        return _bound_int64_ms(raw_ts)
+    if isinstance(raw_ts, float):
         if not math.isfinite(raw_ts) or raw_ts <= 0:
             return None
-        # Unix seconds (~1.7e9) vs milliseconds (~1.7e12)
         if raw_ts < 10_000_000_000:
             return _bound_int64_ms(int(round(raw_ts * 1000.0)))
         try:
@@ -127,6 +133,10 @@ def _normalize_exchange_ts_ms(raw_ts: Any) -> Optional[int]:
         text = raw_ts.strip()
         if not text:
             return None
+        try:
+            return _normalize_exchange_ts_ms(int(text))
+        except ValueError:
+            pass
         try:
             numeric = float(text)
             return _normalize_exchange_ts_ms(numeric)
@@ -411,14 +421,9 @@ class PartitionedStreamWriter:
                 date_rows = grouped[date_str]
                 first_ts_ms = int(date_rows[0].get("ts_ms") or _utc_now_ms())
                 part_dir = self.output_dir / f"date={date_str}" / f"stream={stream}"
-                part_dir.mkdir(parents=True, exist_ok=True)
-
-                self._part_seq[stream] += 1
-                seq = self._part_seq[stream]
-                final_path = part_dir / f"part-{first_ts_ms}-{self._writer_id}-{seq:05d}.{ext}"
-
                 tmp_path: Optional[Path] = None
                 try:
+                    part_dir.mkdir(parents=True, exist_ok=True)
                     with tempfile.NamedTemporaryFile(
                         mode="w" if self.output_format == "jsonl" else "wb",
                         encoding="utf-8" if self.output_format == "jsonl" else None,
@@ -440,14 +445,26 @@ class PartitionedStreamWriter:
                         table = pa.Table.from_pylist(date_rows, schema=self._pa_schemas[stream])
                         pq.write_table(table, tmp_path, compression="snappy")
 
-                    os.replace(tmp_path, final_path)
+                    # Atomic no-clobber publication: os.link fails with FileExistsError if
+                    # final_path already exists, preventing overwrites even on writer_id collision.
+                    while True:
+                        self._part_seq[stream] += 1
+                        seq = self._part_seq[stream]
+                        final_path = part_dir / f"part-{first_ts_ms}-{self._writer_id}-{seq:05d}.{ext}"
+                        try:
+                            os.link(tmp_path, final_path)
+                            break
+                        except FileExistsError:
+                            continue
+                    tmp_path.unlink()
+                    tmp_path = None
                 except Exception:
                     if tmp_path is not None and tmp_path.exists():
                         try:
                             tmp_path.unlink()
                         except OSError:
                             pass
-                    # Preserve only unwritten date groups in the buffer
+                    # Preserve only unwritten date groups in the buffer (including mkdir failures)
                     unwritten_rows: List[Dict[str, Any]] = []
                     for rem_date in remaining_dates[idx:]:
                         unwritten_rows.extend(grouped[rem_date])
@@ -560,7 +577,7 @@ class MarketDataRecorder:
         existing_cb = getattr(feed, "_on_update", None)
         if existing_cb is None:
             feed._on_update = self.handle_polymarket_update
-        elif existing_cb is not self.handle_polymarket_update:
+        elif existing_cb != self.handle_polymarket_update:
             def _chained(token_id: str) -> None:
                 try:
                     existing_cb(token_id)

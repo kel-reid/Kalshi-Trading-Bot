@@ -5,6 +5,7 @@ Unit & invariant tests for Issue #86 Phase 1: Passive Read-Only Market Data Reco
 import ast
 import asyncio
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -428,20 +429,21 @@ async def test_cli_parse_args_and_ticker_resolution():
 
 
 def test_out_of_range_exchange_ts_becomes_none_and_non_finite_count_rejected():
-    # Finding #1: Huge ts exceeding int64 max stores exchange_ts_ms=None while retaining the trade
-    huge_ts_row = parse_kalshi_public_trade(
-        {
-            "market_ticker": "KX-TS",
-            "yes_price_dollars": "0.5000",
-            "count_fp": "2.00",
-            "taker_side": "yes",
-            "ts": 100_000_000_000_000_000_000,
-        },
-        received_ts_ms=1_765_700_000_000,
-    )
-    assert huge_ts_row is not None
-    assert huge_ts_row["exchange_ts_ms"] is None
-    assert huge_ts_row["count"] == pytest.approx(2.0)
+    # Finding #1: Huge ts exceeding int64 max (including > float max 10**309) stores exchange_ts_ms=None
+    for huge_ts in (100_000_000_000_000_000_000, 10**309, "1" + "0" * 309):
+        huge_ts_row = parse_kalshi_public_trade(
+            {
+                "market_ticker": "KX-TS",
+                "yes_price_dollars": "0.5000",
+                "count_fp": "2.00",
+                "taker_side": "yes",
+                "ts": huge_ts,
+            },
+            received_ts_ms=1_765_700_000_000,
+        )
+        assert huge_ts_row is not None
+        assert huge_ts_row["exchange_ts_ms"] is None
+        assert huge_ts_row["count"] == pytest.approx(2.0)
 
     # Finding #2: Non-finite counts ("Infinity", "NaN") must be rejected
     for bad_count in ("Infinity", "-Infinity", "NaN", float("inf"), True):
@@ -479,13 +481,41 @@ def test_writer_splits_utc_midnight_partitions_and_avoids_multi_writer_collision
     dates = sorted(p.parent.parent.name for p in written_a)
     assert dates == ["date=2025-12-14", "date=2025-12-15"]
 
-    # Finding #4: Second writer sharing output_dir with identical first-row ts_ms does NOT overwrite first
+    # Finding #4: Second writer forced to share IDENTICAL _writer_id & first-row ts_ms
+    # must NOT overwrite first file (atomic no-clobber os.link retry advances sequence)
     writer_b = PartitionedStreamWriter(tmp_path, output_format="jsonl", flush_rows=10)
+    writer_b._writer_id = writer_a._writer_id
     writer_b.append("trades", {**base_trade, "ts_ms": ts_before_midnight, "trade_id": "writer-b"})
     written_b = writer_b.flush_stream("trades")
     assert len(written_b) == 1
     assert written_b[0] != written_a[0]
     assert written_a[0].exists() and written_b[0].exists()
+    assert json.loads(written_a[0].read_text(encoding="utf-8").strip())["trade_id"] == "before"
+    assert json.loads(written_b[0].read_text(encoding="utf-8").strip())["trade_id"] == "writer-b"
+
+    # Follow-up #3: Multi-date flush where date 1 succeeds and date 2 fails at mkdir()
+    # must strip date 1 from the buffer so retry only writes date 2 (no duplicate date 1 rows)
+    partial_dir = tmp_path / "partial_mkdir"
+    blocked_day2 = partial_dir / "date=2025-12-15" / "stream=trades"
+    blocked_day2.parent.mkdir(parents=True, exist_ok=True)
+    blocked_day2.write_text("blocking file on day 2", encoding="utf-8")
+
+    writer_partial = PartitionedStreamWriter(partial_dir, output_format="jsonl", flush_rows=10)
+    writer_partial.append("trades", {**base_trade, "ts_ms": ts_before_midnight, "trade_id": "day1"})
+    writer_partial.append("trades", {**base_trade, "ts_ms": ts_after_midnight, "trade_id": "day2"})
+    with pytest.raises(OSError):
+        writer_partial.flush_stream("trades")
+    # Day 1 is already flushed on disk and removed from buffer; only day 2 remains buffered
+    assert writer_partial.stats.rows_flushed["trades"] == 1
+    assert writer_partial.pending_rows("trades") == 1
+    assert writer_partial._buffers["trades"][0]["trade_id"] == "day2"
+    # Unblock day 2 and retry -> writes only day 2 without duplicating day 1
+    blocked_day2.unlink()
+    retried = writer_partial.flush_stream("trades")
+    assert len(retried) == 1
+    assert "date=2025-12-15" in str(retried[0])
+    assert writer_partial.stats.rows_flushed["trades"] == 2
+    assert len(list((partial_dir / "date=2025-12-14" / "stream=trades").glob("*.jsonl"))) == 1
 
     # Finding #5: Blocked stream=book path does not prevent healthy stream=trades from flushing
     blocked_dir = tmp_path / "isolated"
@@ -634,6 +664,36 @@ async def test_polymarket_setup_uses_target_fields_chains_injected_callback_and_
     assert caller_seen == ["poly-real-tok"]
     assert stats.rows_flushed["polymarket"] == 1
 
+    # Follow-up #4: Newly created PolymarketFeed (polymarket_feed=None) must NOT double-record updates
+    new_feed_dir = tmp_path / "new_feed"
+    new_feed_recorder = MarketDataRecorder(
+        tickers=[ticker],
+        output_dir=new_feed_dir,
+        output_format="jsonl",
+        flush_rows=100,
+        include_polymarket=True,
+        ws_client=_FakeWs(),
+    )
+
+    async def _fake_new_feed_connect(self_feed):
+        self_feed.books["poly-real-tok"] = PolymarketTopOfBook(
+            token_id="poly-real-tok",
+            best_bid_cents=49.0,
+            best_bid_size=10.0,
+            best_ask_cents=51.0,
+            best_ask_size=10.0,
+            updated_at=50.0,
+        )
+        self_feed._bump_generation("poly-real-tok")
+        await asyncio.sleep(5.0)
+
+    with (
+        patch("utils.polymarket_discovery.discover_polymarket_match_async", new=AsyncMock(return_value=real_match)),
+        patch.object(PolymarketFeed, "connect", _fake_new_feed_connect),
+    ):
+        new_feed_stats = await new_feed_recorder.run(duration_seconds=0.1)
+    assert new_feed_stats.rows_flushed["polymarket"] == 1
+
     # Slow discovery (> duration_seconds) must NOT extend capture window and MUST still flush Kalshi trades
     slow_dir = tmp_path / "slow_disc"
 
@@ -674,10 +734,36 @@ async def test_polymarket_setup_uses_target_fields_chains_injected_callback_and_
         include_polymarket=True,
         ws_client=_TradeThenSleepWs(),
     )
+    t0 = time.monotonic()
     with patch("utils.polymarket_discovery.discover_polymarket_match_async", side_effect=_slow_discovery):
         slow_stats = await slow_recorder.run(duration_seconds=0.08)
-
+    elapsed_dur = time.monotonic() - t0
+    assert elapsed_dur < 0.5
     assert slow_stats.rows_flushed["trades"] == 1
+
+    # Follow-up #5: Calling stop() while discovery is pending exits promptly and flushes buffered trades
+    stop_dir = tmp_path / "stop_disc"
+    stop_recorder = MarketDataRecorder(
+        tickers=[ticker],
+        output_dir=stop_dir,
+        output_format="jsonl",
+        flush_rows=100,
+        include_polymarket=True,
+        ws_client=_TradeThenSleepWs(),
+    )
+
+    async def _stop_soon():
+        await asyncio.sleep(0.05)
+        stop_recorder.stop()
+
+    t1 = time.monotonic()
+    with patch("utils.polymarket_discovery.discover_polymarket_match_async", side_effect=_slow_discovery):
+        stopper = asyncio.create_task(_stop_soon())
+        stop_stats = await stop_recorder.run(duration_seconds=None)
+        await stopper
+    elapsed_stop = time.monotonic() - t1
+    assert elapsed_stop < 0.5
+    assert stop_stats.rows_flushed["trades"] == 1
 
 
 @pytest.mark.asyncio
