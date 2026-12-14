@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import logging
 import math
+import os
 import signal
 import sys
 from pathlib import Path
@@ -131,9 +132,10 @@ async def resolve_tickers(args: argparse.Namespace) -> List[str]:
 
     from utils.market_discovery import discover_active_markets_async
 
+    target_pref = (args.target or "").strip() or os.environ.get("TARGET_PREFERENCE", "").strip()
     discovered = await discover_active_markets_async(
         max_markets=max(1, int(args.max_markets)),
-        target_preference=args.target or "",
+        target_preference=target_pref,
     )
     return list(dict.fromkeys(discovered))
 

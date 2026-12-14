@@ -422,6 +422,28 @@ async def test_cli_parse_args_and_ticker_resolution():
     assert resolved == ["KXNBAGAME-1", "KXNBAGAME-2"]
     mock_disc.assert_awaited_once_with(max_markets=2, target_preference="NBA")
 
+    # When --target is omitted, resolve_tickers falls back to TARGET_PREFERENCE env var (or "" if unset)
+    args_env = parse_args(["--max-markets", "3"])
+    with (
+        patch.dict("os.environ", {"TARGET_PREFERENCE": "NFL"}, clear=False),
+        patch(
+            "utils.market_discovery.discover_active_markets_async",
+            new=AsyncMock(return_value=["KXNFLGAME-1"]),
+        ) as mock_env_disc,
+    ):
+        assert await resolve_tickers(args_env) == ["KXNFLGAME-1"]
+    mock_env_disc.assert_awaited_once_with(max_markets=3, target_preference="NFL")
+
+    with (
+        patch.dict("os.environ", {"TARGET_PREFERENCE": ""}, clear=False),
+        patch(
+            "utils.market_discovery.discover_active_markets_async",
+            new=AsyncMock(return_value=["KX-SEASONAL"]),
+        ) as mock_empty_disc,
+    ):
+        assert await resolve_tickers(args_env) == ["KX-SEASONAL"]
+    mock_empty_disc.assert_awaited_once_with(max_markets=3, target_preference="")
+
 
 # ---------------------------------------------------------------------------
 # 6. PR #101 CodeRabbit Review Regression Tests
