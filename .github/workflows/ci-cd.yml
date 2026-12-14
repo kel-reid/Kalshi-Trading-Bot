@@ -47,11 +47,19 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'setup.py'
 
+      - name: Set up Rust toolchain (for backtest PyO3 crate)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install pytest pytest-asyncio pytest-cov
           pip install -e ".[backtest]"
+
+      - name: Run Rust unit tests and build PyO3 backtest extension
+        run: |
+          cargo test --manifest-path rust/kalshi_backtest/Cargo.toml
+          pip install --no-build-isolation ./rust/kalshi_backtest
 
       - name: Run logic tests with pytest and generate coverage
         run: |

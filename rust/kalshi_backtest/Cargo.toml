@@ -1,0 +1,22 @@
+[package]
+name = "kalshi_backtest_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Event-driven Rust (PyO3 + Rayon) replay backtester for Kalshi Trading Bot"
+
+[lib]
+name = "kalshi_backtest_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.25" }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

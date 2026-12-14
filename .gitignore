@@ -54,3 +54,4 @@ htmlcov/
 # Recorded market data & local backtest artifacts
 recorded_data/
 *.parquet
+rust/**/target/

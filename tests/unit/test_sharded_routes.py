@@ -642,6 +642,8 @@ async def test_market_maker_standard_quote_failure_triggers_background_rebalance
             # Background task must be launched for ensure_shard_collateral on first order failure
             # Second failure on the same tick is suppressed by the 60s cooldown
             assert mock_create_task.call_count == 1
+            # Close the captured coroutine since create_task is mocked and will not schedule it
+            mock_create_task.call_args[0][0].close()
 
 
 @pytest.mark.asyncio
