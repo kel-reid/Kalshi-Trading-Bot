@@ -50,8 +50,9 @@ class OrderManager:
         self._ioc_terminal_statuses: Dict[str, Dict[str, Any]] = {}
         # In-flight client_order_ids currently undergoing placement POST requests
         self._pending_client_ids: set[str] = set()
-        # Tickers with ambiguous timed-out order placements awaiting reconciliation confirmation
-        self._ambiguous_tickers: set[str] = set()
+        # Tickers with ambiguous timed-out order placements -> monotonic ambiguity generation
+        self._ambiguous_tickers: Dict[str, int] = {}
+        self._ambiguity_seq: int = 0
         # Recently cancelled/executed order IDs -> monotonic timestamp to avoid Kalshi read-replica 404 loops
         self._recently_cleared_orders: Dict[str, float] = {}
         self._recent_clear_ttl_seconds: float = 5.0
@@ -79,6 +80,16 @@ class OrderManager:
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
         self._http_session.mount("https://", adapter)
         self._http_session.mount("http://", adapter)
+
+    def _mark_ticker_ambiguous(self, ticker: str) -> int:
+        """Records an unresolved ambiguous placement for `ticker` with a fresh monotonic generation."""
+        self._ambiguity_seq = int(getattr(self, "_ambiguity_seq", 0)) + 1
+        ambiguous = getattr(self, "_ambiguous_tickers", None)
+        if not isinstance(ambiguous, dict):
+            ambiguous = {}
+            self._ambiguous_tickers = ambiguous
+        ambiguous[ticker] = self._ambiguity_seq
+        return self._ambiguity_seq
 
     def has_ambiguous_orders(self, ticker: Optional[str] = None) -> bool:
         """Returns True if an ambiguous timed-out order placement has not yet been reconciled."""
@@ -641,8 +652,7 @@ class OrderManager:
                                 f"Verified client_id={client_order_id} is not resting on exchange for {ticker}."
                             )
                     else:
-                        if hasattr(self, "_ambiguous_tickers"):
-                            self._ambiguous_tickers.add(ticker)
+                        self._mark_ticker_ambiguous(ticker)
                         logger.error(
                             f"Could not verify resting orders after ambiguous POST reply for {ticker} "
                             f"(client_id={client_order_id}); gating new quotes until reconciliation succeeds."
@@ -1099,6 +1109,8 @@ class OrderManager:
         Returns the count of orphaned orders cancelled on success, or None on failure.
         """
         try:
+            ambiguous_map = getattr(self, "_ambiguous_tickers", None)
+            ambiguous_snapshot = dict(ambiguous_map) if isinstance(ambiguous_map, dict) else {}
             orders_list = await asyncio.to_thread(self.fetch_resting_orders_sync, ticker=ticker)
             if orders_list is None:
                 return None
@@ -1158,11 +1170,14 @@ class OrderManager:
                     logger.error("Failed to cancel one or more orphaned resting orders during reconciliation.")
                     return None
                 logger.info(f"Reconciliation cancelled {cancelled_count} orphaned resting orders.")
-            if hasattr(self, "_ambiguous_tickers"):
+            if target_client_order_id is None and isinstance(getattr(self, "_ambiguous_tickers", None), dict):
                 if ticker:
-                    self._ambiguous_tickers.discard(ticker)
+                    if ticker in ambiguous_snapshot and self._ambiguous_tickers.get(ticker) == ambiguous_snapshot[ticker]:
+                        self._ambiguous_tickers.pop(ticker, None)
                 else:
-                    self._ambiguous_tickers.clear()
+                    for amb_ticker, amb_gen in ambiguous_snapshot.items():
+                        if self._ambiguous_tickers.get(amb_ticker) == amb_gen:
+                            self._ambiguous_tickers.pop(amb_ticker, None)
             return cancelled_count
         except Exception as e:
             logger.error(f"Error during resting order reconciliation: {e}")

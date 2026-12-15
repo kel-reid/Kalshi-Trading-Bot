@@ -196,7 +196,9 @@ def test_startup_short_position_hydration_converts_no_exposure_to_yes_price():
 # 3. Multi-market pooled stop-loss & non-respawn on global stop-loss
 # ---------------------------------------------------------------------------
 
-def test_global_stop_loss_liquidation_retry_does_not_exit_as_normal_completion():
+def test_global_stop_loss_liquidation_retry_exits_cleanly_when_flat():
+    """A latched auto_rotate=False bot stops cleanly once flat (after retry or already flat)."""
+    # Case A: becomes flat after liquidation retry
     bot = AvellanedaStoikovBot(ticker="KXGAME-1", auto_rotate=False)
     bot.running = True
     bot._market_inactive = True
@@ -217,9 +219,195 @@ def test_global_stop_loss_liquidation_retry_does_not_exit_as_normal_completion()
     asyncio.run(bot._tick())
 
     bot.liquidate_inventory.assert_awaited_once_with("KXGAME-1")
-    # Must NOT set running = False disguised as a normal game completion
-    assert bot.running is True
+    assert bot.running is False
     assert bot._global_stop_loss_triggered is True
+
+    # Case B: already flat before retry
+    bot_flat = AvellanedaStoikovBot(ticker="KXGAME-2", auto_rotate=False)
+    bot_flat.running = True
+    bot_flat._market_inactive = True
+    bot_flat._global_stop_loss_triggered = True
+    bot_flat._last_inactive_retry = 0.0
+    bot_flat.current_bid_id = None
+    bot_flat.current_ask_id = None
+    bot_flat.inv_manager.positions["KXGAME-2"] = 0
+    bot_flat.liquidate_inventory = AsyncMock(return_value=True)
+
+    asyncio.run(bot_flat._tick())
+
+    bot_flat.liquidate_inventory.assert_not_called()
+    assert bot_flat.running is False
+    assert bot_flat._global_stop_loss_triggered is True
+
+
+def test_targeted_reconciliation_preserves_ticker_ambiguity():
+    om = _make_order_manager()
+    om._mark_ticker_ambiguous("KXTEST-TARGET")
+    om.fetch_resting_orders_sync = MagicMock(return_value=[])
+
+    # Targeted reconciliation for a specific ASK must NOT clear ambiguity for the ticker
+    reconciled = asyncio.run(
+        om.reconcile_resting_orders(ticker="KXTEST-TARGET", target_client_order_id="ask-123")
+    )
+    assert reconciled == 0
+    assert om.has_ambiguous_orders("KXTEST-TARGET") is True
+
+    # Full ticker sweep clears ambiguity
+    reconciled_full = asyncio.run(om.reconcile_resting_orders(ticker="KXTEST-TARGET"))
+    assert reconciled_full == 0
+    assert om.has_ambiguous_orders("KXTEST-TARGET") is False
+
+
+def test_reconciliation_preserves_newer_ambiguity_generation():
+    om = _make_order_manager()
+    om._mark_ticker_ambiguous("KXTEST-GEN")
+
+    def fake_fetch_during_race(ticker=None):
+        # Simulate a newer placement timeout occurring while the older scan is in-flight
+        om._mark_ticker_ambiguous("KXTEST-GEN")
+        return []
+
+    om.fetch_resting_orders_sync = fake_fetch_during_race
+
+    # Ticker-specific older scan must NOT clear the newer ambiguity generation
+    assert asyncio.run(om.reconcile_resting_orders(ticker="KXTEST-GEN")) == 0
+    assert om.has_ambiguous_orders("KXTEST-GEN") is True
+
+    # Portfolio-wide older scan must ALSO preserve a newer generation recorded mid-scan
+    assert asyncio.run(om.reconcile_resting_orders(ticker=None)) == 0
+    assert om.has_ambiguous_orders("KXTEST-GEN") is True
+
+    # Subsequent clean scan (no newer ambiguity mid-scan) clears it
+    om.fetch_resting_orders_sync = MagicMock(return_value=[])
+    assert asyncio.run(om.reconcile_resting_orders(ticker=None)) == 0
+    assert om.has_ambiguous_orders("KXTEST-GEN") is False
+
+
+def test_passive_taper_exit_is_gated_by_ambiguity_and_fill_during_reconcile_defers_quote():
+    om = _make_order_manager()
+    om._mark_ticker_ambiguous("KXTEST-PASSIVE")
+
+    bot = AvellanedaStoikovBot(ticker="KXTEST-PASSIVE", auto_rotate=False)
+    bot.om = om
+    bot.inv_manager.positions["KXTEST-PASSIVE"] = 1
+    bot.inventory_taper_enabled = True
+    bot._current_taper_factor = 0.3
+    bot._is_reduce_only = False
+    bot.om.place_order = AsyncMock(return_value="should-not-place")
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(45, 10))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(55, 10))
+
+    # Passive single-sided ASK exit (is_hedge=True, is_reduce_only=False) must still be gated
+    bot._last_order_error_time = time.time()
+    asyncio.run(bot._update_quotes(None, 55))
+    bot.om.place_order.assert_not_called()
+
+    # If a fill arrives while awaiting reconcile_resting_orders(), quote update must defer
+    bot._last_order_error_time = time.time() - 10.0
+
+    async def fake_reconcile_with_fill(**kwargs):
+        bot.inv_manager._fill_count += 1
+        bot.inv_manager.positions["KXTEST-PASSIVE"] = 5
+        return 0
+
+    bot.om.reconcile_resting_orders = AsyncMock(side_effect=fake_reconcile_with_fill)
+    asyncio.run(bot._update_quotes(44, 56))
+    bot.om.reconcile_resting_orders.assert_awaited_once()
+    bot.om.place_order.assert_not_called()
+
+
+def test_main_wakes_immediately_on_global_stop_event_and_preserves_non_slot_pnl():
+    """Global stop event wakes main.py while slot tasks are still running, halting all slots."""
+    import main as main_module
+
+    created_bots = []
+
+    class FakeTracker:
+        def __init__(self, markets_map):
+            self.markets = {k: True for k in markets_map}
+            self._summaries = markets_map
+
+        def get_market_summary(self, ticker):
+            return self._summaries.get(
+                ticker,
+                {"realized_pnl_cents": 0.0, "unrealized_pnl_cents": 0.0, "total_pnl_cents": 0.0, "total_fees_cents": 0.0},
+            )
+
+    class FakeBot:
+        def __init__(self, ticker, **kwargs):
+            self.ticker = ticker
+            self.shard0_reserve_dollars = kwargs.get("shard0_reserve_dollars", 1.0)
+            self._global_stop_loss_triggered = False
+            self._global_stop_event = None
+            self.om = MagicMock()
+            self.om.rate_limiter = MagicMock()
+            self.om.portfolio_rate_limiter = MagicMock()
+            self.om._balance_cache = {}
+            self.om._balance_cache_ttl = 5.0
+            self.om.sync_and_recover_state = AsyncMock()
+            self.inv_manager = MagicMock()
+            if ticker == "KXGAME-A":
+                # Include a closed non-slot market C at -400c on the initial primary tracker
+                self.inv_manager.pnl_tracker = FakeTracker({
+                    "KXGAME-A": {"realized_pnl_cents": 0.0, "unrealized_pnl_cents": 0.0, "total_pnl_cents": 0.0, "total_fees_cents": 0.0},
+                    "KXNONSLOT-C": {"realized_pnl_cents": -400.0, "unrealized_pnl_cents": 0.0, "total_pnl_cents": -400.0, "total_fees_cents": 0.0},
+                })
+            elif ticker == "KXGAME-B":
+                self.inv_manager.pnl_tracker = FakeTracker({
+                    "KXGAME-B": {"realized_pnl_cents": -200.0, "unrealized_pnl_cents": 0.0, "total_pnl_cents": -200.0, "total_fees_cents": 0.0},
+                })
+            else:
+                self.inv_manager.pnl_tracker = FakeTracker({
+                    ticker: {"realized_pnl_cents": 0.0, "unrealized_pnl_cents": 0.0, "total_pnl_cents": 0.0, "total_fees_cents": 0.0},
+                })
+            self.inv_manager.reconcile_dirty_spool = AsyncMock(return_value=True)
+            self.stopped = False
+            self.stop_requested = False
+            self._hold = asyncio.Event()
+            created_bots.append(self)
+
+        async def start(self):
+            if self.ticker == "KXGAME-A":
+                # Complete normally first so primary bot rotates to KXGAME-R1; non-slot C (-400c) must persist
+                return
+            if self.ticker == "KXGAME-R1":
+                # Simulate KXGAME-B losing another 400c (to -600c) after A was replaced
+                bot_b = next(b for b in created_bots if b.ticker == "KXGAME-B")
+                bot_b.inv_manager.pnl_tracker._summaries["KXGAME-B"]["realized_pnl_cents"] = -600.0
+                bot_b.inv_manager.pnl_tracker._summaries["KXGAME-B"]["total_pnl_cents"] = -600.0
+                # Verify pooled PnL still includes non-slot C (-400c) + B (-600c) = -1000c
+                pooled = self.inv_manager._global_pnl_provider()
+                assert pooled["total_pnl_cents"] == pytest.approx(-1000.0)
+                # Latch global stop without exiting the task -> global_stop_event must wake main.py immediately
+                self._global_stop_loss_triggered = True
+                if self._global_stop_event is not None:
+                    self._global_stop_event.set()
+            await self._hold.wait()
+
+        def request_stop(self):
+            self.stop_requested = True
+            self._hold.set()
+
+        async def stop(self):
+            self.stopped = True
+            return True
+
+    with (
+        patch("config.MAX_CONCURRENT_MARKETS", 2),
+        patch("config.MAX_SESSION_LOSS_CENTS", 900),
+        patch("main.AvellanedaStoikovBot", side_effect=FakeBot),
+        patch("main.KillSwitch", return_value=MagicMock(trigger=AsyncMock(), trigger_synchronous=MagicMock())),
+        patch("main._rebalance_shards_on_startup", new=AsyncMock()),
+        patch("main._reconcile_all_existing_spools", new=AsyncMock()),
+        patch("utils.market_discovery.discover_active_markets_async", new=AsyncMock(return_value=["KXGAME-A", "KXGAME-B"])),
+        patch("utils.market_discovery.discover_active_market_async", new=AsyncMock(return_value="KXGAME-R1")),
+        patch("utils.market_discovery.get_market_exchange_index", return_value=3),
+    ):
+        asyncio.run(main_module.main())
+
+    assert [b.ticker for b in created_bots] == ["KXGAME-A", "KXGAME-B", "KXGAME-R1"]
+    assert all(b.stopped for b in created_bots)
+    assert all(b.stop_requested for b in created_bots)
 
 
 def test_pooled_unrealized_losses_across_four_bots_trip_global_stop_loss():
