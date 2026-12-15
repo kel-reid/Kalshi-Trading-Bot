@@ -656,7 +656,8 @@ class TestV2PayloadSchema:
             result = await order_manager.cancel_order("c-lag")
 
         assert result is True
-        mock_sleep.assert_awaited_once_with(0.35)
+        assert mock_sleep.await_count == 2
+        assert [c.args[0] for c in mock_sleep.await_args_list] == [0.15, 0.20]
         assert order_manager.get_order_status.await_count == 2
         assert "c-lag" not in order_manager.active_orders
         assert order_manager._is_recently_cleared(client_order_id="c-lag", kalshi_order_id="k-lag") is True

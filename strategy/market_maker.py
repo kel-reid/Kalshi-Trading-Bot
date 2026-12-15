@@ -213,6 +213,7 @@ class AvellanedaStoikovBot:
         polymarket_shield_buffer_cents: Optional[float] = None,
         skip_startup_recovery: bool = False,
         fill_spool_path: Optional[str] = None,
+        max_quote_position_ratio: float = 0.0,
     ):
         self.ticker = ticker
         self.gamma = gamma if gamma is not None else RISK_GAMMA
@@ -225,6 +226,7 @@ class AvellanedaStoikovBot:
             if max_position_contracts is not None
             else MAX_POSITION_CONTRACTS
         )
+        self.max_quote_position_ratio = min(1.0, max(0.0, float(max_quote_position_ratio)))
         self.target_preference = target_preference if target_preference is not None else ticker
         self.auto_rotate = auto_rotate
         self.starvation_timeout = starvation_timeout
@@ -2583,6 +2585,14 @@ class AvellanedaStoikovBot:
         effective_max_position = self._get_effective_max_position(taper_factor)
         self._current_effective_max_position = effective_max_position
         if effective_max_position is not None:
+            # Optional per-quote position ratio cap: prevents a single fill from instantly saturating max_pos
+            ratio = float(getattr(self, "max_quote_position_ratio", 0.0) or 0.0)
+            if ratio > 0.0 and abs(inventory) < hedge_threshold:
+                per_quote_cap = max(1, math.floor(effective_max_position * ratio))
+                if target_bid_size is not None and target_bid_size > per_quote_cap:
+                    target_bid_size = per_quote_cap
+                if target_ask_size is not None and target_ask_size > per_quote_cap:
+                    target_ask_size = per_quote_cap
             capped_bid = self._apply_position_cap_headroom("bid", target_bid_size, inventory, effective_max_position)
             if capped_bid is None:
                 if optimal_bid is not None:
@@ -2618,11 +2628,18 @@ class AvellanedaStoikovBot:
         self._is_reduce_only = is_reduce_only
         self._current_hedge_threshold = hedge_threshold
         self._pause_accumulating_side = pause_accumulating_side
-        if is_reduce_only or is_late_taper_passive or pause_accumulating_side:
+        if is_reduce_only:
             if inventory > 0:
                 target_ask_size = self._cap_quote_size_to_inventory(quote_size, inventory)
             elif inventory < 0:
                 target_bid_size = self._cap_quote_size_to_inventory(quote_size, inventory)
+        elif is_late_taper_passive or pause_accumulating_side:
+            if inventory > 0:
+                base_ask = target_ask_size if target_ask_size is not None else quote_size
+                target_ask_size = self._cap_quote_size_to_inventory(base_ask, inventory)
+            elif inventory < 0:
+                base_bid = target_bid_size if target_bid_size is not None else quote_size
+                target_bid_size = self._cap_quote_size_to_inventory(base_bid, inventory)
 
         self._current_bid_quote_size = target_bid_size
         self._current_ask_quote_size = target_ask_size

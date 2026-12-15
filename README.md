@@ -15,7 +15,7 @@ An asynchronous market maker for [Kalshi](https://kalshi.com) prediction markets
   - **Price collar:** no quoting when the mid price is below 20¢ or above 80¢.
   - **Session limits:** a $9.00 net loss (`MAX_SESSION_LOSS_CENTS = 900`, pooled across all concurrent markets) triggers global liquidation and halt; $7.50 in fees (`MAX_SESSION_FEES_CENTS = 750`) triggers liquidation and market rotation.
   - **Post-fill pause:** 12 seconds without quoting after a fill, so the order book can settle.
-  - **Pre-settlement exit:** quoting stops and inventory is sold down in slices before expiry (45 minutes default; sport-specific defaults: 15m NBA, 30m MLB, 40m NFL, 45m NCAAF).
+  - **Pre-settlement exit:** quoting stops and inventory is sold down in slices before expiry (45 minutes default; sport-specific defaults: 25m NBA, 30m MLB, 40m NFL, 45m NCAAF).
 - **Market discovery:** picks liquid in-season contracts (college football, NFL, NBA, MLB) that expire within 8 days, after checking the live order book.
 - **Telemetry:** Prometheus metrics (API latency, inventory, P&L) scraped by Grafana Alloy into Grafana Cloud, with webhook alerts.
 
@@ -54,8 +54,8 @@ Set your API credentials first, using `.env.example` as a template. For Docker, 
 | `KALSHI_ENV` | `prod` | `demo` or `prod` exchange. Start with `demo`. |
 | `TARGET_TICKER` | `""` | A ticker, league (`NFL`) or category. Empty means automatic in-season discovery. |
 | `ORDER_DOLLARS` | `3.0` | Dollars allocated per quote; sets the contract size. |
-| `MIN_SPREAD` | `7` | Minimum gap between bid and ask, in cents. |
-| `RISK_GAMMA` | `1.2` | How strongly quotes skew against inventory. |
+| `MIN_SPREAD` | `5` | Minimum gap between bid and ask, in cents. |
+| `RISK_GAMMA` | `0.15` | How strongly quotes skew against inventory. |
 | `MAX_SESSION_LOSS_CENTS` | `900` | Pooled session loss (in cents) that triggers liquidation and global halt. |
 | `MAX_SESSION_FEES_CENTS` | `750` | Per-market session fee cap (in cents) that triggers liquidation and rotation. |
 

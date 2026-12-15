@@ -83,9 +83,9 @@ def _get_int_env(name: str, default: int, allow_zero: bool = False) -> int:
 
 
 # Strategy Tuning Parameters
-# Default: Gamma 1.2 (Risk Aversion), 7 cent minimum spread, $3.00 minimum dynamic order size
-RISK_GAMMA = float(os.getenv("RISK_GAMMA", "1.2"))
-MIN_SPREAD = int(os.getenv("MIN_SPREAD", "7"))
+# Empirically calibrated via multi-game Rust replay sweeps (Issue #86) across live NBA & NFL slates
+RISK_GAMMA = float(os.getenv("RISK_GAMMA", "0.15"))
+MIN_SPREAD = int(os.getenv("MIN_SPREAD", "5"))
 ORDER_SIZE = int(os.getenv("ORDER_SIZE", "1"))
 ORDER_DOLLARS = max(1.0, _get_float_env("ORDER_DOLLARS", 3.0))
 MAX_CONCURRENT_MARKETS = _get_int_env("MAX_CONCURRENT_MARKETS", 1)
@@ -94,6 +94,9 @@ MAX_HEDGE_INVENTORY = _get_int_env("MAX_HEDGE_INVENTORY", 100)
 # Soft passive inventory ceiling (0 disables): halts accumulating-side quotes without
 # forcing taker spread crosses until abs(inventory) reaches MAX_HEDGE_INVENTORY.
 MAX_POSITION_CONTRACTS = _get_int_env("MAX_POSITION_CONTRACTS", 50, allow_zero=True)
+# Maximum fraction of per-market MAX_POSITION_CONTRACTS allowed in a single passive quote (0 disables).
+# Prevents single-fill instant cap saturation (e.g., 0.35 -> max 5 contracts when max_pos=15).
+MAX_QUOTE_POSITION_RATIO = min(1.0, _get_float_env("MAX_QUOTE_POSITION_RATIO", 0.35, allow_zero=True))
 
 # Collateral-Constrained Sizing Ceiling on Low-Price Contracts
 # Prevents excessive contract sizing on low-price contracts (< 35c) where short leg requires heavy NO collateral
@@ -166,7 +169,7 @@ else:
 # Sport-Specific Expiration Cutoff Buffers (Minutes)
 # Real-world sports durations differ widely (NBA: ~2h, MLB: ~2.5h, NFL: ~3.25h, NCAAF: ~3.5-4h).
 # Dedicated buffers prevent premature mid-game shutdowns in fast sports (e.g. NBA 4th quarter).
-EXPIRATION_BUFFER_MINUTES_NBA = _get_int_env("EXPIRATION_BUFFER_MINUTES_NBA", 15, allow_zero=True)
+EXPIRATION_BUFFER_MINUTES_NBA = _get_int_env("EXPIRATION_BUFFER_MINUTES_NBA", 25, allow_zero=True)
 EXPIRATION_BUFFER_MINUTES_MLB = _get_int_env("EXPIRATION_BUFFER_MINUTES_MLB", 30, allow_zero=True)
 EXPIRATION_BUFFER_MINUTES_NFL = _get_int_env("EXPIRATION_BUFFER_MINUTES_NFL", 40, allow_zero=True)
 EXPIRATION_BUFFER_MINUTES_NCAAF = _get_int_env("EXPIRATION_BUFFER_MINUTES_NCAAF", 45, allow_zero=True)
@@ -201,8 +204,8 @@ MAX_EXPIRATION_DAYS = _get_float_env("MAX_EXPIRATION_DAYS", 8.0) # Rolling windo
 # Prevents entering toxic inventory traps during late-game blowouts and extreme collar approaches.
 BLACKOUT_ENABLED = os.getenv("BLACKOUT_ENABLED", "true").lower() in ("true", "1", "yes")
 EXPIRATION_BLACKOUT_SECONDS = _get_int_env("EXPIRATION_BLACKOUT_SECONDS", 1800, allow_zero=True)
-BLACKOUT_DANGER_PRICE_LOW = _get_int_env("BLACKOUT_DANGER_PRICE_LOW", 25, allow_zero=True)
-BLACKOUT_DANGER_PRICE_HIGH = _get_int_env("BLACKOUT_DANGER_PRICE_HIGH", 75, allow_zero=True)
+BLACKOUT_DANGER_PRICE_LOW = _get_int_env("BLACKOUT_DANGER_PRICE_LOW", 30, allow_zero=True)
+BLACKOUT_DANGER_PRICE_HIGH = _get_int_env("BLACKOUT_DANGER_PRICE_HIGH", 70, allow_zero=True)
 
 # Late-Session Dynamic Inventory Tapering Safeguards
 # Progressively steps down order sizes and position limits ahead of expiration blackout,
@@ -234,7 +237,7 @@ MIN_MARKET_DWELL_SECONDS = _get_int_env("MIN_MARKET_DWELL_SECONDS", 1800, allow_
 # Disabled by default; when enabled, defaults to shadow-only logging until SHADOW_MODE=false.
 POLYMARKET_ANCHOR_ENABLED = os.getenv("POLYMARKET_ANCHOR_ENABLED", "false").lower() in ("true", "1", "yes")
 POLYMARKET_ANCHOR_SHADOW_MODE = os.getenv("POLYMARKET_ANCHOR_SHADOW_MODE", "true").lower() in ("true", "1", "yes")
-POLYMARKET_ANCHOR_WEIGHT = min(1.0, _get_float_env("POLYMARKET_ANCHOR_WEIGHT", 0.35, allow_zero=True))
+POLYMARKET_ANCHOR_WEIGHT = min(1.0, _get_float_env("POLYMARKET_ANCHOR_WEIGHT", 0.75, allow_zero=True))
 POLYMARKET_MAX_AGE_SECONDS = _get_float_env("POLYMARKET_MAX_AGE_SECONDS", 3.0)
 POLYMARKET_MAX_SPREAD_CENTS = _get_float_env("POLYMARKET_MAX_SPREAD_CENTS", 6.0)
 POLYMARKET_MAX_DIVERGENCE_CENTS = _get_float_env("POLYMARKET_MAX_DIVERGENCE_CENTS", 15.0, allow_zero=True)
@@ -244,7 +247,7 @@ KALSHI_MICROPRICE_ENABLED = os.getenv("KALSHI_MICROPRICE_ENABLED", "true").lower
 KALSHI_MICROPRICE_MAX_SHIFT_CENTS = _get_float_env("KALSHI_MICROPRICE_MAX_SHIFT_CENTS", 1.5, allow_zero=True)
 POLYMARKET_SHIELD_ENABLED = os.getenv("POLYMARKET_SHIELD_ENABLED", "true").lower() in ("true", "1", "yes")
 POLYMARKET_SHIELD_WIDEN_CENTS = _get_float_env("POLYMARKET_SHIELD_WIDEN_CENTS", 1.5, allow_zero=True)
-POLYMARKET_SHIELD_PULL_CENTS = _get_float_env("POLYMARKET_SHIELD_PULL_CENTS", 3.0, allow_zero=True)
+POLYMARKET_SHIELD_PULL_CENTS = _get_float_env("POLYMARKET_SHIELD_PULL_CENTS", 2.0, allow_zero=True)
 POLYMARKET_SHIELD_BUFFER_CENTS = _get_float_env("POLYMARKET_SHIELD_BUFFER_CENTS", 1.5, allow_zero=True)
 
 # Batch C Adaptive Edge: Real-Time 5s/15s/30s Fill Markout Tracker & Adaptive Spread Padding
