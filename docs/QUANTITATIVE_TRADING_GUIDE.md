@@ -252,9 +252,9 @@ In prediction markets, this manifests as **terminal pin risk**:
 - A market maker with open resting quotes during this jump will be adversely selected and filled at 45¢ immediately before settlement, absorbing a catastrophic loss.
 
 The bot neutralizes this hazard through multi-tiered pre-settlement gating:
-1. **Pre-Settlement Liquidation**: Ceases quoting and liquidates inventory in rate-limited slices before contract expiration (`EXPIRATION_BUFFER_MINUTES = 45` default; sport-specific defaults: 15m NBA, 30m MLB, 40m NFL, 45m NCAAF).
+1. **Pre-Settlement Liquidation**: Ceases quoting and liquidates inventory in rate-limited slices before contract expiration (`EXPIRATION_BUFFER_MINUTES = 45` default; sport-specific defaults: 25m NBA, 30m MLB, 40m NFL, 45m NCAAF).
 2. **Expiration Blackout**: Within `EXPIRATION_BLACKOUT_SECONDS` (1800s) of settlement, quoting halts regardless of midpoint.
-3. **Danger-Zone Price Bands**: Independently of time to close, entry-side quotes are suppressed at the binary price tails below `BLACKOUT_DANGER_PRICE_LOW` (25¢) or above `BLACKOUT_DANGER_PRICE_HIGH` (75¢).
+3. **Danger-Zone Price Bands**: Independently of time to close, entry-side quotes are suppressed at the binary price tails below `BLACKOUT_DANGER_PRICE_LOW` (30¢) or above `BLACKOUT_DANGER_PRICE_HIGH` (70¢).
 
 
 ### 4. Adversarial Safeguards & Real-Time Execution Control Loops

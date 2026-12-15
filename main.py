@@ -182,6 +182,7 @@ async def main():
         DYNAMIC_SPREAD_ENABLED,
         MAX_HEDGE_INVENTORY,
         MAX_POSITION_CONTRACTS,
+        MAX_QUOTE_POSITION_RATIO,
         MAX_SESSION_LOSS_CENTS,
     )
     from utils.market_discovery import (
@@ -282,6 +283,7 @@ async def main():
             order_dollars=ORDER_DOLLARS,
             max_hedge_inventory=MAX_HEDGE_INVENTORY,
             max_position_contracts=MAX_POSITION_CONTRACTS,
+            max_quote_position_ratio=MAX_QUOTE_POSITION_RATIO,
             target_preference=TARGET_TICKER,
             dynamic_spread_enabled=DYNAMIC_SPREAD_ENABLED,
         )
@@ -391,6 +393,7 @@ async def main():
             order_dollars=per_market_order_dollars,
             max_hedge_inventory=per_market_max_hedge,
             max_position_contracts=per_market_max_pos,
+            max_quote_position_ratio=MAX_QUOTE_POSITION_RATIO,
             target_preference=t,
             auto_rotate=False,
             auto_sweep_shard0_enabled=(idx == sweep_coordinator_idx),
@@ -655,6 +658,7 @@ async def main():
                         order_dollars=per_market_order_dollars,
                         max_hedge_inventory=per_market_max_hedge,
                         max_position_contracts=per_market_max_pos,
+                        max_quote_position_ratio=MAX_QUOTE_POSITION_RATIO,
                         target_preference=replacement,
                         auto_rotate=False,
                         auto_sweep_shard0_enabled=(slot_idx == sweep_coordinator_idx),

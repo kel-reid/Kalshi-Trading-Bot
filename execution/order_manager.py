@@ -723,9 +723,25 @@ class OrderManager:
                             or order_status.get("remaining_count_fp")
                             or 0
                         )
-                        # Kalshi's GET /orders/{id} read-replica can lag 200-350ms behind matching engine 404
+                        # Kalshi's Shard 3 DELETE endpoint can transiently return 404 while the order is still resting.
+                        # Attempt one fast direct DELETE retry after 150ms before escalating to paginated reconciliation.
                         if status_str == "resting" or rem_count > 0:
-                            await asyncio.sleep(0.35)
+                            await asyncio.sleep(0.15)
+                            await self.rate_limiter.acquire()
+                            fast_retry_resp = await asyncio.to_thread(
+                                self._delete_request, sign_path, params if params else None
+                            )
+                            if fast_retry_resp is not None and fast_retry_resp.status_code in [200, 204]:
+                                logger.info(
+                                    f"Order Cancelled on fast 404 retry: {client_order_id} "
+                                    f"(kalshi_id: {order_id}, shard: {shard_idx})"
+                                )
+                                self.active_orders.pop(client_order_id, None)
+                                self._mark_order_cleared(client_order_id, order_id)
+                                await asyncio.to_thread(self._update_db_order_status, client_order_id, "cancelled")
+                                return True
+
+                            await asyncio.sleep(0.20)
                             recheck = await self.get_order_status(order_id)
                             if recheck is not None:
                                 order_status = recheck
