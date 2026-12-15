@@ -2628,11 +2628,18 @@ class AvellanedaStoikovBot:
         self._is_reduce_only = is_reduce_only
         self._current_hedge_threshold = hedge_threshold
         self._pause_accumulating_side = pause_accumulating_side
-        if is_reduce_only or is_late_taper_passive or pause_accumulating_side:
+        if is_reduce_only:
             if inventory > 0:
                 target_ask_size = self._cap_quote_size_to_inventory(quote_size, inventory)
             elif inventory < 0:
                 target_bid_size = self._cap_quote_size_to_inventory(quote_size, inventory)
+        elif is_late_taper_passive or pause_accumulating_side:
+            if inventory > 0:
+                base_ask = target_ask_size if target_ask_size is not None else quote_size
+                target_ask_size = self._cap_quote_size_to_inventory(base_ask, inventory)
+            elif inventory < 0:
+                base_bid = target_bid_size if target_bid_size is not None else quote_size
+                target_bid_size = self._cap_quote_size_to_inventory(base_bid, inventory)
 
         self._current_bid_quote_size = target_bid_size
         self._current_ask_quote_size = target_ask_size

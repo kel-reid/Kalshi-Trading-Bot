@@ -4,6 +4,9 @@ and Shard 3 DELETE 404 fast retry.
 """
 
 import asyncio
+import importlib
+import os
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,14 +17,30 @@ from strategy.market_maker import AvellanedaStoikovBot
 
 
 def test_calibrated_nba_and_polymarket_defaults():
-    assert config.RISK_GAMMA == pytest.approx(0.15)
-    assert config.MIN_SPREAD == 5
-    assert config.POLYMARKET_ANCHOR_WEIGHT == pytest.approx(0.75)
-    assert config.POLYMARKET_SHIELD_PULL_CENTS == pytest.approx(2.0)
-    assert config.BLACKOUT_DANGER_PRICE_LOW == 30
-    assert config.BLACKOUT_DANGER_PRICE_HIGH == 70
-    assert config.EXPIRATION_BUFFER_MINUTES_NBA == 25
-    assert config.MAX_QUOTE_POSITION_RATIO == pytest.approx(0.35)
+    override_keys = (
+        "RISK_GAMMA",
+        "MIN_SPREAD",
+        "POLYMARKET_ANCHOR_WEIGHT",
+        "POLYMARKET_SHIELD_PULL_CENTS",
+        "BLACKOUT_DANGER_PRICE_LOW",
+        "BLACKOUT_DANGER_PRICE_HIGH",
+        "EXPIRATION_BUFFER_MINUTES_NBA",
+        "MAX_QUOTE_POSITION_RATIO",
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k not in override_keys}
+    try:
+        with patch.dict(os.environ, clean_env, clear=True), patch("dotenv.load_dotenv"):
+            importlib.reload(config)
+            assert config.RISK_GAMMA == pytest.approx(0.15)
+            assert config.MIN_SPREAD == 5
+            assert config.POLYMARKET_ANCHOR_WEIGHT == pytest.approx(0.75)
+            assert config.POLYMARKET_SHIELD_PULL_CENTS == pytest.approx(2.0)
+            assert config.BLACKOUT_DANGER_PRICE_LOW == 30
+            assert config.BLACKOUT_DANGER_PRICE_HIGH == 70
+            assert config.EXPIRATION_BUFFER_MINUTES_NBA == 25
+            assert config.MAX_QUOTE_POSITION_RATIO == pytest.approx(0.35)
+    finally:
+        importlib.reload(config)
 
 
 @pytest.mark.asyncio
@@ -47,6 +66,44 @@ async def test_max_quote_position_ratio_prevents_single_fill_cap_saturation():
     assert bot._current_quote_size == 10
     assert bot._current_bid_quote_size == 5
     assert bot._current_ask_quote_size == 5
+
+
+@pytest.mark.asyncio
+async def test_max_quote_position_ratio_preserved_on_passive_pause_exit_but_exempt_for_ioc_hedge():
+    """Passive pause exits keep the ratio cap (5, not 8); emergency IOC hedges remain uncapped."""
+    bot = AvellanedaStoikovBot(
+        ticker="KXNBAGAME-PAUSE-CAP",
+        gamma=0.15,
+        min_spread=5,
+        order_dollars=5.0,  # at 50c mid -> 10 contracts
+        max_hedge_inventory=20,
+        max_position_contracts=15,
+        max_quote_position_ratio=0.35,
+        post_fill_pause_seconds=12.0,
+    )
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 50))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(52, 50))
+    bot.inv_manager.get_balance = MagicMock(return_value=10000)
+    bot._update_quotes = AsyncMock()
+
+    # Long 8 during active post-fill pause -> passive ASK exit must remain capped at 5 (not 8)
+    bot.inv_manager.get_position = MagicMock(return_value=8)
+    bot._last_fill_time = time.time()
+    await bot._tick()
+    assert bot._current_ask_quote_size == 5
+
+    # Short -8 during active post-fill pause -> passive BID exit must remain capped at 5 (not 8)
+    bot.inv_manager.get_position = MagicMock(return_value=-8)
+    bot._last_fill_time = time.time()
+    await bot._tick()
+    assert bot._current_bid_quote_size == 5
+
+    # Emergency IOC hedge (inv=20 >= hedge_threshold=20) -> exempt from passive ratio cap
+    bot.inv_manager.get_position = MagicMock(return_value=20)
+    bot._last_fill_time = 0.0
+    await bot._tick()
+    assert bot._is_reduce_only is True
+    assert bot._current_ask_quote_size == 10
 
 
 def _make_om() -> OrderManager:

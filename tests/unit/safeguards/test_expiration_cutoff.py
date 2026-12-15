@@ -203,22 +203,25 @@ class TestExpirationCutoffSafeguard:
                 "close_time": thirty_mins_left,
             }
         }
-        with patch("requests.get", return_value=mock_resp_active):
-            assert check_market_status("KXNBAGAME-26OCT27BKNBOS-BKN") == "active"
-            assert is_market_active("KXNBAGAME-26OCT27BKNBOS-BKN") is True
+        import config
 
-        mock_resp_closed = MagicMock()
-        mock_resp_closed.status_code = 200
-        mock_resp_closed.json.return_value = {
-            "market": {
-                "ticker": "KXNBAGAME-26OCT27BKNBOS-BKN",
-                "status": "active",
-                "close_time": twenty_mins_left,
+        with patch.dict(config.SPORT_EXPIRATION_BUFFERS_MINUTES, {"NBA": 25}):
+            with patch("requests.get", return_value=mock_resp_active):
+                assert check_market_status("KXNBAGAME-26OCT27BKNBOS-BKN") == "active"
+                assert is_market_active("KXNBAGAME-26OCT27BKNBOS-BKN") is True
+
+            mock_resp_closed = MagicMock()
+            mock_resp_closed.status_code = 200
+            mock_resp_closed.json.return_value = {
+                "market": {
+                    "ticker": "KXNBAGAME-26OCT27BKNBOS-BKN",
+                    "status": "active",
+                    "close_time": twenty_mins_left,
+                }
             }
-        }
-        with patch("requests.get", return_value=mock_resp_closed):
-            assert check_market_status("KXNBAGAME-26OCT27BKNBOS-BKN") == "closed"
-            assert is_market_active("KXNBAGAME-26OCT27BKNBOS-BKN") is False
+            with patch("requests.get", return_value=mock_resp_closed):
+                assert check_market_status("KXNBAGAME-26OCT27BKNBOS-BKN") == "closed"
+                assert is_market_active("KXNBAGAME-26OCT27BKNBOS-BKN") is False
 
     def test_nfl_market_marked_closed_at_35_minutes_to_close(self):
         """NFL market with 35 minutes remaining is marked closed under the 40m NFL buffer."""
