@@ -50,6 +50,9 @@ class OrderManager:
         self._ioc_terminal_statuses: Dict[str, Dict[str, Any]] = {}
         # In-flight client_order_ids currently undergoing placement POST requests
         self._pending_client_ids: set[str] = set()
+        # Tickers with ambiguous timed-out order placements -> monotonic ambiguity generation
+        self._ambiguous_tickers: Dict[str, int] = {}
+        self._ambiguity_seq: int = 0
         # Recently cancelled/executed order IDs -> monotonic timestamp to avoid Kalshi read-replica 404 loops
         self._recently_cleared_orders: Dict[str, float] = {}
         self._recent_clear_ttl_seconds: float = 5.0
@@ -77,6 +80,25 @@ class OrderManager:
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
         self._http_session.mount("https://", adapter)
         self._http_session.mount("http://", adapter)
+
+    def _mark_ticker_ambiguous(self, ticker: str) -> int:
+        """Records an unresolved ambiguous placement for `ticker` with a fresh monotonic generation."""
+        self._ambiguity_seq = int(getattr(self, "_ambiguity_seq", 0)) + 1
+        ambiguous = getattr(self, "_ambiguous_tickers", None)
+        if not isinstance(ambiguous, dict):
+            ambiguous = {}
+            self._ambiguous_tickers = ambiguous
+        ambiguous[ticker] = self._ambiguity_seq
+        return self._ambiguity_seq
+
+    def has_ambiguous_orders(self, ticker: Optional[str] = None) -> bool:
+        """Returns True if an ambiguous timed-out order placement has not yet been reconciled."""
+        ambiguous = getattr(self, "_ambiguous_tickers", None)
+        if not ambiguous:
+            return False
+        if ticker is not None:
+            return ticker in ambiguous
+        return bool(ambiguous)
 
     def invalidate_balance_cache(self) -> None:
         """Invalidate the shared /trade-api/v2/portfolio/balance cache and advance its generation."""
@@ -569,6 +591,72 @@ class OrderManager:
                         return None
                     
                 err_text = response.text if response is not None else "No response"
+                is_ambiguous = response is None or getattr(response, "status_code", None) in (502, 503, 504)
+                if is_ambiguous:
+                    logger.warning(
+                        f"Ambiguous order placement response ({err_text}) for {ticker} "
+                        f"(client_id={client_order_id}); verifying resting orders on exchange..."
+                    )
+                    resting_orders = await asyncio.to_thread(self.fetch_resting_orders_sync, ticker=ticker)
+                    if resting_orders is not None:
+                        matched = next(
+                            (o for o in resting_orders if o.get("client_order_id") == client_order_id),
+                            None,
+                        )
+                        if matched is not None:
+                            kalshi_order_id = matched.get("order_id")
+                            confirmed_shard = matched.get("exchange_index")
+                            if confirmed_shard is None:
+                                confirmed_shard = target_shard
+                            order_record = {
+                                "ticker": ticker,
+                                "side": side,
+                                "action": action,
+                                "count": count if isinstance(count, int) else count_decimal,
+                                "price": price,
+                                "kalshi_order_id": kalshi_order_id,
+                                "exchange_index": confirmed_shard,
+                            }
+                            if time_in_force not in ("immediate_or_cancel", "fill_or_kill"):
+                                self.active_orders[client_order_id] = order_record
+                                if confirmed_shard is not None and ticker:
+                                    self._ticker_exchange_indices[ticker] = int(confirmed_shard)
+                                ORDERS_PLACED_TOTAL.labels(ticker=ticker, action=action, side=side).inc()
+                                await asyncio.to_thread(
+                                    self._update_db_order_status,
+                                    client_order_id,
+                                    "resting",
+                                    kalshi_order_id=kalshi_order_id,
+                                    order_details=order_record,
+                                    exchange_index=confirmed_shard,
+                                )
+                                logger.warning(
+                                    f"Recovered resting order after ambiguous POST reply: "
+                                    f"{action} {count} {side} @ {price}c for {ticker} "
+                                    f"(client_id={client_order_id}, kalshi_id={kalshi_order_id})."
+                                )
+                                return client_order_id
+                            elif kalshi_order_id:
+                                logger.warning(
+                                    f"Cancelling unexpected resting IOC/FOK order {kalshi_order_id} "
+                                    f"recovered after ambiguous POST reply for {ticker}."
+                                )
+                                cancel_kwargs = {}
+                                if confirmed_shard is not None:
+                                    cancel_kwargs["exchange_index"] = confirmed_shard
+                                    if ticker:
+                                        cancel_kwargs["ticker"] = ticker
+                                await self._cancel_by_kalshi_id(kalshi_order_id, client_order_id, **cancel_kwargs)
+                        else:
+                            logger.info(
+                                f"Verified client_id={client_order_id} is not resting on exchange for {ticker}."
+                            )
+                    else:
+                        self._mark_ticker_ambiguous(ticker)
+                        logger.error(
+                            f"Could not verify resting orders after ambiguous POST reply for {ticker} "
+                            f"(client_id={client_order_id}); gating new quotes until reconciliation succeeds."
+                        )
                 logger.error(f"Failed to place order: {payload}. Error: {err_text}")
                 ORDER_ERRORS_TOTAL.labels(type="place_api_error").inc()
                 return None
@@ -1021,6 +1109,8 @@ class OrderManager:
         Returns the count of orphaned orders cancelled on success, or None on failure.
         """
         try:
+            ambiguous_map = getattr(self, "_ambiguous_tickers", None)
+            ambiguous_snapshot = dict(ambiguous_map) if isinstance(ambiguous_map, dict) else {}
             orders_list = await asyncio.to_thread(self.fetch_resting_orders_sync, ticker=ticker)
             if orders_list is None:
                 return None
@@ -1080,6 +1170,14 @@ class OrderManager:
                     logger.error("Failed to cancel one or more orphaned resting orders during reconciliation.")
                     return None
                 logger.info(f"Reconciliation cancelled {cancelled_count} orphaned resting orders.")
+            if target_client_order_id is None and isinstance(getattr(self, "_ambiguous_tickers", None), dict):
+                if ticker:
+                    if ticker in ambiguous_snapshot and self._ambiguous_tickers.get(ticker) == ambiguous_snapshot[ticker]:
+                        self._ambiguous_tickers.pop(ticker, None)
+                else:
+                    for amb_ticker, amb_gen in ambiguous_snapshot.items():
+                        if self._ambiguous_tickers.get(amb_ticker) == amb_gen:
+                            self._ambiguous_tickers.pop(amb_ticker, None)
             return cancelled_count
         except Exception as e:
             logger.error(f"Error during resting order reconciliation: {e}")

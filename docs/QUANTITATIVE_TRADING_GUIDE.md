@@ -252,8 +252,9 @@ In prediction markets, this manifests as **terminal pin risk**:
 - A market maker with open resting quotes during this jump will be adversely selected and filled at 45¢ immediately before settlement, absorbing a catastrophic loss.
 
 The bot neutralizes this hazard through multi-tiered pre-settlement gating:
-1. **Pre-Settlement Liquidation**: Ceases quoting and liquidates inventory in rate-limited slices 90 minutes before contract expiration (`EXPIRATION_BUFFER_MINUTES = 90`).
-2. **Expiration Blackout**: When within `EXPIRATION_BLACKOUT_SECONDS` of settlement, quotes are pulled if mid-price enters the dangerous inflection collar $[15¢, 85¢]$ (`BLACKOUT_DANGER_PRICE_LOW` to `HIGH`).
+1. **Pre-Settlement Liquidation**: Ceases quoting and liquidates inventory in rate-limited slices before contract expiration (`EXPIRATION_BUFFER_MINUTES = 45` default; sport-specific defaults: 15m NBA, 30m MLB, 40m NFL, 45m NCAAF).
+2. **Expiration Blackout**: Within `EXPIRATION_BLACKOUT_SECONDS` (1800s) of settlement, quoting halts regardless of midpoint.
+3. **Danger-Zone Price Bands**: Independently of time to close, entry-side quotes are suppressed at the binary price tails below `BLACKOUT_DANGER_PRICE_LOW` (25¢) or above `BLACKOUT_DANGER_PRICE_HIGH` (75¢).
 
 
 ### 4. Adversarial Safeguards & Real-Time Execution Control Loops
@@ -292,7 +293,7 @@ The market maker operates as a hard real-time, deterministic state machine evalu
 ```
 
 #### Price Velocity Circuit Breakers (Fast Market Detection)
-In high-volatility events, informed flow sweeps the order book in milliseconds. If the mid-price moves by $\ge 6¢$ over a rolling 20-second window (`PRICE_VELOCITY_THRESHOLD_CENTS = 6`, `PRICE_VELOCITY_WINDOW_SECONDS = 20`):
+In high-volatility events, informed flow sweeps the order book in milliseconds. If the mid-price moves by $\ge 4¢$ over a rolling 20-second window (`PRICE_VELOCITY_THRESHOLD_CENTS = 4.0`, `PRICE_VELOCITY_WINDOW_SECONDS = 20`):
 - The bot flags a **Fast Market** state.
 - All resting limit quotes are purged immediately from the exchange.
 - The engine enters a 30-second quiet period (`PRICE_VELOCITY_QUIESCE_SECONDS = 30`), allowing book depth to re-aggregate before reposting quotes.
@@ -361,7 +362,7 @@ In market making, the bot captures small edges ($\epsilon = \text{Spread} / 2$) 
 
 $$f^* = \frac{\mathbb{E}[R] - R_f}{\text{Var}(R)} = \frac{\mu}{\sigma^2}$$
 
-Because prediction markets exhibit high kurtosis and parameter estimation uncertainty, full Kelly betting leads to severe drawdowns. The bot operates in a conservative **Fractional Kelly Regime ($f \approx 0.10 \cdot f^*$)**, bounding order sizes via `ORDER_DOLLARS = 1.0` and enforcing strict position limits (`MAX_HEDGE_INVENTORY`).
+Because prediction markets exhibit high kurtosis and parameter estimation uncertainty, full Kelly betting leads to severe drawdowns. The bot operates in a conservative **Fractional Kelly Regime ($f \approx 0.10 \cdot f^*$)**, bounding order sizes via `ORDER_DOLLARS = 3.0` and enforcing strict position limits (`MAX_POSITION_CONTRACTS = 50`, `MAX_HEDGE_INVENTORY = 100`).
 
 #### Shard Sweeping & Collateral Reserve Rebalancing
 Kalshi routes certain market categories across sharded sub-exchange ledgers (e.g., Shard 0 vs. Shard 3). When trading across multiple event slates, capital can become locked in non-primary shards.
@@ -372,8 +373,8 @@ The bot features an automated intra-exchange transfer engine (`AUTO_SWEEP_SHARD0
 
 #### Drawdown Limits & Session Loss Control
 To guarantee survival against structural market regime shifts or mispriced news events:
-- **Session Loss Limit (`MAX_SESSION_LOSS_CENTS = 300`)**: If cumulative session realized plus unrealized losses exceed $\$3.00$, quoting stops immediately. The bot liquidates open inventory and transitions to discovery mode.
-- **Session Fee Cap (`MAX_SESSION_FEES_CENTS = 250`)**: Prevents "churning"—running continuous trades that generate high volume for the exchange while earning negligible net spread.
+- **Session Loss Limit (`MAX_SESSION_LOSS_CENTS = 900`)**: If pooled cumulative session realized plus unrealized losses across all active slots exceed $\$9.00$, quoting stops immediately. All slots liquidate open inventory and halt without rotating.
+- **Session Fee Cap (`MAX_SESSION_FEES_CENTS = 750`)**: Prevents "churning"—running continuous trades that generate high volume for the exchange while earning negligible net spread.
 
 
 ### 7. Summary Checklist for Systems Implementation

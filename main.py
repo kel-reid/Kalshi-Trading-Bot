@@ -182,6 +182,7 @@ async def main():
         DYNAMIC_SPREAD_ENABLED,
         MAX_HEDGE_INVENTORY,
         MAX_POSITION_CONTRACTS,
+        MAX_SESSION_LOSS_CENTS,
     )
     from utils.market_discovery import (
         discover_active_market_async,
@@ -422,11 +423,70 @@ async def main():
     print("Starting Multi-Market Avellaneda-Stoikov Orchestrator... Press Ctrl+C to Kill.")
     killer = KillSwitch(bots[0].om)
 
-    # Share process-wide REST rate limiters and balance cache across all concurrent bots
+    # Share process-wide REST rate limiters, balance cache, and pooled global PnL across all concurrent bots
     shared_rate_limiter = getattr(bots[0].om, "rate_limiter", None)
     shared_portfolio_limiter = getattr(bots[0].om, "portfolio_rate_limiter", None)
     shared_balance_cache = getattr(bots[0].om, "_balance_cache", None)
     shared_balance_cache_ttl = getattr(bots[0].om, "_balance_cache_ttl", 5.0)
+    completed_slot_pnl: dict[str, float] = {
+        "realized_pnl_cents": 0.0,
+        "unrealized_pnl_cents": 0.0,
+        "total_fees_cents": 0.0,
+    }
+    completed_slot_tickers: set[str] = set()
+    non_slot_pnl_by_ticker: dict[str, dict[str, float]] = {}
+    global_stop_event = asyncio.Event()
+
+    def _snapshot_non_slot_pnl(tracker, excluded_tickers: set[str]) -> None:
+        markets_dict = getattr(tracker, "markets", None)
+        if not isinstance(markets_dict, dict):
+            return
+        for m_ticker in list(markets_dict.keys()):
+            if m_ticker in excluded_tickers:
+                continue
+            summary = tracker.get_market_summary(m_ticker)
+            if isinstance(summary, dict):
+                non_slot_pnl_by_ticker[m_ticker] = {
+                    "realized_pnl_cents": float(summary.get("realized_pnl_cents", 0.0) or 0.0),
+                    "unrealized_pnl_cents": float(summary.get("unrealized_pnl_cents", 0.0) or 0.0),
+                    "total_fees_cents": float(summary.get("total_fees_cents", 0.0) or 0.0),
+                }
+
+    def _get_pooled_global_pnl_summary() -> dict[str, float]:
+        realized = completed_slot_pnl["realized_pnl_cents"]
+        unrealized = completed_slot_pnl["unrealized_pnl_cents"]
+        fees = completed_slot_pnl["total_fees_cents"]
+        counted_tickers: set[str] = set(completed_slot_tickers)
+        for active_bot in list(bots):
+            inv = getattr(active_bot, "inv_manager", None)
+            tracker = getattr(inv, "pnl_tracker", None) if inv is not None else None
+            bot_ticker = getattr(active_bot, "ticker", None)
+            if tracker is None or not bot_ticker or bot_ticker in counted_tickers:
+                continue
+            summary = tracker.get_market_summary(bot_ticker)
+            if isinstance(summary, dict):
+                realized += float(summary.get("realized_pnl_cents", 0.0) or 0.0)
+                unrealized += float(summary.get("unrealized_pnl_cents", 0.0) or 0.0)
+                fees += float(summary.get("total_fees_cents", 0.0) or 0.0)
+                counted_tickers.add(bot_ticker)
+        # Refresh and retain non-slot pre-existing account tickers in process-owned state across replacements
+        if bots:
+            primary_tracker = getattr(getattr(bots[0], "inv_manager", None), "pnl_tracker", None)
+            if primary_tracker is not None:
+                _snapshot_non_slot_pnl(primary_tracker, counted_tickers)
+        for m_ticker, cached in non_slot_pnl_by_ticker.items():
+            if m_ticker in counted_tickers:
+                continue
+            realized += cached["realized_pnl_cents"]
+            unrealized += cached["unrealized_pnl_cents"]
+            fees += cached["total_fees_cents"]
+            counted_tickers.add(m_ticker)
+        return {
+            "realized_pnl_cents": realized,
+            "unrealized_pnl_cents": unrealized,
+            "total_pnl_cents": realized + unrealized,
+            "total_fees_cents": fees,
+        }
 
     def _share_orchestrator_resources(bot_instance) -> None:
         if shared_rate_limiter is not None:
@@ -436,6 +496,7 @@ async def main():
         if shared_balance_cache is not None:
             bot_instance.om._balance_cache = shared_balance_cache
             bot_instance.om._balance_cache_ttl = shared_balance_cache_ttl
+        bot_instance._global_stop_event = global_stop_event
         inv = getattr(bot_instance, "inv_manager", None)
         if inv is not None:
             if shared_rate_limiter is not None:
@@ -445,6 +506,7 @@ async def main():
             if shared_balance_cache is not None:
                 inv._balance_cache = shared_balance_cache
                 inv._balance_cache_ttl = shared_balance_cache_ttl
+            inv._global_pnl_provider = _get_pooled_global_pnl_summary
 
     for b in bots:
         _share_orchestrator_resources(b)
@@ -474,7 +536,7 @@ async def main():
                 return
             except asyncio.TimeoutError:
                 pass
-        if shutdown_event.is_set():
+        if shutdown_event.is_set() or global_stop_event.is_set():
             return
         await bot_instance.start()
 
@@ -485,11 +547,12 @@ async def main():
     active_tickers = set(tickers)
     completed_tickers: set[str] = set()
     stop_waiter = asyncio.create_task(shutdown_event.wait())
+    global_stop_waiter = asyncio.create_task(global_stop_event.wait())
     task_exception = None
     try:
         while task_to_slot:
             done, _pending = await asyncio.wait(
-                [*task_to_slot.keys(), stop_waiter],
+                [*task_to_slot.keys(), stop_waiter, global_stop_waiter],
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if stop_waiter in done:
@@ -502,8 +565,19 @@ async def main():
                 await asyncio.gather(*task_to_slot.keys(), return_exceptions=True)
                 task_to_slot.clear()
                 break
+            if global_stop_waiter in done:
+                print("Global stop-loss latch signaled; stopping all concurrent market makers without respawning.")
+                for b in bots:
+                    b.request_stop()
+                for bt in list(task_to_slot.keys()):
+                    bt.cancel()
+                if task_to_slot:
+                    await asyncio.gather(*task_to_slot.keys(), return_exceptions=True)
+                task_to_slot.clear()
+                break
 
             crashed = False
+            global_stop_halted = False
             for bt in done:
                 slot_idx, finished_bot = task_to_slot.pop(bt)
                 exc = bt.exception()
@@ -513,6 +587,7 @@ async def main():
                     crashed = True
                     break
 
+                finished_hit_global_stop = bool(getattr(finished_bot, "_global_stop_loss_triggered", False))
                 # Normal game completion: clean up only this slot without interrupting live bots
                 print(f"Slot {slot_idx} ({finished_bot.ticker}) completed cleanly; checking for replacement market...")
                 finished_bot.request_stop()
@@ -521,12 +596,40 @@ async def main():
                     task_exception = RuntimeError(f"Shutdown failed for completed slot {slot_idx} ({finished_bot.ticker}).")
                     crashed = True
                     break
+                # Preserve finalized slot PnL and any non-slot PnL after stop() completes and before removing bot
+                finished_inv = getattr(finished_bot, "inv_manager", None)
+                finished_tracker = getattr(finished_inv, "pnl_tracker", None) if finished_inv is not None else None
+                if finished_tracker is not None:
+                    _snapshot_non_slot_pnl(finished_tracker, completed_slot_tickers | active_tickers)
+                    if finished_bot.ticker not in completed_slot_tickers:
+                        fin_summary = finished_tracker.get_market_summary(finished_bot.ticker)
+                        if isinstance(fin_summary, dict):
+                            completed_slot_pnl["realized_pnl_cents"] += float(fin_summary.get("realized_pnl_cents", 0.0) or 0.0)
+                            completed_slot_pnl["unrealized_pnl_cents"] += float(fin_summary.get("unrealized_pnl_cents", 0.0) or 0.0)
+                            completed_slot_pnl["total_fees_cents"] += float(fin_summary.get("total_fees_cents", 0.0) or 0.0)
+                            completed_slot_tickers.add(finished_bot.ticker)
+                            non_slot_pnl_by_ticker.pop(finished_bot.ticker, None)
                 if finished_bot in bots:
                     bots.remove(finished_bot)
                 active_tickers.discard(finished_bot.ticker)
                 completed_tickers.add(finished_bot.ticker)
                 if getattr(killer, "om", None) is finished_bot.om and bots:
                     killer = KillSwitch(bots[0].om)
+
+                pooled_pnl = _get_pooled_global_pnl_summary()
+                pooled_stop_breached = (
+                    finished_hit_global_stop
+                    or global_stop_event.is_set()
+                    or any(bool(getattr(b, "_global_stop_loss_triggered", False)) for b in bots)
+                    or float(pooled_pnl.get("total_pnl_cents", 0.0)) <= -float(MAX_SESSION_LOSS_CENTS)
+                )
+                if pooled_stop_breached:
+                    print(
+                        f"Global stop-loss active (pooled PnL={pooled_pnl.get('total_pnl_cents', 0.0):.1f}c, "
+                        f"limit=-{MAX_SESSION_LOSS_CENTS}c); halting all concurrent slots without respawning."
+                    )
+                    global_stop_halted = True
+                    break
 
                 replacement = None
                 try:
@@ -542,10 +645,12 @@ async def main():
                 except Exception as disc_exc:
                     print(f"Warning: replacement discovery failed for slot {slot_idx}: {disc_exc}")
 
-                if replacement and not shutdown_event.is_set():
+                if replacement and not shutdown_event.is_set() and not global_stop_event.is_set():
                     print(f"Slot {slot_idx} rotating independently to replacement market {replacement}.")
                     new_bot = AvellanedaStoikovBot(
                         ticker=replacement,
+                        gamma=RISK_GAMMA,
+                        min_spread=MIN_SPREAD,
                         order_size=per_market_order_size,
                         order_dollars=per_market_order_dollars,
                         max_hedge_inventory=per_market_max_hedge,
@@ -568,6 +673,16 @@ async def main():
                 else:
                     print(f"No replacement market available for slot {slot_idx}; {len(task_to_slot)} bot(s) remain active.")
 
+            if global_stop_halted:
+                for b in bots:
+                    b.request_stop()
+                for bt in list(task_to_slot.keys()):
+                    bt.cancel()
+                if task_to_slot:
+                    await asyncio.gather(*task_to_slot.keys(), return_exceptions=True)
+                task_to_slot.clear()
+                break
+
             if crashed:
                 await killer.trigger()
                 for b in bots:
@@ -584,6 +699,7 @@ async def main():
         task_exception = e
     finally:
         stop_waiter.cancel()
+        global_stop_waiter.cancel()
         all_clean = True
         for b in bots:
             b.request_stop()

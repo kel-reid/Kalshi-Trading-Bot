@@ -574,6 +574,7 @@ class AvellanedaStoikovBot:
         self._current_hedge_threshold: int = 5
         self._current_effective_max_position: Optional[int] = None
         self._global_stop_loss_triggered: bool = False
+        self._global_stop_event: Optional[asyncio.Event] = None
         self._unsettled_cancelled_asks: dict[str, dict[str, Any]] = {}
         self._unsettled_cancelled_bids: dict[str, dict[str, Any]] = {}
         self._pause_exit_settle_seconds: float = 2.0
@@ -1693,7 +1694,16 @@ class AvellanedaStoikovBot:
 
             if now - self._last_inactive_retry >= self._inactive_retry_interval:
                 self._last_inactive_retry = now
-                if not (self._global_stop_loss_triggered and self._is_inventory_flat()):
+                if self._global_stop_loss_triggered and self._is_inventory_flat():
+                    if not self.auto_rotate and not (self.current_bid_id or self.current_ask_id):
+                        logger.info(
+                            f"Global stop-loss latched and {self.ticker} is confirmed flat with auto_rotate=False; "
+                            f"stopping bot cleanly."
+                        )
+                        self.running = False
+                        self._maybe_schedule_pnl_snapshot(now, inventory)
+                        return
+                else:
                     logger.warning(f"Retrying liquidation for inactive market {self.ticker}...")
                     if not await self.liquidate_inventory(self.ticker):
                         hydrated = False
@@ -1711,7 +1721,11 @@ class AvellanedaStoikovBot:
                                 f"⚠️ Inactive market liquidation retry failed for {self.ticker} "
                                 f"(position={self.inv_manager.get_position(self.ticker)})."
                             )
-                    elif not self.auto_rotate and self._is_inventory_flat() and not (self.current_bid_id or self.current_ask_id):
+                    elif (
+                        not self.auto_rotate
+                        and self._is_inventory_flat()
+                        and not (self.current_bid_id or self.current_ask_id)
+                    ):
                         logger.info(
                             f"Inactive market {self.ticker} is confirmed flat on exchange with auto_rotate=False; "
                             f"stopping bot cleanly."
@@ -2048,6 +2062,8 @@ class AvellanedaStoikovBot:
         if session_fees >= self.max_session_fees_cents or session_net_pnl <= -self.max_session_loss_cents or global_stop_loss_hit:
             if global_stop_loss_hit:
                 self._global_stop_loss_triggered = True
+                if getattr(self, "_global_stop_event", None) is not None:
+                    self._global_stop_event.set()
                 reason = "global_stop_loss"
             elif session_fees >= self.max_session_fees_cents:
                 reason = "fee_churn"
@@ -2866,6 +2882,39 @@ class AvellanedaStoikovBot:
         # Place new BID and ASK concurrently to minimize quote-refresh latency
         now = time.time()
         in_error_cooldown = (now - self._last_order_error_time < self._order_error_cooldown) and not is_hedge
+
+        # Gate new passive placements (including passive taper/pause exits) if a timed-out order left ambiguous state;
+        # exempt only actual reduce-only IOC exit execution.
+        is_ioc_exit = bool(is_exit_bid or is_exit_ask)
+        has_ambiguous = getattr(self.om, "has_ambiguous_orders", None)
+        if not is_ioc_exit and callable(has_ambiguous) and has_ambiguous(self.ticker) is True:
+            if now - self._last_order_error_time >= self._order_error_cooldown:
+                logger.warning(
+                    f"Ambiguous timed-out order state for {self.ticker}; running immediate order reconciliation before quoting..."
+                )
+                reconcile_kwargs = {"ticker": self.ticker}
+                if getattr(self, "exchange_index", 0):
+                    reconcile_kwargs["exchange_index"] = self.exchange_index
+                reconciled = await self.om.reconcile_resting_orders(**reconcile_kwargs)
+                self._last_order_error_time = time.time()
+                if reconciled is None:
+                    logger.error(f"Immediate order reconciliation failed for {self.ticker}; keeping quotes paused.")
+                    return
+                if reconciled > 0:
+                    logger.warning(
+                        f"Immediate reconciliation cancelled {reconciled} untracked timed-out order(s) for {self.ticker}."
+                    )
+                post_fill_count, post_pending = self._fill_state_counters()
+                if post_fill_count != pre_verify_fill_count or post_pending > 0:
+                    logger.info(
+                        f"Fill activity detected during order reconciliation on {self.ticker} "
+                        f"(fills: {pre_verify_fill_count}->{post_fill_count}, pending={post_pending}); "
+                        f"deferring quote update to next tick with fresh inventory."
+                    )
+                    return
+                in_error_cooldown = False
+            else:
+                return
 
         def _was_recent_post_only_cross(action: str, before_mono: float) -> bool:
             cross_map = getattr(self.om, "_post_only_cross_ts", None)
