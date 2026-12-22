@@ -2696,6 +2696,8 @@ class AvellanedaStoikovBot:
         is_late_taper_passive = bool(self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0)
         is_reduce_only = (abs(inventory) >= hedge_threshold) or underwater_stop_triggered
         self._is_reduce_only = is_reduce_only
+        self._is_underwater_stop = underwater_stop_triggered
+        self._is_underwater_tighten = underwater_tighten_triggered
         self._current_hedge_threshold = hedge_threshold
         self._pause_accumulating_side = pause_accumulating_side
         if is_reduce_only:
@@ -2839,9 +2841,14 @@ class AvellanedaStoikovBot:
         # In pause-only single-sided mode, avoid cancel-replacing an already-resting exit order
         # when its resting size already fits within open inventory AND it still satisfies any active
         # Polymarket shield price bound (eliminates unnecessary cancel-replace fill races while
-        # still enforcing safety ratchets).
-        is_pause_single_sided = bool(getattr(self, "_pause_accumulating_side", False)) and (
-            (new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None)
+        # still enforcing safety ratchets and underwater stop-loss/tighten exits).
+        is_underwater_override = bool(getattr(self, "_is_underwater_stop", False)) or bool(
+            getattr(self, "_is_underwater_tighten", False)
+        )
+        is_pause_single_sided = (
+            bool(getattr(self, "_pause_accumulating_side", False))
+            and not is_underwater_override
+            and ((new_bid is None and new_ask is not None) or (new_ask is None and new_bid is not None))
         )
         if is_pause_single_sided:
             pre_cancel_inv = self.inv_manager.get_position(self.ticker)
@@ -2961,6 +2968,7 @@ class AvellanedaStoikovBot:
             self.inventory_taper_enabled and getattr(self, "_current_taper_factor", 1.0) < 0.5
         )
         is_pause_exit = bool(getattr(self, "_pause_accumulating_side", False))
+        is_underwater_tighten = bool(getattr(self, "_is_underwater_tighten", False))
 
         is_exit_bid = bool(is_reduce_only and current_inv < 0)
         is_exit_ask = bool(is_reduce_only and current_inv > 0)
@@ -3017,12 +3025,17 @@ class AvellanedaStoikovBot:
                 return
             if new_bid is not None and self.current_bid_id is None:
                 # If entering single-sided hedge or exit-only mode, confirm withdrawal of opposing quote first
-                if (is_reduce_only or is_passive_exit or is_pause_exit) and self.current_ask_id is not None:
+                if (is_reduce_only or is_passive_exit or is_pause_exit or is_underwater_tighten) and self.current_ask_id is not None:
                     logger.warning(
                         f"Aborting hedge BID placement on {self.ticker}: opposing ASK quote {self.current_ask_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_single_sided)) and current_inv >= 0:
+                elif (
+                    is_reduce_only
+                    or is_passive_exit
+                    or is_underwater_tighten
+                    or (is_pause_exit and is_single_sided)
+                ) and current_inv >= 0:
                     logger.info(
                         f"Skipping BID quote placement on {self.ticker}: short position already closed or flipped "
                         f"(current inventory: {current_inv})."
@@ -3036,7 +3049,7 @@ class AvellanedaStoikovBot:
                             target_bid_size = None
                         else:
                             target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, verified_inv)
-                    elif is_exit_bid or is_passive_exit:
+                    elif is_exit_bid or is_passive_exit or is_underwater_tighten:
                         target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, current_inv)
                     else:
                         capped_bid = self._apply_position_cap_headroom(
@@ -3142,12 +3155,17 @@ class AvellanedaStoikovBot:
                 return
             if new_ask is not None and self.current_ask_id is None:
                 # If entering single-sided hedge or exit-only mode, confirm withdrawal of opposing quote first
-                if (is_reduce_only or is_passive_exit or is_pause_exit) and self.current_bid_id is not None:
+                if (is_reduce_only or is_passive_exit or is_pause_exit or is_underwater_tighten) and self.current_bid_id is not None:
                     logger.warning(
                         f"Aborting hedge ASK placement on {self.ticker}: opposing BID quote {self.current_bid_id} "
                         f"withdrawal not yet confirmed."
                     )
-                elif (is_reduce_only or is_passive_exit or (is_pause_exit and is_single_sided)) and current_inv <= 0:
+                elif (
+                    is_reduce_only
+                    or is_passive_exit
+                    or is_underwater_tighten
+                    or (is_pause_exit and is_single_sided)
+                ) and current_inv <= 0:
                     logger.info(
                         f"Skipping ASK quote placement on {self.ticker}: long position already closed or flipped "
                         f"(current inventory: {current_inv})."
@@ -3161,7 +3179,7 @@ class AvellanedaStoikovBot:
                             target_ask_size = None
                         else:
                             target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, verified_inv)
-                    elif is_exit_ask or is_passive_exit:
+                    elif is_exit_ask or is_passive_exit or is_underwater_tighten:
                         target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, current_inv)
                     else:
                         capped_ask = self._apply_position_cap_headroom(
@@ -3931,14 +3949,26 @@ class AvellanedaStoikovBot:
             f"(event in {current_hours:.1f}h, primary={current_in_primary})."
         )
         if not self.auto_rotate and getattr(self, "allow_off_slate_exit", False):
+            pre_fill_count, pre_pending = self._fill_state_counters()
             if not await self._cancel_all_quotes():
                 logger.warning(
                     f"[SLATE ROTATION] Quote cancellation unconfirmed for {self.ticker}; aborting off-slate yield."
                 )
                 return False
-            if not self._is_inventory_flat():
+            positions = await self._verified_ticker_positions(self.ticker)
+            post_fill_count, post_pending = self._fill_state_counters()
+            if (
+                positions is None
+                or any(value != 0 for value in positions.values())
+                or not self._is_inventory_flat()
+                or post_fill_count != pre_fill_count
+                or pre_pending > 0
+                or post_pending > 0
+            ):
                 logger.warning(
-                    f"[SLATE ROTATION] Position became non-flat during cancel on {self.ticker}; aborting off-slate yield."
+                    f"[SLATE ROTATION] Exchange flatness unconfirmed or fill detected on {self.ticker} "
+                    f"(positions={positions}, fills={pre_fill_count}->{post_fill_count}, pending={post_pending}); "
+                    f"aborting off-slate yield."
                 )
                 return False
             logger.info(

@@ -436,7 +436,7 @@ async def main():
         "unrealized_pnl_cents": 0.0,
         "total_fees_cents": 0.0,
     }
-    completed_slot_tickers: set[str] = set()
+    finalized_bot_ids: set[int] = set()
     non_slot_pnl_by_ticker: dict[str, dict[str, float]] = {}
     global_stop_event = asyncio.Event()
 
@@ -459,7 +459,7 @@ async def main():
         realized = completed_slot_pnl["realized_pnl_cents"]
         unrealized = completed_slot_pnl["unrealized_pnl_cents"]
         fees = completed_slot_pnl["total_fees_cents"]
-        counted_tickers: set[str] = set(completed_slot_tickers)
+        counted_tickers: set[str] = set()
         for active_bot in list(bots):
             inv = getattr(active_bot, "inv_manager", None)
             tracker = getattr(inv, "pnl_tracker", None) if inv is not None else None
@@ -607,14 +607,15 @@ async def main():
                 finished_inv = getattr(finished_bot, "inv_manager", None)
                 finished_tracker = getattr(finished_inv, "pnl_tracker", None) if finished_inv is not None else None
                 if finished_tracker is not None:
-                    _snapshot_non_slot_pnl(finished_tracker, completed_slot_tickers | active_tickers)
-                    if finished_bot.ticker not in completed_slot_tickers:
+                    _snapshot_non_slot_pnl(finished_tracker, set(active_tickers) | set(completed_tickers))
+                    bot_key = id(finished_bot)
+                    if bot_key not in finalized_bot_ids:
                         fin_summary = finished_tracker.get_market_summary(finished_bot.ticker)
                         if isinstance(fin_summary, dict):
                             completed_slot_pnl["realized_pnl_cents"] += float(fin_summary.get("realized_pnl_cents", 0.0) or 0.0)
                             completed_slot_pnl["unrealized_pnl_cents"] += float(fin_summary.get("unrealized_pnl_cents", 0.0) or 0.0)
                             completed_slot_pnl["total_fees_cents"] += float(fin_summary.get("total_fees_cents", 0.0) or 0.0)
-                            completed_slot_tickers.add(finished_bot.ticker)
+                            finalized_bot_ids.add(bot_key)
                             non_slot_pnl_by_ticker.pop(finished_bot.ticker, None)
                 yielded_off_slate = bool(getattr(finished_bot, "_yielded_off_slate", False))
                 if finished_bot in bots:
