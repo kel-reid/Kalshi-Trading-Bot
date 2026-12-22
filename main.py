@@ -436,7 +436,8 @@ async def main():
         "unrealized_pnl_cents": 0.0,
         "total_fees_cents": 0.0,
     }
-    completed_slot_tickers: set[str] = set()
+    finalized_visit_ids: set[int] = set()
+    next_visit_id: int = 0
     non_slot_pnl_by_ticker: dict[str, dict[str, float]] = {}
     global_stop_event = asyncio.Event()
 
@@ -459,7 +460,7 @@ async def main():
         realized = completed_slot_pnl["realized_pnl_cents"]
         unrealized = completed_slot_pnl["unrealized_pnl_cents"]
         fees = completed_slot_pnl["total_fees_cents"]
-        counted_tickers: set[str] = set(completed_slot_tickers)
+        counted_tickers: set[str] = set()
         for active_bot in list(bots):
             inv = getattr(active_bot, "inv_manager", None)
             tracker = getattr(inv, "pnl_tracker", None) if inv is not None else None
@@ -492,6 +493,9 @@ async def main():
         }
 
     def _share_orchestrator_resources(bot_instance) -> None:
+        nonlocal next_visit_id
+        next_visit_id += 1
+        bot_instance._orchestrator_visit_id = next_visit_id
         if shared_rate_limiter is not None:
             bot_instance.om.rate_limiter = shared_rate_limiter
         if shared_portfolio_limiter is not None:
@@ -549,6 +553,10 @@ async def main():
     }
     active_tickers = set(tickers)
     completed_tickers: set[str] = set()
+    for b in bots:
+        b.allow_off_slate_exit = True
+        b.slate_preference = TARGET_TICKER
+        b._active_tickers_provider = lambda: set(active_tickers)
     stop_waiter = asyncio.create_task(shutdown_event.wait())
     global_stop_waiter = asyncio.create_task(global_stop_event.wait())
     task_exception = None
@@ -603,19 +611,25 @@ async def main():
                 finished_inv = getattr(finished_bot, "inv_manager", None)
                 finished_tracker = getattr(finished_inv, "pnl_tracker", None) if finished_inv is not None else None
                 if finished_tracker is not None:
-                    _snapshot_non_slot_pnl(finished_tracker, completed_slot_tickers | active_tickers)
-                    if finished_bot.ticker not in completed_slot_tickers:
+                    _snapshot_non_slot_pnl(finished_tracker, set(active_tickers) | set(completed_tickers))
+                    visit_key = getattr(finished_bot, "_orchestrator_visit_id", None)
+                    if visit_key is None:
+                        next_visit_id += 1
+                        visit_key = next_visit_id
+                    if visit_key not in finalized_visit_ids:
                         fin_summary = finished_tracker.get_market_summary(finished_bot.ticker)
                         if isinstance(fin_summary, dict):
                             completed_slot_pnl["realized_pnl_cents"] += float(fin_summary.get("realized_pnl_cents", 0.0) or 0.0)
                             completed_slot_pnl["unrealized_pnl_cents"] += float(fin_summary.get("unrealized_pnl_cents", 0.0) or 0.0)
                             completed_slot_pnl["total_fees_cents"] += float(fin_summary.get("total_fees_cents", 0.0) or 0.0)
-                            completed_slot_tickers.add(finished_bot.ticker)
+                            finalized_visit_ids.add(visit_key)
                             non_slot_pnl_by_ticker.pop(finished_bot.ticker, None)
+                yielded_off_slate = bool(getattr(finished_bot, "_yielded_off_slate", False))
                 if finished_bot in bots:
                     bots.remove(finished_bot)
                 active_tickers.discard(finished_bot.ticker)
-                completed_tickers.add(finished_bot.ticker)
+                if not yielded_off_slate:
+                    completed_tickers.add(finished_bot.ticker)
                 if getattr(killer, "om", None) is finished_bot.om and bots:
                     killer = KillSwitch(bots[0].om)
 
@@ -638,6 +652,8 @@ async def main():
                 try:
                     from utils.market_discovery import discover_active_market_async
                     exclude_with_prefixes = set(active_tickers) | set(completed_tickers)
+                    if yielded_off_slate:
+                        exclude_with_prefixes.add(finished_bot.ticker)
                     for t in list(exclude_with_prefixes):
                         if "-" in t:
                             exclude_with_prefixes.add(t.rsplit("-", 1)[0])
@@ -661,6 +677,9 @@ async def main():
                         max_quote_position_ratio=MAX_QUOTE_POSITION_RATIO,
                         target_preference=replacement,
                         auto_rotate=False,
+                        allow_off_slate_exit=True,
+                        slate_preference=TARGET_TICKER,
+                        active_tickers_provider=lambda: set(active_tickers),
                         auto_sweep_shard0_enabled=(slot_idx == sweep_coordinator_idx),
                         auto_sweep_reverse_enabled=False,
                         shard0_reserve_dollars=effective_shard0_reserve,
