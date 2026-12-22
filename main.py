@@ -436,7 +436,8 @@ async def main():
         "unrealized_pnl_cents": 0.0,
         "total_fees_cents": 0.0,
     }
-    finalized_bot_ids: set[int] = set()
+    finalized_visit_ids: set[int] = set()
+    next_visit_id: int = 0
     non_slot_pnl_by_ticker: dict[str, dict[str, float]] = {}
     global_stop_event = asyncio.Event()
 
@@ -492,6 +493,9 @@ async def main():
         }
 
     def _share_orchestrator_resources(bot_instance) -> None:
+        nonlocal next_visit_id
+        next_visit_id += 1
+        bot_instance._orchestrator_visit_id = next_visit_id
         if shared_rate_limiter is not None:
             bot_instance.om.rate_limiter = shared_rate_limiter
         if shared_portfolio_limiter is not None:
@@ -608,14 +612,17 @@ async def main():
                 finished_tracker = getattr(finished_inv, "pnl_tracker", None) if finished_inv is not None else None
                 if finished_tracker is not None:
                     _snapshot_non_slot_pnl(finished_tracker, set(active_tickers) | set(completed_tickers))
-                    bot_key = id(finished_bot)
-                    if bot_key not in finalized_bot_ids:
+                    visit_key = getattr(finished_bot, "_orchestrator_visit_id", None)
+                    if visit_key is None:
+                        next_visit_id += 1
+                        visit_key = next_visit_id
+                    if visit_key not in finalized_visit_ids:
                         fin_summary = finished_tracker.get_market_summary(finished_bot.ticker)
                         if isinstance(fin_summary, dict):
                             completed_slot_pnl["realized_pnl_cents"] += float(fin_summary.get("realized_pnl_cents", 0.0) or 0.0)
                             completed_slot_pnl["unrealized_pnl_cents"] += float(fin_summary.get("unrealized_pnl_cents", 0.0) or 0.0)
                             completed_slot_pnl["total_fees_cents"] += float(fin_summary.get("total_fees_cents", 0.0) or 0.0)
-                            finalized_bot_ids.add(bot_key)
+                            finalized_visit_ids.add(visit_key)
                             non_slot_pnl_by_ticker.pop(finished_bot.ticker, None)
                 yielded_off_slate = bool(getattr(finished_bot, "_yielded_off_slate", False))
                 if finished_bot in bots:

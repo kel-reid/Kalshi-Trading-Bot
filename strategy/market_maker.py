@@ -2835,6 +2835,21 @@ class AvellanedaStoikovBot:
             ask_tol = ask_advance_tol if new_ask < self.current_ask_price else retreat_tol
             ask_price_changed = (ask_delta > 0 and ask_delta >= ask_tol) or ask_violates_shield
 
+        is_underwater_stop = bool(getattr(self, "_is_underwater_stop", False))
+        is_underwater_tighten = bool(getattr(self, "_is_underwater_tighten", False))
+        if is_underwater_stop:
+            # Force GTC -> reduce-only IOC transition even when price delta is below replacement tolerance
+            if new_bid is not None:
+                bid_price_changed = True
+            if new_ask is not None:
+                ask_price_changed = True
+        elif is_underwater_tighten:
+            # Force required underwater tighten repricing even for 1c moves below replacement/advance tolerance
+            if new_bid is not None and self.current_bid_price is not None and new_bid != self.current_bid_price:
+                bid_price_changed = True
+            if new_ask is not None and self.current_ask_price is not None and new_ask != self.current_ask_price:
+                ask_price_changed = True
+
         bid_needs_update = bid_price_changed or (new_bid is not None and target_bid_size != self.current_bid_size)
         ask_needs_update = ask_price_changed or (new_ask is not None and target_ask_size != self.current_ask_size)
 
@@ -3041,7 +3056,7 @@ class AvellanedaStoikovBot:
                         f"(current inventory: {current_inv})."
                     )
                 else:
-                    if is_pause_exit and is_single_sided and not is_exit_bid:
+                    if (is_pause_exit or is_underwater_tighten) and is_single_sided and not is_exit_bid:
                         verified_inv = await self._verify_pause_exit_inventory(
                             current_inv, "buy", start_fill_count=pre_verify_fill_count
                         )
@@ -3049,7 +3064,7 @@ class AvellanedaStoikovBot:
                             target_bid_size = None
                         else:
                             target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, verified_inv)
-                    elif is_exit_bid or is_passive_exit or is_underwater_tighten:
+                    elif is_exit_bid or is_passive_exit:
                         target_bid_size = self._cap_quote_size_to_inventory(target_bid_size, current_inv)
                     else:
                         capped_bid = self._apply_position_cap_headroom(
@@ -3171,7 +3186,7 @@ class AvellanedaStoikovBot:
                         f"(current inventory: {current_inv})."
                     )
                 else:
-                    if is_pause_exit and is_single_sided and not is_exit_ask:
+                    if (is_pause_exit or is_underwater_tighten) and is_single_sided and not is_exit_ask:
                         verified_inv = await self._verify_pause_exit_inventory(
                             current_inv, "sell", start_fill_count=pre_verify_fill_count
                         )
@@ -3179,7 +3194,7 @@ class AvellanedaStoikovBot:
                             target_ask_size = None
                         else:
                             target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, verified_inv)
-                    elif is_exit_ask or is_passive_exit or is_underwater_tighten:
+                    elif is_exit_ask or is_passive_exit:
                         target_ask_size = self._cap_quote_size_to_inventory(target_ask_size, current_inv)
                     else:
                         capped_ask = self._apply_position_cap_headroom(

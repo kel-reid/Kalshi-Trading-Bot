@@ -241,11 +241,115 @@ async def test_underwater_stop_and_tighten_bypass_pause_retention_and_recap_afte
         return True
 
     bot.om.cancel_order = AsyncMock(side_effect=cancel_with_partial_fill)
+    bot._verify_pause_exit_inventory = AsyncMock(return_value=1)
 
     await bot._update_quotes(None, 46)
 
+    bot._verify_pause_exit_inventory.assert_awaited_once()
     bot.om.place_order.assert_awaited_once()
     assert bot.om.place_order.call_args.kwargs["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_underwater_stop_and_tighten_bypass_replacement_tolerance_on_both_sides():
+    """With tolerance=2c, a 1c stop-loss IOC transition and 1c tighten repricing must still execute on both sides."""
+    bot = AvellanedaStoikovBot(ticker="KXNFLGAME-TOL", auto_rotate=False)
+    bot.quote_replacement_tolerance_cents = 2
+    bot.quote_advance_tolerance_cents = 2
+    bot.om.cancel_order = AsyncMock(return_value=True)
+    bot.om.place_order = AsyncMock(return_value="replaced-order")
+    bot._verify_pause_exit_inventory = AsyncMock(side_effect=lambda inv, action, **kw: abs(inv))
+    bot.ob_manager.get_best_bid = MagicMock(return_value=(48, 20))
+    bot.ob_manager.get_best_ask = MagicMock(return_value=(50, 20))
+
+    # 1. Long stop-loss: resting GTC ask@49c, target IOC ask@48c (delta=1c < tol=2c)
+    bot.inv_manager.positions["KXNFLGAME-TOL"] = 5
+    bot.current_ask_id = "gtc-ask-49"
+    bot.current_ask_price = 49
+    bot.current_ask_size = 5
+    bot._current_ask_quote_size = 5
+    bot._is_reduce_only = True
+    bot._is_underwater_stop = True
+    bot._is_underwater_tighten = False
+    await bot._update_quotes(None, 48)
+    bot.om.cancel_order.assert_awaited_once_with("gtc-ask-49")
+    assert bot.om.place_order.call_args.kwargs["time_in_force"] == "immediate_or_cancel"
+
+    # 2. Short stop-loss: resting GTC bid@49c, target IOC bid@50c (delta=1c < tol=2c)
+    bot.om.cancel_order.reset_mock()
+    bot.om.place_order.reset_mock()
+    bot.inv_manager.positions["KXNFLGAME-TOL"] = -5
+    bot.current_ask_id = None
+    bot.current_bid_id = "gtc-bid-49"
+    bot.current_bid_price = 49
+    bot.current_bid_size = 5
+    bot._current_bid_quote_size = 5
+    await bot._update_quotes(50, None)
+    bot.om.cancel_order.assert_awaited_once_with("gtc-bid-49")
+    assert bot.om.place_order.call_args.kwargs["time_in_force"] == "immediate_or_cancel"
+
+    # 3. Long tighten: resting ask@49c, tighten target ask@48c (delta=1c < tol=2c)
+    bot.om.cancel_order.reset_mock()
+    bot.om.place_order.reset_mock()
+    bot.inv_manager.positions["KXNFLGAME-TOL"] = 5
+    bot.current_bid_id = None
+    bot.current_ask_id = "gtc-ask-tighten"
+    bot.current_ask_price = 49
+    bot.current_ask_size = 5
+    bot._current_ask_quote_size = 5
+    bot._is_reduce_only = False
+    bot._is_underwater_stop = False
+    bot._is_underwater_tighten = True
+    await bot._update_quotes(None, 48)
+    bot.om.cancel_order.assert_awaited_once_with("gtc-ask-tighten")
+    bot.om.place_order.assert_awaited_once()
+
+    # 4. Short tighten: resting bid@49c, tighten target bid@50c (delta=1c < tol=2c)
+    bot.om.cancel_order.reset_mock()
+    bot.om.place_order.reset_mock()
+    bot.inv_manager.positions["KXNFLGAME-TOL"] = -5
+    bot.current_ask_id = None
+    bot.current_bid_id = "gtc-bid-tighten"
+    bot.current_bid_price = 49
+    bot.current_bid_size = 5
+    bot._current_bid_quote_size = 5
+    await bot._update_quotes(50, None)
+    bot.om.cancel_order.assert_awaited_once_with("gtc-bid-tighten")
+    bot.om.place_order.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_underwater_tighten_delayed_fill_blocked_by_unsettled_exposure_on_both_sides():
+    """If a delayed fill leaves unsettled cancelled-order exposure, underwater tighten fails closed on both sides."""
+    for inv, side_args in ((5, (None, 46)), (-5, (52, None))):
+        bot = AvellanedaStoikovBot(ticker="KXNFLGAME-DELAY", auto_rotate=False)
+        bot.om.cancel_order = AsyncMock(return_value=True)
+        bot.om.place_order = AsyncMock(return_value="should-not-place")
+        bot.ob_manager.get_best_bid = MagicMock(return_value=(45, 20))
+        bot.ob_manager.get_best_ask = MagicMock(return_value=(53, 20))
+        bot.inv_manager.positions["KXNFLGAME-DELAY"] = inv
+        bot._is_reduce_only = False
+        bot._is_underwater_stop = False
+        bot._is_underwater_tighten = True
+        bot._pause_accumulating_side = False
+        if inv > 0:
+            bot.current_ask_id = "old-ask"
+            bot.current_ask_price = 49
+            bot.current_ask_size = 5
+            bot._current_ask_quote_size = 5
+        else:
+            bot.current_bid_id = "old-bid"
+            bot.current_bid_price = 49
+            bot.current_bid_size = 5
+            bot._current_bid_quote_size = 5
+
+        # _verify_pause_exit_inventory returns None when unsettled cancelled-order exposure covers inventory
+        bot._verify_pause_exit_inventory = AsyncMock(return_value=None)
+
+        await bot._update_quotes(*side_args)
+
+        bot._verify_pause_exit_inventory.assert_awaited_once()
+        bot.om.place_order.assert_not_called()
 
 
 def test_main_pooled_pnl_counts_reentered_ticker_after_off_slate_yield():
