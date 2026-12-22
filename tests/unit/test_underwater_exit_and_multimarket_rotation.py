@@ -320,11 +320,16 @@ async def test_underwater_stop_and_tighten_bypass_replacement_tolerance_on_both_
 
 @pytest.mark.asyncio
 async def test_underwater_tighten_delayed_fill_blocked_by_unsettled_exposure_on_both_sides():
-    """If a delayed fill leaves unsettled cancelled-order exposure, underwater tighten fails closed on both sides."""
-    for inv, side_args in ((5, (None, 46)), (-5, (52, None))):
+    """Exercises the real _verify_pause_exit_inventory helper when a cancelled exit filled on exchange before WS delivery."""
+    for inv, side_args, side_label in ((5, (None, 46), "ask"), (-5, (52, None), "bid")):
         bot = AvellanedaStoikovBot(ticker="KXNFLGAME-DELAY", auto_rotate=False)
         bot.om.cancel_order = AsyncMock(return_value=True)
         bot.om.place_order = AsyncMock(return_value="should-not-place")
+        bot.om.get_order_status = AsyncMock(
+            return_value={"status": "executed", "fill_count": 5, "remaining_count": 0}
+        )
+        # Simulate stale REST/local position still showing inv while the cancelled order already filled 5 on exchange
+        bot._verified_ticker_positions = AsyncMock(return_value={"KXNFLGAME-DELAY": inv})
         bot.ob_manager.get_best_bid = MagicMock(return_value=(45, 20))
         bot.ob_manager.get_best_ask = MagicMock(return_value=(53, 20))
         bot.inv_manager.positions["KXNFLGAME-DELAY"] = inv
@@ -332,24 +337,47 @@ async def test_underwater_tighten_delayed_fill_blocked_by_unsettled_exposure_on_
         bot._is_underwater_stop = False
         bot._is_underwater_tighten = True
         bot._pause_accumulating_side = False
-        if inv > 0:
-            bot.current_ask_id = "old-ask"
+        if side_label == "ask":
+            bot.current_ask_id = "old-ask-filled"
             bot.current_ask_price = 49
             bot.current_ask_size = 5
             bot._current_ask_quote_size = 5
+            bot.om.active_orders["old-ask-filled"] = {"kalshi_order_id": "k-old-ask", "ticker": "KXNFLGAME-DELAY"}
         else:
-            bot.current_bid_id = "old-bid"
+            bot.current_bid_id = "old-bid-filled"
             bot.current_bid_price = 49
             bot.current_bid_size = 5
             bot._current_bid_quote_size = 5
+            bot.om.active_orders["old-bid-filled"] = {"kalshi_order_id": "k-old-bid", "ticker": "KXNFLGAME-DELAY"}
 
-        # _verify_pause_exit_inventory returns None when unsettled cancelled-order exposure covers inventory
-        bot._verify_pause_exit_inventory = AsyncMock(return_value=None)
+        # Real _verify_pause_exit_inventory runs (no mock): unsettled cancelled exit exposure (5) covers safe inventory (5)
+        await bot._update_quotes(*side_args)
+
+        bot._verified_ticker_positions.assert_awaited_once_with("KXNFLGAME-DELAY")
+        bot.om.place_order.assert_not_called()
+
+        # Partial unsettled cancelled exit exposure (2 of 5): replacement must be capped to remaining 3 on both sides
+        bot._verified_ticker_positions.reset_mock()
+        bot.om.place_order.reset_mock()
+        bot.om.cancel_order.reset_mock()
+        bot._unsettled_cancelled_asks.clear()
+        bot._unsettled_cancelled_bids.clear()
+        if side_label == "ask":
+            bot.current_ask_id = "old-ask-partial"
+            bot.current_ask_price = 49
+            bot.current_ask_size = 2
+            bot._current_ask_quote_size = 5
+        else:
+            bot.current_bid_id = "old-bid-partial"
+            bot.current_bid_price = 49
+            bot.current_bid_size = 2
+            bot._current_bid_quote_size = 5
 
         await bot._update_quotes(*side_args)
 
-        bot._verify_pause_exit_inventory.assert_awaited_once()
-        bot.om.place_order.assert_not_called()
+        bot._verified_ticker_positions.assert_awaited_once_with("KXNFLGAME-DELAY")
+        bot.om.place_order.assert_awaited_once()
+        assert bot.om.place_order.call_args.kwargs["count"] == 3
 
 
 def test_main_pooled_pnl_counts_reentered_ticker_after_off_slate_yield():
