@@ -218,6 +218,13 @@ INVENTORY_TAPER_WINDOW_SECONDS = _get_int_env("INVENTORY_TAPER_WINDOW_SECONDS", 
 MAX_SESSION_FEES_CENTS = _get_int_env("MAX_SESSION_FEES_CENTS", 750)
 MAX_SESSION_LOSS_CENTS = _get_int_env("MAX_SESSION_LOSS_CENTS", 900)
 
+# Per-Position Underwater Exit Guard (Cents per Contract; 0 disables)
+# Protects low-gamma quoting from riding a blowout all the way down to the 20c/80c price collar cliff:
+# - Tighten threshold: halts same-side accumulation and moves passive exit quote to top-of-book.
+# - Stop-loss threshold: crosses spread via reduce-only IOC to cut the losing position cleanly.
+POSITION_TIGHTEN_CENTS_PER_CONTRACT = _get_float_env("POSITION_TIGHTEN_CENTS_PER_CONTRACT", 5.0, allow_zero=True)
+POSITION_STOP_LOSS_CENTS_PER_CONTRACT = _get_float_env("POSITION_STOP_LOSS_CENTS_PER_CONTRACT", 8.0, allow_zero=True)
+
 # Post-Fill Adverse Selection Protection (Seconds)
 # Pause quoting after an execution fill to allow orderbook stabilization during rapid information jumps.
 POST_FILL_PAUSE_SECONDS = _get_float_env("POST_FILL_PAUSE_SECONDS", 12.0, allow_zero=True)
@@ -238,7 +245,7 @@ MIN_MARKET_DWELL_SECONDS = _get_int_env("MIN_MARKET_DWELL_SECONDS", 1800, allow_
 POLYMARKET_ANCHOR_ENABLED = os.getenv("POLYMARKET_ANCHOR_ENABLED", "false").lower() in ("true", "1", "yes")
 POLYMARKET_ANCHOR_SHADOW_MODE = os.getenv("POLYMARKET_ANCHOR_SHADOW_MODE", "true").lower() in ("true", "1", "yes")
 POLYMARKET_ANCHOR_WEIGHT = min(1.0, _get_float_env("POLYMARKET_ANCHOR_WEIGHT", 0.75, allow_zero=True))
-POLYMARKET_MAX_AGE_SECONDS = _get_float_env("POLYMARKET_MAX_AGE_SECONDS", 3.0)
+POLYMARKET_MAX_AGE_SECONDS = _get_float_env("POLYMARKET_MAX_AGE_SECONDS", 10.0)
 POLYMARKET_MAX_SPREAD_CENTS = _get_float_env("POLYMARKET_MAX_SPREAD_CENTS", 6.0)
 POLYMARKET_MAX_DIVERGENCE_CENTS = _get_float_env("POLYMARKET_MAX_DIVERGENCE_CENTS", 15.0, allow_zero=True)
 

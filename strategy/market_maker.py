@@ -66,6 +66,8 @@ from config import (
     MIN_TIME_TO_CLOSE_SECONDS,
     MAX_SESSION_FEES_CENTS,
     MAX_SESSION_LOSS_CENTS,
+    POSITION_TIGHTEN_CENTS_PER_CONTRACT,
+    POSITION_STOP_LOSS_CENTS_PER_CONTRACT,
     POST_FILL_PAUSE_SECONDS,
     PRICE_VELOCITY_THRESHOLD_CENTS,
     PRICE_VELOCITY_WINDOW_SECONDS,
@@ -214,6 +216,11 @@ class AvellanedaStoikovBot:
         skip_startup_recovery: bool = False,
         fill_spool_path: Optional[str] = None,
         max_quote_position_ratio: float = 0.0,
+        position_tighten_cents_per_contract: Optional[float] = None,
+        position_stop_loss_cents_per_contract: Optional[float] = None,
+        allow_off_slate_exit: bool = False,
+        slate_preference: Optional[str] = None,
+        active_tickers_provider: Optional[Any] = None,
     ):
         self.ticker = ticker
         self.gamma = gamma if gamma is not None else RISK_GAMMA
@@ -234,6 +241,20 @@ class AvellanedaStoikovBot:
         self.max_mid_price = max_mid_price if max_mid_price is not None else MAX_MID_PRICE
         self.max_session_fees_cents = max_session_fees_cents if max_session_fees_cents is not None else MAX_SESSION_FEES_CENTS
         self.max_session_loss_cents = max_session_loss_cents if max_session_loss_cents is not None else MAX_SESSION_LOSS_CENTS
+        self.position_tighten_cents_per_contract = (
+            max(0.0, float(position_tighten_cents_per_contract))
+            if position_tighten_cents_per_contract is not None
+            else POSITION_TIGHTEN_CENTS_PER_CONTRACT
+        )
+        self.position_stop_loss_cents_per_contract = (
+            max(0.0, float(position_stop_loss_cents_per_contract))
+            if position_stop_loss_cents_per_contract is not None
+            else POSITION_STOP_LOSS_CENTS_PER_CONTRACT
+        )
+        self.allow_off_slate_exit = bool(allow_off_slate_exit)
+        self.slate_preference = slate_preference if slate_preference is not None else self.target_preference
+        self._active_tickers_provider = active_tickers_provider
+        self._yielded_off_slate: bool = False
         self.post_fill_pause_seconds = (
             max(0.0, float(post_fill_pause_seconds))
             if post_fill_pause_seconds is not None
@@ -1817,7 +1838,7 @@ class AvellanedaStoikovBot:
         if now - self._last_slate_check >= self._slate_check_interval:
             self._last_slate_check = now
             if (
-                self.auto_rotate
+                (self.auto_rotate or self.allow_off_slate_exit)
                 and not self._global_stop_loss_triggered
                 and not self._market_inactive
                 and self._is_inventory_flat()
@@ -2499,6 +2520,55 @@ class AvellanedaStoikovBot:
             if best_ask:
                 optimal_bid = max(1, min(best_ask[0], 98)) # Match the best ask to fill immediately
 
+        # Per-Position Underwater Exit Guard:
+        # Prevents low-gamma quoting from holding a losing lot all the way into the 20c/80c collar cliff.
+        underwater_stop_triggered = False
+        underwater_tighten_triggered = False
+        if inventory != 0 and abs(inventory) < hedge_threshold:
+            pos_unrealized = self.inv_manager.get_unrealized_pnl(self.ticker)
+            if isinstance(pos_unrealized, (int, float)) and math.isfinite(pos_unrealized):
+                unrealized_per_contract = pos_unrealized / abs(inventory)
+                stop_thresh = float(getattr(self, "position_stop_loss_cents_per_contract", 0.0) or 0.0)
+                tighten_thresh = float(getattr(self, "position_tighten_cents_per_contract", 0.0) or 0.0)
+                if stop_thresh > 0.0 and unrealized_per_contract <= -stop_thresh:
+                    underwater_stop_triggered = True
+                    logger.warning(
+                        f"[POSITION STOP-LOSS] {self.ticker} unrealized {unrealized_per_contract:.2f}c/contract "
+                        f"<= -{stop_thresh:.1f}c (inv={inventory}). Halting accumulation and crossing to exit."
+                    )
+                    try:
+                        SAFEGUARD_EVENTS_TOTAL.labels(safeguard="position_stop_loss", ticker=self.ticker).inc()
+                    except Exception:
+                        pass
+                    if inventory > 0:
+                        optimal_bid = None
+                        if best_bid:
+                            optimal_ask = max(2, min(best_bid[0], 99))
+                    else:
+                        optimal_ask = None
+                        if best_ask:
+                            optimal_bid = max(1, min(best_ask[0], 98))
+                elif tighten_thresh > 0.0 and unrealized_per_contract <= -tighten_thresh:
+                    underwater_tighten_triggered = True
+                    logger.info(
+                        f"[UNDERWATER TIGHTEN] {self.ticker} unrealized {unrealized_per_contract:.2f}c/contract "
+                        f"<= -{tighten_thresh:.1f}c (inv={inventory}). Halting accumulation and tightening passive exit."
+                    )
+                    try:
+                        SAFEGUARD_EVENTS_TOTAL.labels(safeguard="position_underwater_tighten", ticker=self.ticker).inc()
+                    except Exception:
+                        pass
+                    if inventory > 0:
+                        optimal_bid = None
+                        if best_ask and best_bid:
+                            passive_ask = max(best_bid[0] + 1, best_ask[0] - 1)
+                            optimal_ask = max(2, min(passive_ask, 99))
+                    else:
+                        optimal_ask = None
+                        if best_bid and best_ask:
+                            passive_bid = min(best_ask[0] - 1, best_bid[0] + 1)
+                            optimal_bid = max(1, min(passive_bid, 98))
+
         # Danger-Zone Blackout Safeguard (Binary Collar Approach Protection):
         # Suppress BUY YES quotes when mid_price or the resulting bid quote enters the low danger zone,
         # preventing resting bids from getting filled immediately prior to collar liquidation.
@@ -2624,7 +2694,7 @@ class AvellanedaStoikovBot:
         # In late-session taper (< 0.50) or paused exit continuity, unwind passively (GTC maker)
         # while still capping surviving quote size at open inventory so fills cannot flip the position.
         is_late_taper_passive = bool(self.inventory_taper_enabled and taper_factor < 0.5 and inventory != 0)
-        is_reduce_only = abs(inventory) >= hedge_threshold
+        is_reduce_only = (abs(inventory) >= hedge_threshold) or underwater_stop_triggered
         self._is_reduce_only = is_reduce_only
         self._current_hedge_threshold = hedge_threshold
         self._pause_accumulating_side = pause_accumulating_side
@@ -2633,7 +2703,7 @@ class AvellanedaStoikovBot:
                 target_ask_size = self._cap_quote_size_to_inventory(quote_size, inventory)
             elif inventory < 0:
                 target_bid_size = self._cap_quote_size_to_inventory(quote_size, inventory)
-        elif is_late_taper_passive or pause_accumulating_side:
+        elif is_late_taper_passive or pause_accumulating_side or underwater_tighten_triggered:
             if inventory > 0:
                 base_ask = target_ask_size if target_ask_size is not None else quote_size
                 target_ask_size = self._cap_quote_size_to_inventory(base_ask, inventory)
@@ -3747,7 +3817,12 @@ class AvellanedaStoikovBot:
         - Operator-targeted exact markets bypass automatic slate re-evaluation.
         """
         # Check if operator targeted an exact non-sports market or explicit ticker
-        pref = (self.target_preference or "").strip().upper()
+        effective_pref = (
+            self.slate_preference
+            if (getattr(self, "allow_off_slate_exit", False) and not self.auto_rotate)
+            else self.target_preference
+        )
+        pref = (effective_pref or "").strip().upper()
         is_sports_pref = pref in (
             "NFL", "FOOTBALL", "NBA", "BASKETBALL", "MLB", "BASEBALL",
             "CFB", "NCAAF", "COLLEGE FOOTBALL",
@@ -3779,11 +3854,22 @@ class AvellanedaStoikovBot:
 
         # Current market is distant (> 18h) or not in the primary in-season league.
         # Probe market discovery for an active imminent candidate with a bounded timeout
+        exclude_set = set(self._get_rotation_exclude_tickers(exclude_event=False))
+        provider = getattr(self, "_active_tickers_provider", None)
+        if callable(provider):
+            try:
+                sibling_tickers = provider() or set()
+                for st in sibling_tickers:
+                    exclude_set.add(st)
+                    if "-" in st:
+                        exclude_set.add(st.rsplit("-", 1)[0])
+            except Exception:
+                pass
         try:
             replacement = await asyncio.wait_for(
                 discover_active_market_async(
-                    target_preference=self.target_preference,
-                    exclude_tickers=self._get_rotation_exclude_tickers(exclude_event=False),
+                    target_preference=effective_pref,
+                    exclude_tickers=list(exclude_set),
                     min_mid_price=self.min_mid_price,
                     max_mid_price=self.max_mid_price,
                 ),
@@ -3842,8 +3928,25 @@ class AvellanedaStoikovBot:
         logger.info(
             f"[SLATE ROTATION] Scheduled re-evaluation found superior market {replacement} "
             f"(event in {repl_hours:.1f}h, primary={repl_in_primary}) vs current {self.ticker} "
-            f"(event in {current_hours:.1f}h, primary={current_in_primary}). Rotating..."
+            f"(event in {current_hours:.1f}h, primary={current_in_primary})."
         )
+        if not self.auto_rotate and getattr(self, "allow_off_slate_exit", False):
+            if not await self._cancel_all_quotes():
+                logger.warning(
+                    f"[SLATE ROTATION] Quote cancellation unconfirmed for {self.ticker}; aborting off-slate yield."
+                )
+                return False
+            if not self._is_inventory_flat():
+                logger.warning(
+                    f"[SLATE ROTATION] Position became non-flat during cancel on {self.ticker}; aborting off-slate yield."
+                )
+                return False
+            logger.info(
+                f"[SLATE ROTATION] Yielding distant multi-market slot {self.ticker} cleanly so orchestrator can rotate to {replacement}."
+            )
+            self._yielded_off_slate = True
+            self.running = False
+            return True
         return await self.rotate_market(replacement, allow_liquidation=False)
 
     async def stop(self) -> bool:
