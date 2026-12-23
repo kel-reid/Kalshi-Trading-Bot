@@ -348,49 +348,109 @@ def fetch_daily_metrics(
             )
             agg = cur.fetchone() or {}
 
-            # Baseline snapshot: earliest within window
-            cur.execute(
-                """
-                SELECT realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot, timestamp
-                FROM pnl_attribution
-                WHERE ticker = %s AND timestamp >= %s AND timestamp <= %s
-                ORDER BY timestamp ASC
-                LIMIT 1
-                """,
-                (ticker, start_utc, end_utc),
-            )
-            first_snap = cur.fetchone()
-
-            # Latest snapshot of the window
-            cur.execute(
-                """
-                SELECT realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot, timestamp
-                FROM pnl_attribution
-                WHERE ticker = %s AND timestamp >= %s AND timestamp <= %s
-                ORDER BY timestamp DESC
-                LIMIT 1
-                """,
-                (ticker, start_utc, end_utc),
-            )
-            last_snap = cur.fetchone()
-
             snap_count = agg.get("snapshot_count") or 0
             metrics["totals"]["snapshot_count"] += snap_count
 
-            if first_snap and last_snap:
-                realized_delta = float(last_snap["realized_pnl_cents"]) - float(first_snap["realized_pnl_cents"])
-                fees_delta = float(last_snap["total_fees_cents"]) - float(first_snap["total_fees_cents"])
-                unrealized_delta = float(last_snap["unrealized_pnl_cents"]) - float(first_snap["unrealized_pnl_cents"])
-                ending_unrealized = float(last_snap["unrealized_pnl_cents"])
-                ending_inventory = int(last_snap["inventory_at_snapshot"])
-                has_inventory_snapshot = True
-            else:
-                realized_delta = 0.0
-                fees_delta = 0.0
-                unrealized_delta = 0.0
-                ending_unrealized = 0.0
-                ending_inventory = 0
-                has_inventory_snapshot = False
+            starting_inventory = 0
+            starting_unrealized = 0.0
+            snap_realized_delta = 0.0
+            snap_fees_delta = 0.0
+            ending_unrealized = 0.0
+            ending_inventory = 0
+            has_inventory_snapshot = False
+
+            if snap_count > 0:
+                cur.execute(
+                    """
+                    SELECT
+                        rotation_session_id,
+                        realized_pnl_cents,
+                        unrealized_pnl_cents,
+                        total_fees_cents,
+                        inventory_at_snapshot,
+                        timestamp,
+                        rn_asc,
+                        rn_desc
+                    FROM (
+                        SELECT
+                            rotation_session_id,
+                            realized_pnl_cents,
+                            unrealized_pnl_cents,
+                            total_fees_cents,
+                            inventory_at_snapshot,
+                            timestamp,
+                            ROW_NUMBER() OVER (PARTITION BY rotation_session_id ORDER BY timestamp ASC, id ASC) AS rn_asc,
+                            ROW_NUMBER() OVER (PARTITION BY rotation_session_id ORDER BY timestamp DESC, id DESC) AS rn_desc
+                        FROM pnl_attribution
+                        WHERE ticker = %s AND timestamp >= %s AND timestamp <= %s
+                    ) sub
+                    WHERE rn_asc = 1 OR rn_desc = 1
+                    ORDER BY timestamp ASC
+                    """,
+                    (ticker, start_utc, end_utc),
+                )
+                session_rows = cur.fetchall() or []
+                if session_rows:
+                    has_inventory_snapshot = True
+                    sessions: Dict[str, Dict[str, Any]] = {}
+                    for row in session_rows:
+                        sess_id = str(row["rotation_session_id"])
+                        entry = sessions.setdefault(sess_id, {"first": None, "last": None})
+                        if row.get("rn_asc") == 1 or entry["first"] is None:
+                            entry["first"] = row
+                        if row.get("rn_desc") == 1 or entry["last"] is None:
+                            entry["last"] = row
+
+                    earliest_sess_id = min(
+                        sessions.keys(),
+                        key=lambda sid: sessions[sid]["first"]["timestamp"],
+                    )
+                    latest_sess_id = max(
+                        sessions.keys(),
+                        key=lambda sid: sessions[sid]["last"]["timestamp"],
+                    )
+
+                    cur.execute(
+                        """
+                        SELECT rotation_session_id, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot
+                        FROM pnl_attribution
+                        WHERE ticker = %s AND timestamp < %s
+                        ORDER BY timestamp DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (ticker, start_utc),
+                    )
+                    prior_snap = cur.fetchone()
+
+                    if prior_snap is not None:
+                        starting_inventory = int(prior_snap["inventory_at_snapshot"])
+                        starting_unrealized = float(prior_snap["unrealized_pnl_cents"])
+
+                    prior_same_session = (
+                        prior_snap is not None
+                        and str(prior_snap["rotation_session_id"]) == earliest_sess_id
+                    )
+
+                    for sess_id, bounds in sessions.items():
+                        sess_last = bounds["last"]
+                        if sess_id == earliest_sess_id and prior_same_session:
+                            base_real = float(prior_snap["realized_pnl_cents"])
+                            base_fees = float(prior_snap["total_fees_cents"])
+                        else:
+                            # Each new rotation_session_id starts at 0.0 realized PnL and 0.0 fees;
+                            # using 0.0 preserves fills that occurred before the first 60s snapshot.
+                            base_real = 0.0
+                            base_fees = 0.0
+                        snap_realized_delta += float(sess_last["realized_pnl_cents"]) - base_real
+                        snap_fees_delta += float(sess_last["total_fees_cents"]) - base_fees
+
+                    overall_last = sessions[latest_sess_id]["last"]
+                    ending_unrealized = float(overall_last["unrealized_pnl_cents"])
+                    ending_inventory = int(overall_last["inventory_at_snapshot"])
+
+            realized_delta = snap_realized_delta
+            fees_delta = snap_fees_delta
+            unrealized_delta = ending_unrealized - starting_unrealized
 
             # 4. Aggregate quoting velocity & orders per ticker (do not treat 404 cancel races as fills)
             cur.execute(
@@ -497,8 +557,17 @@ def fetch_daily_metrics(
             taker_fills = sum(1 for f in ticker_fills if f.get("is_taker"))
             maker_fees_cents = sum(float(f.get("fee_cents") or 0.0) for f in ticker_fills if not f.get("is_taker"))
             taker_fees_cents = sum(float(f.get("fee_cents") or 0.0) for f in ticker_fills if f.get("is_taker"))
-            if not first_snap and ticker_fills:
+            if ticker_fills:
+                # kalshi_fills is the exchange ground truth for fees paid during the session window.
                 fees_delta = maker_fees_cents + taker_fees_cents
+                # When the ticker starts and ends flat with all session fills matched in FIFO,
+                # realized PnL from kalshi_fills is exact even if a restart/deploy skipped the final snapshot.
+                if (
+                    starting_inventory == 0
+                    and ending_inventory == 0
+                    and ticker_rt.get("open_unmatched_contracts", 0) == 0
+                ):
+                    realized_delta = float(ticker_rt.get("net_gross_realized_cents", 0.0)) - fees_delta
             cancels = ord_agg.get("cancelled_orders") or 0
             total_contracts = ord_agg.get("total_contracts_quoted") or 0
 
@@ -740,18 +809,29 @@ def generate_recommendations(metrics: Dict[str, Any]) -> List[str]:
             "volume during peak late-game liquidity."
         )
 
-    # 3. Fee drag reduction
-    if fees_cents > 0:
+    # 3. Fee drag reduction (require meaningful sample size so single-night variance does not trigger retuning)
+    min_recommendation_fills = 20
+    if fees_cents > 0 and fills_total >= min_recommendation_fills:
+        configured_spread = None
+        if "config" in globals():
+            configured_spread = getattr(config, "MIN_DYNAMIC_SPREAD_CENTS", None)
+            if configured_spread is None:
+                configured_spread = getattr(config, "MIN_SPREAD", None)
+        spread_context = (
+            f"currently configured at {configured_spread}¢"
+            if configured_spread is not None
+            else "configured in MIN_DYNAMIC_SPREAD_CENTS"
+        )
         if (realized_cents > 0 and (fees_cents / realized_cents) > 0.40) or (realized_cents < 0 and fees_cents > abs(realized_cents) * 0.25):
             recommendations.append(
-                "Secondary Consensus: Raise the minimum dynamic spread floor (MIN_DYNAMIC_SPREAD_CENTS) from 2¢ to 6¢. "
-                "This guarantees that all executed half-spreads maintain positive mathematical expectancy after absorbing "
-                f"Kalshi exchange transaction costs, directly resolving the ${fees_cents/100.0:.2f} fee drag that represented "
+                f"Secondary Consensus: Review the minimum dynamic spread floor (MIN_DYNAMIC_SPREAD_CENTS, {spread_context}) "
+                f"and maker-vs-taker execution mix to verify half-spreads absorb Kalshi exchange transaction costs, "
+                f"directly addressing the ${fees_cents/100.0:.2f} fee drag that represented "
                 f"{(fees_cents / abs(realized_cents) * 100):.1f}% of the session drawdown."
                 if realized_cents < 0 else
-                "Secondary Consensus: Raise the minimum dynamic spread floor (MIN_DYNAMIC_SPREAD_CENTS) from 2¢ to 6¢. "
-                "This guarantees that all executed half-spreads maintain positive mathematical expectancy after absorbing "
-                f"Kalshi exchange transaction costs, preserving gross trading profits against fee erosion."
+                f"Secondary Consensus: Review the minimum dynamic spread floor (MIN_DYNAMIC_SPREAD_CENTS, {spread_context}) "
+                f"and maker-vs-taker execution mix to verify half-spreads absorb Kalshi exchange transaction costs, "
+                f"preserving gross trading profits against fee erosion."
             )
 
     # 4. Inventory skew mitigation
@@ -762,18 +842,25 @@ def generate_recommendations(metrics: Dict[str, Any]) -> List[str]:
             "shade reservation prices away from directional momentum and prevent one-sided inventory accumulation during trending market runs."
         )
 
-    # 5. Quoting velocity tolerance
-    if orders_total > 5000 or (fills_total > 0 and orders_total > 0 and (fills_total / orders_total * 100.0) < 2.0):
+    # 5. Quoting velocity tolerance (only flag extreme API churn; passive sports MM normally runs <2% fill-to-order)
+    if orders_total > 10000:
         recommendations.append(
-            "API Efficiency Consensus: Enable midpoint deadband filtering to eliminate redundant quote replacement cycles "
-            "when price adjustments are smaller than $0.01."
+            "API Efficiency Consensus: Review requote hysteresis and midpoint deadband thresholds "
+            "(REQUOTE_THRESHOLD_CENTS) to reduce redundant quote replacement cycles."
         )
 
     if not recommendations:
-        recommendations.append(
-            "Consensus Recommendation: Operational metrics, quoting velocity, and inventory distribution remained within "
-            "target parameters; maintain current algorithmic configuration."
-        )
+        if 0 < fills_total < min_recommendation_fills:
+            recommendations.append(
+                f"Sample Size Consensus: Executed volume ({fills_total} fills) is below the statistical threshold "
+                f"({min_recommendation_fills} fills) for parameter tuning; maintain current configuration and collect "
+                "additional live sessions before adjusting spread and risk parameters."
+            )
+        else:
+            recommendations.append(
+                "Consensus Recommendation: Operational metrics, quoting velocity, and inventory distribution remained within "
+                "target parameters; maintain current algorithmic configuration."
+            )
 
     return recommendations
 

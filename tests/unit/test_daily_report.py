@@ -82,8 +82,6 @@ def test_fetch_daily_metrics_uses_kalshi_fills_and_ignores_404_orders():
     ]
     mock_cur.fetchone.side_effect = [
         {"snapshot_count": 0},
-        None,  # first_snap
-        None,  # last_snap
         {
             "total_orders": 10,
             "buy_orders": 5,
@@ -509,8 +507,6 @@ def test_fetch_daily_metrics_resolves_created_time_and_skips_unparseable():
     ]
     mock_cur.fetchone.side_effect = [
         {"snapshot_count": 0},
-        None,
-        None,
         {
             "total_orders": 4,
             "buy_orders": 2,
@@ -661,8 +657,6 @@ def test_fetch_daily_metrics_excludes_pre_session_orders_from_order_conversion()
     ]
     mock_cur.fetchone.side_effect = [
         {"snapshot_count": 0},
-        None,
-        None,
         {
             "total_orders": 4,
             "buy_orders": 2,
@@ -828,4 +822,268 @@ def test_fetch_daily_metrics_real_sql_handles_mixed_ids_and_pre_session_cohort()
     obs = " ".join(generate_observations(metrics))
     assert "3 fills (25.0% session order conversion across 1/4 quoted orders, 75.0% executions per quoted order)" in obs
     assert "50.0% order conversion" not in obs
+
+
+def _make_sqlite_report_db():
+    """Creates an in-memory SQLite DB with PostgreSQL-compatible cursor wrapper and report tables."""
+    import sqlite3
+
+    class _SQLiteDictCursor:
+        def __init__(self, sqlite_conn: sqlite3.Connection):
+            self._cur = sqlite_conn.cursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            self._cur.close()
+            return False
+
+        @staticmethod
+        def _normalize_param(p):
+            if isinstance(p, datetime.datetime):
+                return p.astimezone(datetime.timezone.utc).isoformat()
+            return p
+
+        def execute(self, sql, params=None):
+            sqlite_sql = sql.replace("%s", "?")
+            sqlite_params = tuple(self._normalize_param(p) for p in (params or ()))
+            return self._cur.execute(sqlite_sql, sqlite_params)
+
+        def fetchone(self):
+            row = self._cur.fetchone()
+            return dict(row) if row is not None else None
+
+        def fetchall(self):
+            return [dict(row) for row in self._cur.fetchall()]
+
+    class _SQLiteDBConn:
+        def __init__(self):
+            self.conn = sqlite3.connect(":memory:")
+            self.conn.row_factory = sqlite3.Row
+
+        def cursor(self, cursor_factory=None):
+            return _SQLiteDictCursor(self.conn)
+
+    db = _SQLiteDBConn()
+    db.conn.executescript(
+        """
+        CREATE TABLE pnl_attribution (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            timestamp TEXT,
+            realized_pnl_cents REAL NOT NULL,
+            unrealized_pnl_cents REAL NOT NULL,
+            total_fees_cents REAL DEFAULT 0,
+            inventory_at_snapshot INTEGER NOT NULL,
+            rotation_session_id TEXT NOT NULL
+        );
+        CREATE TABLE orders (
+            client_order_id TEXT PRIMARY KEY,
+            kalshi_order_id TEXT,
+            ticker TEXT,
+            action TEXT,
+            side TEXT,
+            price INTEGER,
+            count REAL,
+            status TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            exchange_index INTEGER
+        );
+        CREATE TABLE kalshi_fills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fill_id TEXT UNIQUE,
+            trade_id TEXT,
+            order_id TEXT,
+            client_order_id TEXT,
+            market_ticker TEXT,
+            side TEXT,
+            action TEXT,
+            is_taker INTEGER,
+            quantity REAL,
+            yes_price_dollars REAL,
+            no_price_dollars REAL,
+            price_dollars REAL,
+            fee_dollars REAL,
+            created_time TEXT,
+            ts REAL,
+            ts_ms REAL
+        );
+        """
+    )
+    return db
+
+
+def test_fetch_daily_metrics_aggregates_multiple_rotation_sessions_and_pre_restart_fills():
+    """
+    Reproduces the Dec 22 production bug:
+    1. KXDETOKC has 2 rotation_session_ids (+40.65c / 4.35c fees, then -34.28c / 4.28c fees).
+       Must sum to +6.37c realized and 8.63c fees instead of reporting only the last session (-34.28c).
+    2. KXTORWAS has a first snapshot AFTER the first fill (first_fees=2.18c) across 2 sessions.
+       Must sum to -84.25c realized and 26.25c fees without subtracting first_fees.
+    3. KXDALGSW has a closing fill AFTER its last pnl_attribution snapshot before deploy restart.
+       Must capture -70.71c realized and 10.71c fees from kalshi_fills ground truth.
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    # 1. KXDETOKC: 2 rotation sessions (+40.65c then -34.28c -> net +6.37c)
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("KXDETOKC", "2026-12-23T00:57:19+00:00", 0.0, 0.0, 0.0, 0, "sess-det-1"),
+            ("KXDETOKC", "2026-12-23T01:56:21+00:00", 40.65, 0.0, 4.35, 0, "sess-det-1"),
+            ("KXDETOKC", "2026-12-23T01:57:41+00:00", 0.0, 0.0, 0.0, 0, "sess-det-2"),
+            ("KXDETOKC", "2026-12-23T02:34:34+00:00", -34.28, 0.0, 4.28, 0, "sess-det-2"),
+            # 2. KXTORWAS: 2 rotation sessions, both with first_fees > 0 before first snapshot
+            ("KXTORWAS", "2026-12-23T00:57:34+00:00", 0.0, 0.0, 2.18, 5, "sess-tor-1"),
+            ("KXTORWAS", "2026-12-23T01:56:38+00:00", -79.44, 0.0, 19.44, 0, "sess-tor-1"),
+            ("KXTORWAS", "2026-12-23T01:57:50+00:00", 0.0, 0.0, 2.09, 5, "sess-tor-2"),
+            ("KXTORWAS", "2026-12-23T02:20:45+00:00", -4.81, 0.0, 6.81, 0, "sess-tor-2"),
+            # 3. KXDALGSW: snapshot stops BEFORE the 23:18:15Z closing fill, then restarts flat
+            ("KXDALGSW", "2026-12-22T18:25:59+00:00", 0.0, 0.0, 0.0, 0, "sess-dal-1"),
+            ("KXDALGSW", "2026-12-22T23:17:22+00:00", 0.0, -64.68, 2.18, -5, "sess-dal-1"),
+            ("KXDALGSW", "2026-12-22T23:57:34+00:00", 0.0, 0.0, 0.0, 0, "sess-dal-2"),
+        ],
+    )
+
+    def _ts(iso_s: str) -> float:
+        return datetime.datetime.fromisoformat(iso_s).timestamp()
+
+    raw.executemany(
+        "INSERT INTO kalshi_fills (fill_id, order_id, client_order_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # KXDETOKC: +45c - 4.35c = +40.65c; -30c - 4.28c = -34.28c -> net +6.37c
+            ("f-d1", "o-d1", "c-d1", "KXDETOKC", "yes", "buy", 0, 5.0, 0.46, 0.0218, _ts("2026-12-23T01:25:37+00:00")),
+            ("f-d2", "o-d2", "c-d2", "KXDETOKC", "yes", "sell", 0, 5.0, 0.55, 0.0217, _ts("2026-12-23T01:30:49+00:00")),
+            ("f-d3", "o-d3", "c-d3", "KXDETOKC", "yes", "buy", 0, 5.0, 0.46, 0.0218, _ts("2026-12-23T02:01:20+00:00")),
+            ("f-d4", "o-d4", "c-d4", "KXDETOKC", "yes", "sell", 0, 5.0, 0.40, 0.0210, _ts("2026-12-23T02:03:07+00:00")),
+            # KXTORWAS: gross -58c, fees 26.25c -> net -84.25c
+            ("f-t1", "o-t1", "c-t1", "KXTORWAS", "yes", "buy", 0, 5.0, 0.53, 0.0218, _ts("2026-12-23T00:57:06+00:00")),
+            ("f-t2", "o-t2", "c-t2", "KXTORWAS", "yes", "sell", 0, 5.0, 0.57, 0.0215, _ts("2026-12-23T00:59:07+00:00")),
+            ("f-t3", "o-t3", "c-t3", "KXTORWAS", "yes", "sell", 0, 5.0, 0.39, 0.0209, _ts("2026-12-23T01:16:21+00:00")),
+            ("f-t4", "o-t4", "c-t4", "KXTORWAS", "yes", "buy", 0, 5.0, 0.44, 0.0216, _ts("2026-12-23T01:17:53+00:00")),
+            ("f-t5", "o-t5", "c-t5", "KXTORWAS", "yes", "sell", 0, 5.0, 0.41, 0.0212, _ts("2026-12-23T01:18:20+00:00")),
+            ("f-t6", "o-t6", "c-t6", "KXTORWAS", "yes", "buy", 1, 5.0, 0.52, 0.0874, _ts("2026-12-23T01:35:13+00:00")),
+            ("f-t7", "o-t7", "c-t7", "KXTORWAS", "yes", "buy", 0, 5.0, 0.39, 0.0209, _ts("2026-12-23T01:57:08+00:00")),
+            ("f-t8", "o-t8", "c-t8", "KXTORWAS", "yes", "sell", 0, 2.0, 0.40, 0.0084, _ts("2026-12-23T02:01:06+00:00")),
+            ("f-t9", "o-t9", "c-t9", "KXTORWAS", "yes", "sell", 0, 3.0, 0.43, 0.0129, _ts("2026-12-23T02:01:15+00:00")),
+            ("f-t10", "o-t10", "c-t10", "KXTORWAS", "yes", "sell", 0, 3.0, 0.42, 0.0128, _ts("2026-12-23T02:13:09+00:00")),
+            ("f-t11", "o-t11", "c-t11", "KXTORWAS", "yes", "buy", 0, 3.0, 0.46, 0.0131, _ts("2026-12-23T02:13:19+00:00")),
+            # KXDALGSW: gross -60c, fees 10.71c -> net -70.71c
+            ("f-g1", "o-g1", "c-g1", "KXDALGSW", "yes", "sell", 0, 5.0, 0.46, 0.0218, _ts("2026-12-22T20:15:03+00:00")),
+            ("f-g2", "o-g2", "c-g2", "KXDALGSW", "yes", "buy", 1, 5.0, 0.58, 0.0853, _ts("2026-12-22T23:18:15+00:00")),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+
+    assert metrics["tickers"]["KXDETOKC"]["realized_delta_cents"] == pytest.approx(6.37, abs=1e-6)
+    assert metrics["tickers"]["KXDETOKC"]["fees_delta_cents"] == pytest.approx(8.63, abs=1e-6)
+    assert metrics["tickers"]["KXTORWAS"]["realized_delta_cents"] == pytest.approx(-84.25, abs=1e-6)
+    assert metrics["tickers"]["KXTORWAS"]["fees_delta_cents"] == pytest.approx(26.25, abs=1e-6)
+    assert metrics["tickers"]["KXDALGSW"]["realized_delta_cents"] == pytest.approx(-70.71, abs=1e-6)
+    assert metrics["tickers"]["KXDALGSW"]["fees_delta_cents"] == pytest.approx(10.71, abs=1e-6)
+
+    totals = metrics["totals"]
+    assert totals["total_realized_delta_cents"] == pytest.approx(-148.59, abs=1e-6)
+    assert totals["total_fees_delta_cents"] == pytest.approx(45.59, abs=1e-6)
+    assert totals["net_strategy_pnl_cents"] == pytest.approx(-148.59, abs=1e-6)
+    # Maker + taker fees strictly equal total_fees_delta_cents
+    assert (totals["total_maker_fees_cents"] + totals["total_taker_fees_cents"]) == pytest.approx(
+        totals["total_fees_delta_cents"], abs=1e-6
+    )
+
+
+def test_fetch_daily_metrics_cross_midnight_carryover_preserves_pnl_invariant():
+    """
+    When a rotation_session_id carries open inventory across midnight, realized_delta subtracts
+    the prior session baseline and unrealized_delta subtracts prior unrealized PnL so
+    Total PnL = Realized Delta + Unrealized Delta holds strictly.
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    # 2026-12-22 ET starts at 2026-12-22T05:00:00Z.
+    # Prior snapshot at 04:55Z (yesterday ET): realized=+10c, unrealized=-20c, fees=2c, inv=5.
+    # Today at 05:10Z (same session): closed position -> realized=-5c (-15c delta), unrealized=0c (+20c delta), fees=4c (+2c delta), inv=0.
+    # Net strategy PnL today = -15c + 20c = +5c.
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("KXCARRY", "2026-12-22T04:55:00+00:00", 10.0, -20.0, 2.0, 5, "sess-carry"),
+            ("KXCARRY", "2026-12-22T05:10:00+00:00", -5.0, 0.0, 4.0, 0, "sess-carry"),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+    t = metrics["tickers"]["KXCARRY"]
+    assert t["realized_delta_cents"] == pytest.approx(-15.0, abs=1e-6)
+    assert t["unrealized_delta_cents"] == pytest.approx(20.0, abs=1e-6)
+    assert t["fees_delta_cents"] == pytest.approx(2.0, abs=1e-6)
+    assert t["net_pnl_cents"] == pytest.approx(5.0, abs=1e-6)
+    assert metrics["totals"]["net_strategy_pnl_cents"] == pytest.approx(5.0, abs=1e-6)
+
+
+def test_generate_recommendations_low_sample_size_and_no_stale_hardcoded_spread():
+    """
+    Small-sample sessions (<20 fills) must not recommend widening spreads or bogus deadband filters,
+    and high-sample fee-drag recommendations must not hardcode the obsolete 'from 2c to 6c' baseline.
+    """
+    small_sample = {
+        "totals": {
+            "total_realized_delta_cents": -148.59,
+            "total_fees_delta_cents": 45.59,
+            "total_orders": 3538,
+            "total_fills": 19,
+            "snapshot_count": 7000,
+        },
+        "tickers": {
+            "KXTORWAS": {"realized_delta_cents": -84.25, "min_inventory": -5, "max_inventory": 5},
+        },
+    }
+    recs_small = generate_recommendations(small_sample)
+    joined_small = " ".join(recs_small)
+    assert "from 2¢ to 6¢" not in joined_small
+    assert "API Efficiency Consensus" not in joined_small
+    assert "Secondary Consensus" not in joined_small
+
+    # Pure small-sample with no concentrated drawdown emits Sample Size Consensus
+    pure_small = {
+        "totals": {
+            "total_realized_delta_cents": -30.0,
+            "total_fees_delta_cents": 15.0,
+            "total_orders": 3538,
+            "total_fills": 12,
+            "snapshot_count": 500,
+        },
+        "tickers": {
+            "KXTEST": {"realized_delta_cents": -30.0, "min_inventory": -5, "max_inventory": 5},
+        },
+    }
+    recs_pure = generate_recommendations(pure_small)
+    assert any("Sample Size Consensus" in r for r in recs_pure)
+    assert all(" or " not in r.lower() for r in recs_pure)
+
+    # Large sample with high fee drag triggers Secondary Consensus without hardcoded 2c->6c
+    large_sample = {
+        "totals": {
+            "total_realized_delta_cents": -300.0,
+            "total_fees_delta_cents": 120.0,
+            "total_orders": 2000,
+            "total_fills": 60,
+            "snapshot_count": 500,
+        },
+        "tickers": {
+            "KXTEST": {"realized_delta_cents": -300.0, "min_inventory": -5, "max_inventory": 5},
+        },
+    }
+    recs_large = generate_recommendations(large_sample)
+    assert any("Secondary Consensus" in r for r in recs_large)
+    assert all("from 2¢ to 6¢" not in r for r in recs_large)
+    assert all(" or " not in r.lower() for r in recs_large)
+
 
