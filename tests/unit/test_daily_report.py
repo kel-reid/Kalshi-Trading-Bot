@@ -1050,6 +1050,8 @@ def test_generate_recommendations_low_sample_size_and_no_stale_hardcoded_spread(
     assert "from 2¢ to 6¢" not in joined_small
     assert "API Efficiency Consensus" not in joined_small
     assert "Secondary Consensus" not in joined_small
+    assert "Primary Consensus" not in joined_small
+    assert "Sample Size Consensus" in joined_small
 
     # Pure small-sample with no concentrated drawdown emits Sample Size Consensus
     pure_small = {

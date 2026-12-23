@@ -789,6 +789,8 @@ def generate_recommendations(metrics: Dict[str, Any]) -> List[str]:
     fills_total = totals.get("total_fills", 0)
     snapshots_total = totals.get("snapshot_count", 0)
 
+    min_recommendation_fills = 20
+
     # 1. Zero orders check
     if orders_total == 0 and snapshots_total > 0:
         recommendations.append(
@@ -796,21 +798,19 @@ def generate_recommendations(metrics: Dict[str, Any]) -> List[str]:
             "to ensure the quoting engine enters active order placement."
         )
 
-    # 2. Late-game liquidation mitigation
+    # 2. Concentrated per-market drawdown mitigation (require meaningful sample size)
     liquidated_tickers = [
         t for t, d in tickers.items()
         if d.get("realized_delta_cents", 0.0) < -50.0 and (abs(d.get("min_inventory", 0)) >= 4 or abs(d.get("max_inventory", 0)) >= 4)
     ]
-    if liquidated_tickers:
+    if liquidated_tickers and fills_total >= min_recommendation_fills:
         recommendations.append(
-            "Primary Consensus: Implement late-session dynamic inventory tapering. Progressively step down maximum position "
-            "limits and order sizes as the market approaches expiration rather than shutting down quoting prematurely. "
-            "This eliminates large inventory exposure ahead of binary settlement cliffs while maintaining spread-capture "
-            "volume during peak late-game liquidity."
+            "Primary Consensus: Review per-market drawdown concentration and adverse-selection exit thresholds "
+            "(POSITION_TIGHTEN_CENTS_PER_CONTRACT, POSITION_STOP_LOSS_CENTS_PER_CONTRACT) to bound single-market "
+            "loss excursions during directional runs."
         )
 
     # 3. Fee drag reduction (require meaningful sample size so single-night variance does not trigger retuning)
-    min_recommendation_fills = 20
     if fees_cents > 0 and fills_total >= min_recommendation_fills:
         configured_spread = None
         if "config" in globals():
