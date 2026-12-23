@@ -266,17 +266,17 @@ class OrderManager:
                         realized_pnl_cents NUMERIC(12, 4) NOT NULL,
                         unrealized_pnl_cents NUMERIC(12, 4) NOT NULL,
                         total_fees_cents NUMERIC(12, 4) DEFAULT 0,
-                        session_start_realized_cents NUMERIC(12, 4) DEFAULT 0,
-                        session_start_fees_cents NUMERIC(12, 4) DEFAULT 0,
+                        session_start_realized_cents NUMERIC(12, 4) DEFAULT NULL,
+                        session_start_fees_cents NUMERIC(12, 4) DEFAULT NULL,
                         inventory_at_snapshot INT NOT NULL,
                         rotation_session_id UUID NOT NULL
                     )
                 ''')
                 cursor.execute('''
-                    ALTER TABLE pnl_attribution ADD COLUMN IF NOT EXISTS session_start_realized_cents NUMERIC(12, 4) DEFAULT 0
+                    ALTER TABLE pnl_attribution ADD COLUMN IF NOT EXISTS session_start_realized_cents NUMERIC(12, 4) DEFAULT NULL
                 ''')
                 cursor.execute('''
-                    ALTER TABLE pnl_attribution ADD COLUMN IF NOT EXISTS session_start_fees_cents NUMERIC(12, 4) DEFAULT 0
+                    ALTER TABLE pnl_attribution ADD COLUMN IF NOT EXISTS session_start_fees_cents NUMERIC(12, 4) DEFAULT NULL
                 ''')
                 cursor.execute('''
                     CREATE INDEX IF NOT EXISTS idx_pnl_attribution_ticker_time 

@@ -387,7 +387,9 @@ def fetch_daily_metrics(
             has_inventory_snapshot = False
             prior_snap = None
             prior_same_session = False
+            earliest_sess_id = None
             earliest_sess_first = None
+            sessions: Dict[str, Dict[str, Any]] = {}
 
             if snap_count > 0:
                 baseline_select = (
@@ -427,7 +429,6 @@ def fetch_daily_metrics(
                 session_rows = cur.fetchall() or []
                 if session_rows:
                     has_inventory_snapshot = True
-                    sessions: Dict[str, Dict[str, Any]] = {}
                     for row in session_rows:
                         sess_id = str(row["rotation_session_id"])
                         entry = sessions.setdefault(sess_id, {"first": None, "last": None})
@@ -462,20 +463,6 @@ def fetch_daily_metrics(
                         prior_snap is not None
                         and str(prior_snap["rotation_session_id"]) == earliest_sess_id
                     )
-
-                    for sess_id, bounds in sessions.items():
-                        sess_last = bounds["last"]
-                        if sess_id == earliest_sess_id and prior_same_session:
-                            base_real = float(prior_snap["realized_pnl_cents"])
-                            base_fees = float(prior_snap["total_fees_cents"])
-                        else:
-                            # Use persisted session-start baselines when available so in-process
-                            # reset_market_session() cumulative counters are never double-counted,
-                            # while process restarts (baseline=0.0) preserve fills before first snapshot.
-                            base_real = float(sess_last.get("session_start_realized_cents") or 0.0)
-                            base_fees = float(sess_last.get("session_start_fees_cents") or 0.0)
-                        snap_realized_delta += float(sess_last["realized_pnl_cents"]) - base_real
-                        snap_fees_delta += float(sess_last["total_fees_cents"]) - base_fees
 
                     overall_last = sessions[latest_sess_id]["last"]
                     ending_unrealized = float(overall_last["unrealized_pnl_cents"])
@@ -609,50 +596,97 @@ def fetch_daily_metrics(
                         pre_window_fill = prow
                         pre_window_fill_epoch = pepoch
 
-            # Reconcile opening unrealized / inventory baseline across session boundaries.
+            # Compute per-session realized PnL and fees deltas using persisted session-start
+            # baselines when present, or pre-snapshot fill checks for legacy NULL rows.
+            if sessions:
+                ordered_session_ids = sorted(
+                    sessions.keys(),
+                    key=lambda sid: sessions[sid]["first"]["timestamp"],
+                )
+                prev_sess_last_epoch = start_ts
+                for sess_id in ordered_session_ids:
+                    bounds = sessions[sess_id]
+                    sess_first = bounds["first"]
+                    sess_last = bounds["last"]
+                    sess_first_epoch = _resolve_snapshot_epoch_seconds(sess_first.get("timestamp"))
+                    sess_last_epoch = _resolve_snapshot_epoch_seconds(sess_last.get("timestamp"))
+                    if sess_id == earliest_sess_id and prior_same_session:
+                        base_real = float(prior_snap["realized_pnl_cents"])
+                        base_fees = float(prior_snap["total_fees_cents"])
+                    elif (
+                        sess_last.get("session_start_realized_cents") is not None
+                        and sess_last.get("session_start_fees_cents") is not None
+                    ):
+                        # Post-migration snapshot with explicit session-start baseline (0.0 on restart,
+                        # retained cumulative value on in-process reset_market_session).
+                        base_real = float(sess_last["session_start_realized_cents"])
+                        base_fees = float(sess_last["session_start_fees_cents"])
+                    else:
+                        # Legacy pre-migration row (NULL baseline): if a fill occurred in this session
+                        # before sess_first, sess_first already reflects that fill (baseline=0.0);
+                        # otherwise sess_first carries retained historical totals (baseline=sess_first).
+                        has_pre_first_snap_fill = (
+                            sess_first_epoch is not None
+                            and any(
+                                prev_sess_last_epoch <= item[0] <= sess_first_epoch
+                                for item in ticker_fills_with_sort
+                            )
+                        )
+                        if has_pre_first_snap_fill:
+                            base_real = 0.0
+                            base_fees = 0.0
+                        else:
+                            base_real = float(sess_first["realized_pnl_cents"])
+                            base_fees = float(sess_first["total_fees_cents"])
+                    snap_realized_delta += float(sess_last["realized_pnl_cents"]) - base_real
+                    snap_fees_delta += float(sess_last["total_fees_cents"]) - base_fees
+                    if sess_last_epoch is not None:
+                        prev_sess_last_epoch = sess_last_epoch
+
+            # Reconcile opening unrealized / inventory baseline across session boundaries
+            # (applies uniformly to both same-session and restarted-session boundaries).
             if prior_snap is not None:
-                if prior_same_session:
+                prior_snap_epoch = _resolve_snapshot_epoch_seconds(prior_snap.get("timestamp"))
+                pre_fill_after_prior = (
+                    pre_window_fill is not None
+                    and pre_window_fill_epoch is not None
+                    and prior_snap_epoch is not None
+                    and pre_window_fill_epoch > prior_snap_epoch
+                )
+                if pre_fill_after_prior and pre_window_fill.get("post_position") is not None:
+                    pre_post_pos = float(pre_window_fill["post_position"])
+                    if abs(pre_post_pos) < 1e-9:
+                        # Position was flattened before midnight after prior_snap; do not fabricate
+                        # opening unrealized PnL on today's session.
+                        starting_inventory = 0.0
+                        starting_unrealized = 0.0
+                    else:
+                        starting_inventory = pre_post_pos
+                        starting_unrealized = float(prior_snap["unrealized_pnl_cents"])
+                elif prior_same_session:
                     starting_inventory = float(prior_snap["inventory_at_snapshot"])
                     starting_unrealized = float(prior_snap["unrealized_pnl_cents"])
                 else:
-                    prior_snap_epoch = _resolve_snapshot_epoch_seconds(prior_snap.get("timestamp"))
-                    pre_fill_after_prior = (
-                        pre_window_fill is not None
-                        and pre_window_fill_epoch is not None
-                        and prior_snap_epoch is not None
-                        and pre_window_fill_epoch > prior_snap_epoch
+                    first_snap_epoch = (
+                        _resolve_snapshot_epoch_seconds(earliest_sess_first.get("timestamp"))
+                        if earliest_sess_first is not None
+                        else None
                     )
-                    if pre_fill_after_prior and pre_window_fill.get("post_position") is not None:
-                        pre_post_pos = float(pre_window_fill["post_position"])
-                        if abs(pre_post_pos) < 1e-9:
-                            # Position was flattened before midnight after prior_snap; do not fabricate
-                            # opening unrealized PnL on a restarted flat session.
-                            starting_inventory = 0.0
-                            starting_unrealized = 0.0
-                        else:
-                            starting_inventory = pre_post_pos
-                            starting_unrealized = float(prior_snap["unrealized_pnl_cents"])
+                    fill_before_first_snap = (
+                        first_snap_epoch is not None
+                        and any(item[0] <= first_snap_epoch for item in ticker_fills_with_sort)
+                    )
+                    first_snap_flat = (
+                        earliest_sess_first is not None
+                        and int(earliest_sess_first.get("inventory_at_snapshot") or 0) == 0
+                        and abs(float(earliest_sess_first.get("unrealized_pnl_cents") or 0.0)) < 1e-9
+                    )
+                    if first_snap_flat and not fill_before_first_snap:
+                        starting_inventory = 0.0
+                        starting_unrealized = 0.0
                     else:
-                        first_snap_epoch = (
-                            _resolve_snapshot_epoch_seconds(earliest_sess_first.get("timestamp"))
-                            if earliest_sess_first is not None
-                            else None
-                        )
-                        fill_before_first_snap = (
-                            first_snap_epoch is not None
-                            and any(item[0] <= first_snap_epoch for item in ticker_fills_with_sort)
-                        )
-                        first_snap_flat = (
-                            earliest_sess_first is not None
-                            and int(earliest_sess_first.get("inventory_at_snapshot") or 0) == 0
-                            and abs(float(earliest_sess_first.get("unrealized_pnl_cents") or 0.0)) < 1e-9
-                        )
-                        if first_snap_flat and not fill_before_first_snap:
-                            starting_inventory = 0.0
-                            starting_unrealized = 0.0
-                        else:
-                            starting_inventory = float(prior_snap["inventory_at_snapshot"])
-                            starting_unrealized = float(prior_snap["unrealized_pnl_cents"])
+                        starting_inventory = float(prior_snap["inventory_at_snapshot"])
+                        starting_unrealized = float(prior_snap["unrealized_pnl_cents"])
 
             realized_delta = snap_realized_delta
             fees_delta = snap_fees_delta
@@ -674,23 +708,25 @@ def fetch_daily_metrics(
             if ticker_fills:
                 # kalshi_fills is the exchange ground truth for fees paid during the session window.
                 fees_delta = maker_fees_cents + taker_fees_cents
-                # Require exact boundary flatness (not just truncated integer snapshot inventory)
-                # before overriding snapshot realized PnL with daily FIFO net realized PnL.
+                # Require reliable, non-truncated boundary flatness evidence before overriding
+                # snapshot realized PnL with day-only FIFO net realized PnL.
                 starting_is_flat = abs(starting_inventory) < 1e-9
-                if pre_window_fill is not None and pre_window_fill.get("post_position") is not None:
-                    starting_is_flat = starting_is_flat and abs(float(pre_window_fill["post_position"])) < 1e-9
+                if pre_window_fill is not None:
+                    if pre_window_fill.get("post_position") is None:
+                        starting_is_flat = False
+                    else:
+                        starting_is_flat = starting_is_flat and abs(float(pre_window_fill["post_position"])) < 1e-9
 
                 ending_is_flat = abs(float(ending_inventory)) < 1e-9
                 last_fill_post_pos = ticker_fills[-1].get("post_position")
-                if last_fill_post_pos is not None:
-                    ending_is_flat = ending_is_flat and abs(float(last_fill_post_pos)) < 1e-9
-                elif has_inventory_snapshot:
-                    has_fractional_fill = any(
-                        abs(float(f.get("count") or 0.0) - round(float(f.get("count") or 0.0))) > 1e-9
-                        for f in ticker_fills
+                if has_inventory_snapshot:
+                    ending_is_flat = (
+                        ending_is_flat
+                        and last_fill_post_pos is not None
+                        and abs(float(last_fill_post_pos)) < 1e-9
                     )
-                    if has_fractional_fill:
-                        ending_is_flat = False
+                elif last_fill_post_pos is not None:
+                    ending_is_flat = ending_is_flat and abs(float(last_fill_post_pos)) < 1e-9
 
                 if (
                     starting_is_flat

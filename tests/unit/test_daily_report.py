@@ -747,8 +747,8 @@ def test_fetch_daily_metrics_real_sql_handles_mixed_ids_and_pre_session_cohort()
             realized_pnl_cents REAL NOT NULL,
             unrealized_pnl_cents REAL NOT NULL,
             total_fees_cents REAL DEFAULT 0,
-            session_start_realized_cents REAL DEFAULT 0,
-            session_start_fees_cents REAL DEFAULT 0,
+            session_start_realized_cents REAL DEFAULT NULL,
+            session_start_fees_cents REAL DEFAULT NULL,
             inventory_at_snapshot INTEGER NOT NULL,
             rotation_session_id TEXT NOT NULL
         );
@@ -886,8 +886,8 @@ def _make_sqlite_report_db():
             realized_pnl_cents REAL NOT NULL,
             unrealized_pnl_cents REAL NOT NULL,
             total_fees_cents REAL DEFAULT 0,
-            session_start_realized_cents REAL DEFAULT 0,
-            session_start_fees_cents REAL DEFAULT 0,
+            session_start_realized_cents REAL DEFAULT NULL,
+            session_start_fees_cents REAL DEFAULT NULL,
             inventory_at_snapshot INTEGER NOT NULL,
             rotation_session_id TEXT NOT NULL
         );
@@ -966,28 +966,28 @@ def test_fetch_daily_metrics_aggregates_multiple_rotation_sessions_and_pre_resta
         return datetime.datetime.fromisoformat(iso_s).timestamp()
 
     raw.executemany(
-        "INSERT INTO kalshi_fills (fill_id, order_id, client_order_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO kalshi_fills (fill_id, order_id, client_order_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts, post_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             # KXDETOKC: +45c - 4.35c = +40.65c; -30c - 4.28c = -34.28c -> net +6.37c
-            ("f-d1", "o-d1", "c-d1", "KXDETOKC", "yes", "buy", 0, 5.0, 0.46, 0.0218, _ts("2026-12-23T01:25:37+00:00")),
-            ("f-d2", "o-d2", "c-d2", "KXDETOKC", "yes", "sell", 0, 5.0, 0.55, 0.0217, _ts("2026-12-23T01:30:49+00:00")),
-            ("f-d3", "o-d3", "c-d3", "KXDETOKC", "yes", "buy", 0, 5.0, 0.46, 0.0218, _ts("2026-12-23T02:01:20+00:00")),
-            ("f-d4", "o-d4", "c-d4", "KXDETOKC", "yes", "sell", 0, 5.0, 0.40, 0.0210, _ts("2026-12-23T02:03:07+00:00")),
+            ("f-d1", "o-d1", "c-d1", "KXDETOKC", "yes", "buy", 0, 5.0, 0.46, 0.0218, _ts("2026-12-23T01:25:37+00:00"), 5.0),
+            ("f-d2", "o-d2", "c-d2", "KXDETOKC", "yes", "sell", 0, 5.0, 0.55, 0.0217, _ts("2026-12-23T01:30:49+00:00"), 0.0),
+            ("f-d3", "o-d3", "c-d3", "KXDETOKC", "yes", "buy", 0, 5.0, 0.46, 0.0218, _ts("2026-12-23T02:01:20+00:00"), 5.0),
+            ("f-d4", "o-d4", "c-d4", "KXDETOKC", "yes", "sell", 0, 5.0, 0.40, 0.0210, _ts("2026-12-23T02:03:07+00:00"), 0.0),
             # KXTORWAS: gross -58c, fees 26.25c -> net -84.25c
-            ("f-t1", "o-t1", "c-t1", "KXTORWAS", "yes", "buy", 0, 5.0, 0.53, 0.0218, _ts("2026-12-23T00:57:06+00:00")),
-            ("f-t2", "o-t2", "c-t2", "KXTORWAS", "yes", "sell", 0, 5.0, 0.57, 0.0215, _ts("2026-12-23T00:59:07+00:00")),
-            ("f-t3", "o-t3", "c-t3", "KXTORWAS", "yes", "sell", 0, 5.0, 0.39, 0.0209, _ts("2026-12-23T01:16:21+00:00")),
-            ("f-t4", "o-t4", "c-t4", "KXTORWAS", "yes", "buy", 0, 5.0, 0.44, 0.0216, _ts("2026-12-23T01:17:53+00:00")),
-            ("f-t5", "o-t5", "c-t5", "KXTORWAS", "yes", "sell", 0, 5.0, 0.41, 0.0212, _ts("2026-12-23T01:18:20+00:00")),
-            ("f-t6", "o-t6", "c-t6", "KXTORWAS", "yes", "buy", 1, 5.0, 0.52, 0.0874, _ts("2026-12-23T01:35:13+00:00")),
-            ("f-t7", "o-t7", "c-t7", "KXTORWAS", "yes", "buy", 0, 5.0, 0.39, 0.0209, _ts("2026-12-23T01:57:08+00:00")),
-            ("f-t8", "o-t8", "c-t8", "KXTORWAS", "yes", "sell", 0, 2.0, 0.40, 0.0084, _ts("2026-12-23T02:01:06+00:00")),
-            ("f-t9", "o-t9", "c-t9", "KXTORWAS", "yes", "sell", 0, 3.0, 0.43, 0.0129, _ts("2026-12-23T02:01:15+00:00")),
-            ("f-t10", "o-t10", "c-t10", "KXTORWAS", "yes", "sell", 0, 3.0, 0.42, 0.0128, _ts("2026-12-23T02:13:09+00:00")),
-            ("f-t11", "o-t11", "c-t11", "KXTORWAS", "yes", "buy", 0, 3.0, 0.46, 0.0131, _ts("2026-12-23T02:13:19+00:00")),
+            ("f-t1", "o-t1", "c-t1", "KXTORWAS", "yes", "buy", 0, 5.0, 0.53, 0.0218, _ts("2026-12-23T00:57:06+00:00"), 5.0),
+            ("f-t2", "o-t2", "c-t2", "KXTORWAS", "yes", "sell", 0, 5.0, 0.57, 0.0215, _ts("2026-12-23T00:59:07+00:00"), 0.0),
+            ("f-t3", "o-t3", "c-t3", "KXTORWAS", "yes", "sell", 0, 5.0, 0.39, 0.0209, _ts("2026-12-23T01:16:21+00:00"), -5.0),
+            ("f-t4", "o-t4", "c-t4", "KXTORWAS", "yes", "buy", 0, 5.0, 0.44, 0.0216, _ts("2026-12-23T01:17:53+00:00"), 0.0),
+            ("f-t5", "o-t5", "c-t5", "KXTORWAS", "yes", "sell", 0, 5.0, 0.41, 0.0212, _ts("2026-12-23T01:18:20+00:00"), -5.0),
+            ("f-t6", "o-t6", "c-t6", "KXTORWAS", "yes", "buy", 1, 5.0, 0.52, 0.0874, _ts("2026-12-23T01:35:13+00:00"), 0.0),
+            ("f-t7", "o-t7", "c-t7", "KXTORWAS", "yes", "buy", 0, 5.0, 0.39, 0.0209, _ts("2026-12-23T01:57:08+00:00"), 5.0),
+            ("f-t8", "o-t8", "c-t8", "KXTORWAS", "yes", "sell", 0, 2.0, 0.40, 0.0084, _ts("2026-12-23T02:01:06+00:00"), 3.0),
+            ("f-t9", "o-t9", "c-t9", "KXTORWAS", "yes", "sell", 0, 3.0, 0.43, 0.0129, _ts("2026-12-23T02:01:15+00:00"), 0.0),
+            ("f-t10", "o-t10", "c-t10", "KXTORWAS", "yes", "sell", 0, 3.0, 0.42, 0.0128, _ts("2026-12-23T02:13:09+00:00"), -3.0),
+            ("f-t11", "o-t11", "c-t11", "KXTORWAS", "yes", "buy", 0, 3.0, 0.46, 0.0131, _ts("2026-12-23T02:13:19+00:00"), 0.0),
             # KXDALGSW: gross -60c, fees 10.71c -> net -70.71c
-            ("f-g1", "o-g1", "c-g1", "KXDALGSW", "yes", "sell", 0, 5.0, 0.46, 0.0218, _ts("2026-12-22T20:15:03+00:00")),
-            ("f-g2", "o-g2", "c-g2", "KXDALGSW", "yes", "buy", 1, 5.0, 0.58, 0.0853, _ts("2026-12-22T23:18:15+00:00")),
+            ("f-g1", "o-g1", "c-g1", "KXDALGSW", "yes", "sell", 0, 5.0, 0.46, 0.0218, _ts("2026-12-22T20:15:03+00:00"), -5.0),
+            ("f-g2", "o-g2", "c-g2", "KXDALGSW", "yes", "buy", 1, 5.0, 0.58, 0.0853, _ts("2026-12-22T23:18:15+00:00"), 0.0),
         ],
     )
     raw.commit()
@@ -1125,6 +1125,9 @@ def test_stale_pre_midnight_closed_position_does_not_fabricate_unrealized_pnl():
             # KXSTALE: closed before 05:00Z (midnight ET), restarted flat today
             ("KXSTALE", "2026-12-22T04:50:00+00:00", 0.0, -64.68, 2.18, -5, "sess-old"),
             ("KXSTALE", "2026-12-22T05:10:00+00:00", 0.0, 0.0, 0.0, 0, "sess-new"),
+            # KXSTALE-SAME: SAME rotation_session_id across midnight, flattened before 05:00Z
+            ("KXSTALE-SAME", "2026-12-22T04:50:00+00:00", 0.0, -64.68, 2.18, -5, "sess-same"),
+            ("KXSTALE-SAME", "2026-12-22T05:10:00+00:00", 0.0, 0.0, 2.18, 0, "sess-same"),
             # KXRESTART-CARRY: position survived restart across midnight, closed inside today
             ("KXRESTART-CARRY", "2026-12-22T04:50:00+00:00", 0.0, -20.0, 2.0, -5, "sess-rc-old"),
             ("KXRESTART-CARRY", "2026-12-22T05:05:00+00:00", 0.0, -20.0, 0.0, -5, "sess-rc-new"),
@@ -1136,6 +1139,7 @@ def test_stale_pre_midnight_closed_position_does_not_fabricate_unrealized_pnl():
         [
             # Flattening fill at 04:55Z (after 04:50Z snapshot, before 05:00Z midnight ET)
             ("f-stale-close", "KXSTALE", "yes", "buy", 1, 5.0, 0.58, 0.0853, _ts("2026-12-22T04:55:00+00:00"), 0.0),
+            ("f-stale-same-close", "KXSTALE-SAME", "yes", "buy", 1, 5.0, 0.58, 0.0853, _ts("2026-12-22T04:55:00+00:00"), 0.0),
         ],
     )
     raw.commit()
@@ -1143,6 +1147,9 @@ def test_stale_pre_midnight_closed_position_does_not_fabricate_unrealized_pnl():
     metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
     assert metrics["tickers"]["KXSTALE"]["unrealized_delta_cents"] == pytest.approx(0.0, abs=1e-6)
     assert metrics["tickers"]["KXSTALE"]["net_pnl_cents"] == pytest.approx(0.0, abs=1e-6)
+
+    assert metrics["tickers"]["KXSTALE-SAME"]["unrealized_delta_cents"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["tickers"]["KXSTALE-SAME"]["net_pnl_cents"] == pytest.approx(0.0, abs=1e-6)
 
     rc = metrics["tickers"]["KXRESTART-CARRY"]
     assert rc["realized_delta_cents"] == pytest.approx(-15.0, abs=1e-6)
@@ -1226,6 +1233,93 @@ def test_fractional_carryover_bypasses_fifo_realized_override():
     assert t["realized_delta_cents"] == pytest.approx(10.0, abs=1e-6)
     assert t["unrealized_delta_cents"] == pytest.approx(-5.0, abs=1e-6)
     assert t["net_pnl_cents"] == pytest.approx(5.0, abs=1e-6)
+
+
+def test_legacy_pre_migration_null_baselines_distinguished_from_zero_restarts():
+    """
+    Follow-Up 2 regression:
+    Pre-migration rows have session_start_realized_cents=NULL and session_start_fees_cents=NULL.
+    - KXLEGACY-RET: returning ticker with retained 10c realized / 2c fees from yesterday and 0 fills
+      today must report 0c realized / 0c fees (not double-counted as 10c / 2c).
+    - KXLEGACY-PREFILL: pre-migration session where a fill occurred BEFORE sess_first still preserves
+      that fill's realized PnL and fees (baseline=0.0).
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    def _ts(iso_s: str) -> float:
+        return datetime.datetime.fromisoformat(iso_s).timestamp()
+
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, session_start_realized_cents, session_start_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # Pre-migration returning ticker (NULL baselines, no fills today -> 0 delta)
+            ("KXLEGACY-RET", "2026-12-22T03:00:00+00:00", 10.0, 0.0, 2.0, None, None, 0, "sess-leg-1"),
+            ("KXLEGACY-RET", "2026-12-22T10:00:00+00:00", 10.0, 0.0, 2.0, None, None, 0, "sess-leg-2"),
+            ("KXLEGACY-RET", "2026-12-22T10:30:00+00:00", 10.0, 0.0, 2.0, None, None, 0, "sess-leg-2"),
+            # Pre-migration session with a fill before its first snapshot (fees=2.18c already in first snap)
+            ("KXLEGACY-PREFILL", "2026-12-22T10:05:00+00:00", 0.0, 0.0, 2.18, None, None, 5, "sess-pf-1"),
+            ("KXLEGACY-PREFILL", "2026-12-22T10:30:00+00:00", 15.67, 0.0, 4.33, None, None, 0, "sess-pf-1"),
+        ],
+    )
+    raw.executemany(
+        "INSERT INTO kalshi_fills (fill_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts, post_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("f-pf-1", "KXLEGACY-PREFILL", "yes", "buy", 0, 5.0, 0.53, 0.0218, _ts("2026-12-22T10:01:00+00:00"), 5.0),
+            ("f-pf-2", "KXLEGACY-PREFILL", "yes", "sell", 0, 5.0, 0.57, 0.0215, _ts("2026-12-22T10:15:00+00:00"), 0.0),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+    leg = metrics["tickers"]["KXLEGACY-RET"]
+    assert leg["realized_delta_cents"] == pytest.approx(0.0, abs=1e-6)
+    assert leg["fees_delta_cents"] == pytest.approx(0.0, abs=1e-6)
+
+    pf = metrics["tickers"]["KXLEGACY-PREFILL"]
+    assert pf["realized_delta_cents"] == pytest.approx(15.67, abs=1e-6)
+    assert pf["fees_delta_cents"] == pytest.approx(4.33, abs=1e-6)
+
+
+def test_missing_post_position_with_whole_contract_fills_bypasses_fifo_override():
+    """
+    Follow-Up 3 regression:
+    When post_position is NULL on fills and pnl_attribution snapshots exist, a 0.5-contract carryover
+    truncated to int(0.5)==0 can survive a matched pair of whole-contract fills (sell 1 @ 60c, buy 1 @ 50c).
+    Without reliable non-null post_position evidence, the FIFO override must be bypassed so snapshot
+    realized PnL (+20c) and unrealized delta (-5c) are preserved (net +15c, not +10c - 5c = +5c).
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    def _ts(iso_s: str) -> float:
+        return datetime.datetime.fromisoformat(iso_s).timestamp()
+
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, session_start_realized_cents, session_start_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("KXFRAC-NOPOST", "2026-12-22T04:55:00+00:00", 0.0, 5.0, 0.0, 0.0, 0.0, 0, "sess-fnp"),
+            ("KXFRAC-NOPOST", "2026-12-22T12:00:00+00:00", 20.0, 0.0, 0.0, 0.0, 0.0, 0, "sess-fnp"),
+        ],
+    )
+    raw.executemany(
+        "INSERT INTO kalshi_fills (fill_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts, post_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # Pre-window fractional fill with missing post_position (NULL)
+            ("f-np-pre", "KXFRAC-NOPOST", "yes", "buy", 0, 0.5, 0.40, 0.0, _ts("2026-12-22T04:00:00+00:00"), None),
+            # Matched pair of WHOLE-contract daily fills with missing post_position (NULL)
+            ("f-np-1", "KXFRAC-NOPOST", "yes", "sell", 0, 1.0, 0.60, 0.0, _ts("2026-12-22T10:00:00+00:00"), None),
+            ("f-np-2", "KXFRAC-NOPOST", "yes", "buy", 0, 1.0, 0.50, 0.0, _ts("2026-12-22T11:00:00+00:00"), None),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+    t = metrics["tickers"]["KXFRAC-NOPOST"]
+    assert t["realized_delta_cents"] == pytest.approx(20.0, abs=1e-6)
+    assert t["unrealized_delta_cents"] == pytest.approx(-5.0, abs=1e-6)
+    assert t["net_pnl_cents"] == pytest.approx(15.0, abs=1e-6)
+
 
 
 
