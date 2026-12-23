@@ -31,6 +31,7 @@ from utils.metrics import (
     KALSHI_UNREALIZED_PNL_CENTS,
     KALSHI_FEES_PAID_CENTS,
     KALSHI_ROUND_TRIPS_TOTAL,
+    KALSHI_ROUND_TRIPS_CURRENT,
     KALSHI_PORTFOLIO_VALUE_CENTS,
     KALSHI_POSITIONS_VALUE_CENTS,
 )
@@ -83,6 +84,7 @@ class InventoryManager:
         portfolio_rate_limiter=None,
         balance_cache: Optional[Dict[str, Any]] = None,
         balance_cache_ttl: float = 5.0,
+        owned_ticker: Optional[str] = None,
     ):
         self.ws_client = ws_client
         self.fill_store = fill_store
@@ -119,6 +121,13 @@ class InventoryManager:
         self._delivered_qty_by_client_order_id: Dict[str, Decimal] = {}
         self._recorded_fills: List[Dict[str, Any]] = []
         self._initial_seeded_inventory: Dict[str, Tuple[Union[int, float], Optional[float]]] = {}
+        self._session_round_trip_counts: Dict[Tuple[str, str], Dict[str, int]] = {}
+        self._emitted_round_trips: Dict[Tuple[str, str], Dict[str, int]] = {}
+        self._prometheus_realized_offsets: Dict[str, float] = {}
+        self._prometheus_fees_offsets: Dict[str, float] = {}
+        self._prometheus_owned_ticker: Optional[str] = (
+            owned_ticker.strip() if isinstance(owned_ticker, str) and owned_ticker.strip() else None
+        )
         if pnl_tracker is not None:
             for t, mkt in pnl_tracker.markets.items():
                 if mkt.open_lots:
@@ -127,6 +136,121 @@ class InventoryManager:
                     self._initial_seeded_inventory[t] = (net_pos, first_lot.price_cents)
         
         self.ws_client.add_message_handler(self._handle_message)
+
+    def set_prometheus_owned_ticker(self, ticker: Optional[str]) -> None:
+        """
+        Sets the authoritative ticker this InventoryManager is allowed to publish to Prometheus.
+        Pass None to allow publishing all tickers (standalone/legacy single-manager mode).
+        """
+        if ticker is None:
+            self._prometheus_owned_ticker = None
+        elif isinstance(ticker, str) and ticker.strip():
+            self._prometheus_owned_ticker = ticker.strip()
+
+    def _should_publish_prometheus_ticker(self, ticker: str) -> bool:
+        """
+        Returns True when this InventoryManager owns Prometheus publication for `ticker`.
+        Prevents sibling slot managers sharing account-wide fills/positions from overwriting
+        another slot's offset-adjusted gauges or double-emitting round-trip counters.
+        """
+        if not isinstance(ticker, str) or not ticker.strip():
+            return False
+        if self._prometheus_owned_ticker is not None:
+            return ticker == self._prometheus_owned_ticker
+        return True
+
+    def get_prometheus_realized_pnl(self, ticker: str) -> float:
+        """Returns process-wide cumulative realized PnL in cents for Prometheus gauges."""
+        return self._prometheus_realized_offsets.get(ticker, 0.0) + self.pnl_tracker.get_realized_pnl(ticker)
+
+    def get_prometheus_fees_paid(self, ticker: str) -> float:
+        """Returns process-wide cumulative fees paid in cents for Prometheus gauges."""
+        return self._prometheus_fees_offsets.get(ticker, 0.0) + self.pnl_tracker.get_total_fees(ticker)
+
+    def publish_prometheus_pnl_metrics(self, ticker: str) -> None:
+        """Publishes offset-aware realized PnL and fees paid gauges for `ticker` if owned."""
+        if not self._should_publish_prometheus_ticker(ticker):
+            return
+        KALSHI_REALIZED_PNL_CENTS.labels(ticker=ticker).set(self.get_prometheus_realized_pnl(ticker))
+        KALSHI_FEES_PAID_CENTS.labels(ticker=ticker).set(self.get_prometheus_fees_paid(ticker))
+
+    def set_prometheus_ticker_offsets(
+        self,
+        ticker: str,
+        realized_cents: float = 0.0,
+        fees_cents: float = 0.0,
+    ) -> None:
+        """
+        Seeds process-wide cumulative Prometheus baselines for a ticker re-entering a slot
+        so gauge updates do not reset earlier rotation sessions back to 0.0.
+        """
+        if not ticker:
+            return
+        if isinstance(realized_cents, (int, float)) and not isinstance(realized_cents, bool) and math.isfinite(realized_cents):
+            self._prometheus_realized_offsets[ticker] = float(realized_cents)
+        if isinstance(fees_cents, (int, float)) and not isinstance(fees_cents, bool) and math.isfinite(fees_cents):
+            self._prometheus_fees_offsets[ticker] = float(fees_cents)
+
+    def _sync_round_trip_prometheus_counters(
+        self,
+        ticker: str,
+        session_id: str,
+        session_counts: Dict[str, int],
+    ) -> None:
+        """
+        Monotonically emits KALSHI_ROUND_TRIPS_TOTAL deltas for a rotation session without
+        double-counting or overcounting when chronological FIFO rebuilds reclassify an outcome.
+        """
+        if not self._should_publish_prometheus_ticker(ticker):
+            return
+        key = (ticker, session_id)
+        emitted = self._emitted_round_trips.setdefault(key, {"profit": 0, "loss": 0, "scratch": 0})
+        outcomes = ("profit", "loss", "scratch")
+        current_counts = {o: max(0, int(session_counts.get(o, 0) or 0)) for o in outcomes}
+
+        total_emitted = sum(emitted.values())
+        total_current = sum(current_counts.values())
+        remaining_budget = max(0, total_current - total_emitted)
+
+        if any(current_counts[o] < emitted[o] for o in outcomes):
+            logger.warning(
+                f"FIFO rebuild reclassified round-trip outcomes for {ticker} (session {session_id}): "
+                f"emitted={emitted}, rebuilt={current_counts}; capping counter deltas to remaining budget={remaining_budget}."
+            )
+
+        for outcome in outcomes:
+            if remaining_budget <= 0:
+                break
+            raw_delta = current_counts[outcome] - emitted[outcome]
+            if raw_delta > 0:
+                emit_delta = min(raw_delta, remaining_budget)
+                counter = KALSHI_ROUND_TRIPS_TOTAL.labels(ticker=ticker, outcome=outcome)
+                if emit_delta == 1:
+                    counter.inc()
+                else:
+                    counter.inc(emit_delta)
+                emitted[outcome] += emit_delta
+                remaining_budget -= emit_delta
+
+        # Publish correction-aware authoritative outcome totals (reflects FIFO reclassifications
+        # accurately without ever decrementing the monotonic KALSHI_ROUND_TRIPS_TOTAL Counter).
+        ticker_totals = {o: 0 for o in outcomes}
+        found_session = False
+        for (sess_ticker, sess_id), counts in self._session_round_trip_counts.items():
+            if sess_ticker != ticker:
+                continue
+            if sess_id == session_id:
+                found_session = True
+                src = current_counts
+            else:
+                src = counts
+            for o in outcomes:
+                ticker_totals[o] += max(0, int(src.get(o, 0) or 0))
+        if not found_session:
+            for o in outcomes:
+                ticker_totals[o] += current_counts[o]
+        for outcome in outcomes:
+            KALSHI_ROUND_TRIPS_CURRENT.labels(ticker=ticker, outcome=outcome).set(ticker_totals[outcome])
 
     def get_last_fill_time(self, ticker: Optional[str] = None) -> float:
         """Returns the unix timestamp of the most recent fill for the ticker (or globally)."""
@@ -475,13 +599,14 @@ class InventoryManager:
 
         # Publish Prometheus metrics immediately so dashboards reflect state without waiting for fills/ticks
         for t in all_affected_tickers:
+            if not self._should_publish_prometheus_ticker(t):
+                continue
             pos_val = self.positions.get(t, 0)
             try:
                 BOT_INVENTORY_NET_POSITION.labels(ticker=t).set(pos_val)
                 BOT_PNL_CENTS.labels(ticker=t).set(self.balance_cents)
-                KALSHI_REALIZED_PNL_CENTS.labels(ticker=t).set(self.pnl_tracker.get_realized_pnl(t))
+                self.publish_prometheus_pnl_metrics(t)
                 KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=t).set(self.pnl_tracker.get_unrealized_pnl(t))
-                KALSHI_FEES_PAID_CENTS.labels(ticker=t).set(self.pnl_tracker.get_total_fees(t))
                 KALSHI_PORTFOLIO_VALUE_CENTS.set(self.get_portfolio_value(t))
                 KALSHI_POSITIONS_VALUE_CENTS.labels(ticker=t).set(self.get_positions_value(t))
             except Exception as e:
@@ -1431,6 +1556,16 @@ class InventoryManager:
                 f"Rebuilding FIFO lot accounting in chronological order across {len(self._recorded_fills)} fills."
             )
             self._rebuild_ticker_accounting(ticker)
+            rebuilt_counts = {
+                "profit": market.winning_trades_count,
+                "loss": market.losing_trades_count,
+                "scratch": market.scratch_trades_count,
+            }
+            self._session_round_trip_counts[(ticker, market.rotation_session_id)] = dict(rebuilt_counts)
+            try:
+                self._sync_round_trip_prometheus_counters(ticker, market.rotation_session_id, rebuilt_counts)
+            except Exception as e:
+                logger.debug(f"Prometheus round trip counter update skipped: {e}")
         else:
             # In-order execution: record directly into FIFO tracker
             pnl_impact = self.pnl_tracker.record_fill(
@@ -1442,23 +1577,29 @@ class InventoryManager:
                 fee_cents=fee,
                 timestamp=fill_time,
             )
+            sess_counts = self._session_round_trip_counts.setdefault(
+                (ticker, market.rotation_session_id),
+                {"profit": 0, "loss": 0, "scratch": 0},
+            )
+            for outcome in pnl_impact.get("matched_outcomes", []):
+                if outcome in sess_counts:
+                    sess_counts[outcome] += 1
             try:
-                for outcome in pnl_impact.get("matched_outcomes", []):
-                    KALSHI_ROUND_TRIPS_TOTAL.labels(ticker=ticker, outcome=outcome).inc()
+                self._sync_round_trip_prometheus_counters(ticker, market.rotation_session_id, sess_counts)
             except Exception as e:
                 logger.debug(f"Prometheus round trip counter update skipped: {e}")
 
-        # Update Prometheus metrics
-        try:
-            BOT_INVENTORY_NET_POSITION.labels(ticker=ticker).set(self.positions[ticker])
-            BOT_PNL_CENTS.labels(ticker=ticker).set(self.balance_cents)
-            KALSHI_REALIZED_PNL_CENTS.labels(ticker=ticker).set(self.pnl_tracker.get_realized_pnl(ticker))
-            KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=ticker).set(self.pnl_tracker.get_unrealized_pnl(ticker))
-            KALSHI_FEES_PAID_CENTS.labels(ticker=ticker).set(self.pnl_tracker.get_total_fees(ticker))
-            KALSHI_PORTFOLIO_VALUE_CENTS.set(self.get_portfolio_value(ticker))
-            KALSHI_POSITIONS_VALUE_CENTS.labels(ticker=ticker).set(self.get_positions_value(ticker))
-        except Exception as e:
-            logger.debug(f"Prometheus metric update skipped: {e}")
+        # Update Prometheus metrics (only when this manager owns telemetry for ticker)
+        if self._should_publish_prometheus_ticker(ticker):
+            try:
+                BOT_INVENTORY_NET_POSITION.labels(ticker=ticker).set(self.positions[ticker])
+                BOT_PNL_CENTS.labels(ticker=ticker).set(self.balance_cents)
+                self.publish_prometheus_pnl_metrics(ticker)
+                KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=ticker).set(self.pnl_tracker.get_unrealized_pnl(ticker))
+                KALSHI_PORTFOLIO_VALUE_CENTS.set(self.get_portfolio_value(ticker))
+                KALSHI_POSITIONS_VALUE_CENTS.labels(ticker=ticker).set(self.get_positions_value(ticker))
+            except Exception as e:
+                logger.debug(f"Prometheus metric update skipped: {e}")
 
         logger.info(
             f"Fill processed for {ticker}: {action} {count} {side} @ {price}c. "
@@ -1472,12 +1613,13 @@ class InventoryManager:
         """
         self._last_mid_prices[ticker] = float(mid_price)
         unrealized = self.pnl_tracker.update_mid_price(ticker, mid_price)
-        try:
-            KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=ticker).set(unrealized)
-            KALSHI_POSITIONS_VALUE_CENTS.labels(ticker=ticker).set(self.get_positions_value(ticker))
-            KALSHI_PORTFOLIO_VALUE_CENTS.set(self.get_portfolio_value(ticker))
-        except Exception as e:
-            logger.debug(f"Prometheus unrealized/portfolio metric update skipped: {e}")
+        if self._should_publish_prometheus_ticker(ticker):
+            try:
+                KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=ticker).set(unrealized)
+                KALSHI_POSITIONS_VALUE_CENTS.labels(ticker=ticker).set(self.get_positions_value(ticker))
+                KALSHI_PORTFOLIO_VALUE_CENTS.set(self.get_portfolio_value(ticker))
+            except Exception as e:
+                logger.debug(f"Prometheus unrealized/portfolio metric update skipped: {e}")
         return unrealized
 
     def _ticker_value(self, ticker: str) -> Optional[float]:

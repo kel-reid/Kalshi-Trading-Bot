@@ -531,7 +531,11 @@ class AvellanedaStoikovBot:
         # Core Managers
         self.ws_client = KalshiWebsocketClient()
         self.ob_manager = OrderbookManager(self.ws_client)
-        self.inv_manager = InventoryManager(self.ws_client, fill_spool_path=fill_spool_path)
+        self.inv_manager = InventoryManager(
+            self.ws_client,
+            fill_spool_path=fill_spool_path,
+            owned_ticker=self.ticker,
+        )
         self.om = OrderManager()
         self.inv_manager.rate_limiter = getattr(self.om, "rate_limiter", None)
         self.inv_manager.portfolio_rate_limiter = getattr(self.om, "portfolio_rate_limiter", None)
@@ -1702,8 +1706,11 @@ class AvellanedaStoikovBot:
         BOT_PNL_CENTS.labels(ticker=self.ticker).set(balance)
 
         try:
-            KALSHI_REALIZED_PNL_CENTS.labels(ticker=self.ticker).set(self.inv_manager.pnl_tracker.get_realized_pnl(self.ticker))
-            KALSHI_FEES_PAID_CENTS.labels(ticker=self.ticker).set(self.inv_manager.pnl_tracker.get_total_fees(self.ticker))
+            if isinstance(self.inv_manager, InventoryManager):
+                self.inv_manager.publish_prometheus_pnl_metrics(self.ticker)
+            else:
+                KALSHI_REALIZED_PNL_CENTS.labels(ticker=self.ticker).set(self.inv_manager.pnl_tracker.get_realized_pnl(self.ticker))
+                KALSHI_FEES_PAID_CENTS.labels(ticker=self.ticker).set(self.inv_manager.pnl_tracker.get_total_fees(self.ticker))
         except Exception as e_m:
             logger.debug(f"Telemetry update skipped for {self.ticker}: {e_m}")
 
@@ -3798,6 +3805,9 @@ class AvellanedaStoikovBot:
             logger.error(f"Aborting rotation: fill or unconfirmed position during anchor teardown for {old_ticker}.")
             return False
         self.ticker = new_ticker
+        set_owned_ticker = getattr(self.inv_manager, "set_prometheus_owned_ticker", None)
+        if callable(set_owned_ticker):
+            set_owned_ticker(new_ticker)
         self.exchange_index = new_exchange_index
         self._consecutive_hedge_failures = 0
         self._starvation_start_time = None
