@@ -515,6 +515,9 @@ async def main():
                 inv._balance_cache = shared_balance_cache
                 inv._balance_cache_ttl = shared_balance_cache_ttl
             inv._global_pnl_provider = _get_pooled_global_pnl_summary
+            set_owned_ticker = getattr(inv, "set_prometheus_owned_ticker", None)
+            if callable(set_owned_ticker) and getattr(bot_instance, "ticker", None):
+                set_owned_ticker(bot_instance.ticker)
 
     for b in bots:
         _share_orchestrator_resources(b)
