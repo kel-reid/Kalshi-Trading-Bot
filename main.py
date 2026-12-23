@@ -436,6 +436,7 @@ async def main():
         "unrealized_pnl_cents": 0.0,
         "total_fees_cents": 0.0,
     }
+    completed_ticker_pnl: dict[str, dict[str, float]] = {}
     finalized_visit_ids: set[int] = set()
     next_visit_id: int = 0
     non_slot_pnl_by_ticker: dict[str, dict[str, float]] = {}
@@ -619,9 +620,18 @@ async def main():
                     if visit_key not in finalized_visit_ids:
                         fin_summary = finished_tracker.get_market_summary(finished_bot.ticker)
                         if isinstance(fin_summary, dict):
-                            completed_slot_pnl["realized_pnl_cents"] += float(fin_summary.get("realized_pnl_cents", 0.0) or 0.0)
-                            completed_slot_pnl["unrealized_pnl_cents"] += float(fin_summary.get("unrealized_pnl_cents", 0.0) or 0.0)
-                            completed_slot_pnl["total_fees_cents"] += float(fin_summary.get("total_fees_cents", 0.0) or 0.0)
+                            fin_real = float(fin_summary.get("realized_pnl_cents", 0.0) or 0.0)
+                            fin_unreal = float(fin_summary.get("unrealized_pnl_cents", 0.0) or 0.0)
+                            fin_fees = float(fin_summary.get("total_fees_cents", 0.0) or 0.0)
+                            completed_slot_pnl["realized_pnl_cents"] += fin_real
+                            completed_slot_pnl["unrealized_pnl_cents"] += fin_unreal
+                            completed_slot_pnl["total_fees_cents"] += fin_fees
+                            prev_ticker_pnl = completed_ticker_pnl.setdefault(
+                                finished_bot.ticker,
+                                {"realized_pnl_cents": 0.0, "total_fees_cents": 0.0},
+                            )
+                            prev_ticker_pnl["realized_pnl_cents"] += fin_real
+                            prev_ticker_pnl["total_fees_cents"] += fin_fees
                             finalized_visit_ids.add(visit_key)
                             non_slot_pnl_by_ticker.pop(finished_bot.ticker, None)
                 yielded_off_slate = bool(getattr(finished_bot, "_yielded_off_slate", False))
@@ -688,6 +698,15 @@ async def main():
                         fill_spool_path=str(base_spool.with_name(f"{base_spool.stem}_slot{slot_idx}{base_spool.suffix}")),
                     )
                     _share_orchestrator_resources(new_bot)
+                    prev_ticker_totals = completed_ticker_pnl.get(replacement)
+                    if prev_ticker_totals and getattr(new_bot, "inv_manager", None) is not None:
+                        setter = getattr(new_bot.inv_manager, "set_prometheus_ticker_offsets", None)
+                        if callable(setter):
+                            setter(
+                                replacement,
+                                realized_cents=prev_ticker_totals["realized_pnl_cents"],
+                                fees_cents=prev_ticker_totals["total_fees_cents"],
+                            )
                     bots.append(new_bot)
                     if getattr(killer, "om", None) is finished_bot.om:
                         killer = KillSwitch(new_bot.om)
