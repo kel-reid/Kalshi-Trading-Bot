@@ -724,6 +724,10 @@ def test_fetch_daily_metrics_real_sql_handles_mixed_ids_and_pre_session_cohort()
         def fetchall(self):
             return [dict(row) for row in self._cur.fetchall()]
 
+        @property
+        def description(self):
+            return self._cur.description
+
     class _SQLiteDBConn:
         def __init__(self):
             self.conn = sqlite3.connect(":memory:")
@@ -743,6 +747,8 @@ def test_fetch_daily_metrics_real_sql_handles_mixed_ids_and_pre_session_cohort()
             realized_pnl_cents REAL NOT NULL,
             unrealized_pnl_cents REAL NOT NULL,
             total_fees_cents REAL DEFAULT 0,
+            session_start_realized_cents REAL DEFAULT 0,
+            session_start_fees_cents REAL DEFAULT 0,
             inventory_at_snapshot INTEGER NOT NULL,
             rotation_session_id TEXT NOT NULL
         );
@@ -776,7 +782,8 @@ def test_fetch_daily_metrics_real_sql_handles_mixed_ids_and_pre_session_cohort()
             fee_dollars REAL,
             created_time TEXT,
             ts REAL,
-            ts_ms REAL
+            ts_ms REAL,
+            post_position REAL
         );
         """
     )
@@ -857,6 +864,10 @@ def _make_sqlite_report_db():
         def fetchall(self):
             return [dict(row) for row in self._cur.fetchall()]
 
+        @property
+        def description(self):
+            return self._cur.description
+
     class _SQLiteDBConn:
         def __init__(self):
             self.conn = sqlite3.connect(":memory:")
@@ -875,6 +886,8 @@ def _make_sqlite_report_db():
             realized_pnl_cents REAL NOT NULL,
             unrealized_pnl_cents REAL NOT NULL,
             total_fees_cents REAL DEFAULT 0,
+            session_start_realized_cents REAL DEFAULT 0,
+            session_start_fees_cents REAL DEFAULT 0,
             inventory_at_snapshot INTEGER NOT NULL,
             rotation_session_id TEXT NOT NULL
         );
@@ -908,7 +921,8 @@ def _make_sqlite_report_db():
             fee_dollars REAL,
             created_time TEXT,
             ts REAL,
-            ts_ms REAL
+            ts_ms REAL,
+            post_position REAL
         );
         """
     )
@@ -1087,5 +1101,131 @@ def test_generate_recommendations_low_sample_size_and_no_stale_hardcoded_spread(
     assert any("Secondary Consensus" in r for r in recs_large)
     assert all("from 2¢ to 6¢" not in r for r in recs_large)
     assert all(" or " not in r.lower() for r in recs_large)
+
+
+def test_stale_pre_midnight_closed_position_does_not_fabricate_unrealized_pnl():
+    """
+    Comment 1 regression:
+    - KXSTALE: yesterday's last snapshot had -64.68c unrealized (inv=-5), a pre-midnight closing fill
+      flattened post_position=0 before 05:00Z, and a restarted process records flat snapshots today.
+      Today's unrealized_delta must be 0.0 (not +64.68c).
+    - KXRESTART-CARRY: yesterday's last snapshot had -20c unrealized (inv=-5), NO pre-midnight flattening
+      fill occurred, and a restarted process hydrates inv=-5 today then closes it to 0.
+      Today's unrealized_delta must still be +20c (preserving genuine cross-midnight carryover).
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    def _ts(iso_s: str) -> float:
+        return datetime.datetime.fromisoformat(iso_s).timestamp()
+
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            # KXSTALE: closed before 05:00Z (midnight ET), restarted flat today
+            ("KXSTALE", "2026-12-22T04:50:00+00:00", 0.0, -64.68, 2.18, -5, "sess-old"),
+            ("KXSTALE", "2026-12-22T05:10:00+00:00", 0.0, 0.0, 0.0, 0, "sess-new"),
+            # KXRESTART-CARRY: position survived restart across midnight, closed inside today
+            ("KXRESTART-CARRY", "2026-12-22T04:50:00+00:00", 0.0, -20.0, 2.0, -5, "sess-rc-old"),
+            ("KXRESTART-CARRY", "2026-12-22T05:05:00+00:00", 0.0, -20.0, 0.0, -5, "sess-rc-new"),
+            ("KXRESTART-CARRY", "2026-12-22T05:15:00+00:00", -15.0, 0.0, 2.0, 0, "sess-rc-new"),
+        ],
+    )
+    raw.executemany(
+        "INSERT INTO kalshi_fills (fill_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts, post_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # Flattening fill at 04:55Z (after 04:50Z snapshot, before 05:00Z midnight ET)
+            ("f-stale-close", "KXSTALE", "yes", "buy", 1, 5.0, 0.58, 0.0853, _ts("2026-12-22T04:55:00+00:00"), 0.0),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+    assert metrics["tickers"]["KXSTALE"]["unrealized_delta_cents"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["tickers"]["KXSTALE"]["net_pnl_cents"] == pytest.approx(0.0, abs=1e-6)
+
+    rc = metrics["tickers"]["KXRESTART-CARRY"]
+    assert rc["realized_delta_cents"] == pytest.approx(-15.0, abs=1e-6)
+    assert rc["unrealized_delta_cents"] == pytest.approx(20.0, abs=1e-6)
+    assert rc["net_pnl_cents"] == pytest.approx(5.0, abs=1e-6)
+
+
+def test_retained_in_process_cumulative_session_baselines_not_double_counted():
+    """
+    Comment 2 regression:
+    - KXRETAINED: in-process reset_market_session() retains yesterday's 10c realized / 2c fees in
+      session_start_realized_cents / session_start_fees_cents.
+      Session 2 today has 0 fills (ends at 10c / 2c) -> must report 0c realized / 0c fees.
+      Session 3 today earns +5c on 1c fees (ends at 15c / 3c, baseline 10c / 2c) -> must report +5c / 1c.
+    - KXRESTART: process restart resets session_start_* to 0.0 -> Session 2 ending at -34.28c / 4.28c
+      reports -34.28c / 4.28c (not subtracted from prior session's +40.65c).
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, session_start_realized_cents, session_start_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # Yesterday's session on KXRETAINED
+            ("KXRETAINED", "2026-12-22T03:00:00+00:00", 10.0, 0.0, 2.0, 0.0, 0.0, 0, "sess-ret-yest"),
+            # Today Session 2 (returning ticker, 0 trades today -> retained 10c / 2c)
+            ("KXRETAINED", "2026-12-22T10:00:00+00:00", 10.0, 0.0, 2.0, 10.0, 2.0, 0, "sess-ret-2"),
+            # Today Session 3 (+5c realized, +1c fees on top of 10c / 2c baseline)
+            ("KXRETAINED", "2026-12-22T12:00:00+00:00", 15.0, 0.0, 3.0, 10.0, 2.0, 0, "sess-ret-3"),
+            # Process restart: Session 1 (+40.65c / 4.35c) then restarted Session 2 (-34.28c / 4.28c, baseline 0)
+            ("KXRESTART", "2026-12-22T10:00:00+00:00", 40.65, 0.0, 4.35, 0.0, 0.0, 0, "sess-rst-1"),
+            ("KXRESTART", "2026-12-22T12:00:00+00:00", -34.28, 0.0, 4.28, 0.0, 0.0, 0, "sess-rst-2"),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+    ret = metrics["tickers"]["KXRETAINED"]
+    assert ret["realized_delta_cents"] == pytest.approx(5.0, abs=1e-6)
+    assert ret["fees_delta_cents"] == pytest.approx(1.0, abs=1e-6)
+
+    rst = metrics["tickers"]["KXRESTART"]
+    assert rst["realized_delta_cents"] == pytest.approx(6.37, abs=1e-6)
+    assert rst["fees_delta_cents"] == pytest.approx(8.63, abs=1e-6)
+
+
+def test_fractional_carryover_bypasses_fifo_realized_override():
+    """
+    Comment 3 regression:
+    Carry 0.5 YES bought yesterday @ 40c, marked @ 50c (+5c unrealized, truncated to int(0.5)==0 in
+    pnl_attribution). Today: sell 0.5 @ 60c (post_position=0.0), then buy 0.5 @ 50c (post_position=0.5).
+    Snapshot realized delta = +10c, unrealized delta = -5c -> daily net = +5c.
+    Daily FIFO would match sell@60c and buy@50c for +5c and wrongly yield 0c net if override fired.
+    """
+    db = _make_sqlite_report_db()
+    raw = db.conn
+
+    def _ts(iso_s: str) -> float:
+        return datetime.datetime.fromisoformat(iso_s).timestamp()
+
+    raw.executemany(
+        "INSERT INTO pnl_attribution (ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents, total_fees_cents, inventory_at_snapshot, rotation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            # Truncated int(0.5) == 0 in inventory_at_snapshot!
+            ("KXFRAC", "2026-12-22T04:55:00+00:00", 0.0, 5.0, 0.0, 0, "sess-frac"),
+            ("KXFRAC", "2026-12-22T12:00:00+00:00", 10.0, 0.0, 0.0, 0, "sess-frac"),
+        ],
+    )
+    raw.executemany(
+        "INSERT INTO kalshi_fills (fill_id, market_ticker, side, action, is_taker, quantity, yes_price_dollars, fee_dollars, ts, post_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("f-frac-pre", "KXFRAC", "yes", "buy", 0, 0.5, 0.40, 0.0, _ts("2026-12-22T04:00:00+00:00"), 0.5),
+            ("f-frac-1", "KXFRAC", "yes", "sell", 0, 0.5, 0.60, 0.0, _ts("2026-12-22T10:00:00+00:00"), 0.0),
+            ("f-frac-2", "KXFRAC", "yes", "buy", 0, 0.5, 0.50, 0.0, _ts("2026-12-22T11:00:00+00:00"), 0.5),
+        ],
+    )
+    raw.commit()
+
+    metrics = fetch_daily_metrics(db, target_date=datetime.date(2026, 12, 22), tz_name="America/New_York")
+    t = metrics["tickers"]["KXFRAC"]
+    assert t["realized_delta_cents"] == pytest.approx(10.0, abs=1e-6)
+    assert t["unrealized_delta_cents"] == pytest.approx(-5.0, abs=1e-6)
+    assert t["net_pnl_cents"] == pytest.approx(5.0, abs=1e-6)
+
 
 
