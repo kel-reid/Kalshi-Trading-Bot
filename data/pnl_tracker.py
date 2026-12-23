@@ -549,6 +549,8 @@ class PnLTracker:
             "total_pnl_cents": total_pnl,
             "total_fees_cents": total_fees,
             "session_fees_cents": session_fees,
+            "session_start_realized_cents": round(market.session_start_realized_cents, 4),
+            "session_start_fees_cents": round(market.session_start_fees_cents, 4),
             "reconciliation_adjustment_cents": round(market.reconciliation_adjustment_cents, 4),
             "session_reconciliation_adjustment_cents": round(market.reconciliation_adjustment_cents - market.session_start_reconciliation_adj_cents, 4),
             "rotation_count": market.rotation_count,

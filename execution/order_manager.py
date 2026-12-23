@@ -266,9 +266,17 @@ class OrderManager:
                         realized_pnl_cents NUMERIC(12, 4) NOT NULL,
                         unrealized_pnl_cents NUMERIC(12, 4) NOT NULL,
                         total_fees_cents NUMERIC(12, 4) DEFAULT 0,
+                        session_start_realized_cents NUMERIC(12, 4) DEFAULT NULL,
+                        session_start_fees_cents NUMERIC(12, 4) DEFAULT NULL,
                         inventory_at_snapshot INT NOT NULL,
                         rotation_session_id UUID NOT NULL
                     )
+                ''')
+                cursor.execute('''
+                    ALTER TABLE pnl_attribution ADD COLUMN IF NOT EXISTS session_start_realized_cents NUMERIC(12, 4) DEFAULT NULL
+                ''')
+                cursor.execute('''
+                    ALTER TABLE pnl_attribution ADD COLUMN IF NOT EXISTS session_start_fees_cents NUMERIC(12, 4) DEFAULT NULL
                 ''')
                 cursor.execute('''
                     CREATE INDEX IF NOT EXISTS idx_pnl_attribution_ticker_time 
@@ -283,7 +291,9 @@ class OrderManager:
         unrealized_pnl_cents: float,
         total_fees_cents: float,
         inventory: int,
-        rotation_session_id: str
+        rotation_session_id: str,
+        session_start_realized_cents: float = 0.0,
+        session_start_fees_cents: float = 0.0,
     ):
         """Persists a real-time PnL attribution snapshot into PostgreSQL."""
         try:
@@ -299,8 +309,9 @@ class OrderManager:
                     cursor.execute('''
                         INSERT INTO pnl_attribution (
                             ticker, timestamp, realized_pnl_cents, unrealized_pnl_cents,
-                            total_fees_cents, inventory_at_snapshot, rotation_session_id
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            total_fees_cents, inventory_at_snapshot, rotation_session_id,
+                            session_start_realized_cents, session_start_fees_cents
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ''', (
                         ticker,
                         now,
@@ -308,7 +319,9 @@ class OrderManager:
                         round(float(unrealized_pnl_cents), 4),
                         round(float(total_fees_cents), 4),
                         int(inventory),
-                        valid_uuid
+                        valid_uuid,
+                        round(float(session_start_realized_cents), 4),
+                        round(float(session_start_fees_cents), 4),
                     ))
                     conn.commit()
         except Exception as e:
@@ -321,7 +334,9 @@ class OrderManager:
         unrealized_pnl_cents: float,
         total_fees_cents: float,
         inventory: int,
-        rotation_session_id: str
+        rotation_session_id: str,
+        session_start_realized_cents: float = 0.0,
+        session_start_fees_cents: float = 0.0,
     ):
         """Persists a real-time PnL attribution snapshot asynchronously without blocking the event loop."""
         return await asyncio.to_thread(
@@ -331,7 +346,9 @@ class OrderManager:
             unrealized_pnl_cents=unrealized_pnl_cents,
             total_fees_cents=total_fees_cents,
             inventory=inventory,
-            rotation_session_id=rotation_session_id
+            rotation_session_id=rotation_session_id,
+            session_start_realized_cents=session_start_realized_cents,
+            session_start_fees_cents=session_start_fees_cents,
         )
 
     def _update_db_order_status(self, client_order_id: str, status: str, kalshi_order_id: str = None, order_details: dict = None, exchange_index: int = None):

@@ -3606,7 +3606,9 @@ class AvellanedaStoikovBot:
                     unrealized_pnl_cents=pnl_summary.get("unrealized_pnl_cents", 0.0),
                     total_fees_cents=pnl_summary.get("total_fees_cents", 0.0),
                     inventory=current_inventory,
-                    rotation_session_id=pnl_summary.get("rotation_session_id", "")
+                    rotation_session_id=pnl_summary.get("rotation_session_id", ""),
+                    session_start_realized_cents=pnl_summary.get("session_start_realized_cents", 0.0),
+                    session_start_fees_cents=pnl_summary.get("session_start_fees_cents", 0.0),
                 )
             )
             self._snapshot_task = snap_task
@@ -3743,7 +3745,9 @@ class AvellanedaStoikovBot:
                 unrealized_pnl_cents=pnl_summary.get("unrealized_pnl_cents", 0.0),
                 total_fees_cents=pnl_summary.get("total_fees_cents", 0.0),
                 inventory=self.inv_manager.get_position(old_ticker),
-                rotation_session_id=pnl_summary.get("rotation_session_id", "")
+                rotation_session_id=pnl_summary.get("rotation_session_id", ""),
+                session_start_realized_cents=pnl_summary.get("session_start_realized_cents", 0.0),
+                session_start_fees_cents=pnl_summary.get("session_start_fees_cents", 0.0),
             )
         except Exception as e:
             logger.error(f"Failed to record rotation PnL snapshot for {old_ticker}: {e}")
@@ -4194,7 +4198,9 @@ class AvellanedaStoikovBot:
                 unrealized_pnl_cents=pnl_summary.get("unrealized_pnl_cents", 0.0),
                 total_fees_cents=pnl_summary.get("total_fees_cents", 0.0),
                 inventory=self.inv_manager.get_position(self.ticker),
-                rotation_session_id=pnl_summary.get("rotation_session_id", "")
+                rotation_session_id=pnl_summary.get("rotation_session_id", ""),
+                session_start_realized_cents=pnl_summary.get("session_start_realized_cents", 0.0),
+                session_start_fees_cents=pnl_summary.get("session_start_fees_cents", 0.0),
             )
         except Exception as e:
             logger.error(f"Failed to record shutdown PnL snapshot for {self.ticker}: {e}")

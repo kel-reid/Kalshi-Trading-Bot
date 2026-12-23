@@ -130,7 +130,9 @@ class TestOrderManagerPnLPersistence:
                 unrealized_pnl_cents=10.0,
                 total_fees_cents=2.0,
                 inventory=2,
-                rotation_session_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                rotation_session_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                session_start_realized_cents=0.0,
+                session_start_fees_cents=0.0,
             )
 
     def test_record_pnl_snapshot_exception_handled(self):
