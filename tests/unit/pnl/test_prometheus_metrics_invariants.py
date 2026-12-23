@@ -176,24 +176,36 @@ def test_round_trip_counter_across_reset_market_session_and_rebuild():
 
 def test_round_trip_counter_caps_total_on_fifo_outcome_reclassification():
     """
-    Regression test for CodeRabbit PR #109 finding #1 (Option 1):
+    Regression test for CodeRabbit PR #109 finding #1:
     When a delayed out-of-order fill triggers chronological FIFO replay and reclassifies an
-    already-emitted profit round-trip into a loss, total emitted KALSHI_ROUND_TRIPS_TOTAL
-    must stay bounded by total completed accounting matches (no overcounting), while still
-    emitting subsequent genuine round-trips accurately.
+    already-emitted profit round-trip into a loss:
+    - Monotonic KALSHI_ROUND_TRIPS_TOTAL stays bounded by total completed accounting matches
+      without decrementing the Counter or overcounting.
+    - Companion correction-aware Gauge KALSHI_ROUND_TRIPS_CURRENT publishes exact authoritative
+      per-outcome totals both immediately after replay (profit=0, loss=1) and after subsequent
+      fills (profit=0, loss=2).
     """
     mock_ws = MagicMock()
     im = InventoryManager(mock_ws)
     ticker = "KXRECLASSIFY-PROM"
 
     emitted = {"profit": 0, "loss": 0, "scratch": 0}
+    current_gauge = {"profit": 0, "loss": 0, "scratch": 0}
 
     def _fake_labels(ticker=None, outcome=None):
         ctr = MagicMock()
         ctr.inc.side_effect = lambda amount=1: emitted.__setitem__(outcome, emitted[outcome] + amount)
         return ctr
 
-    with patch("data.inventory_manager.KALSHI_ROUND_TRIPS_TOTAL.labels", side_effect=_fake_labels):
+    def _fake_current_labels(ticker=None, outcome=None):
+        g = MagicMock()
+        g.set.side_effect = lambda val: current_gauge.__setitem__(outcome, val)
+        return g
+
+    with (
+        patch("data.inventory_manager.KALSHI_ROUND_TRIPS_TOTAL.labels", side_effect=_fake_labels),
+        patch("data.inventory_manager.KALSHI_ROUND_TRIPS_CURRENT.labels", side_effect=_fake_current_labels),
+    ):
         # 1. In-order buy @ 50c (T+20), sell @ 60c (T+30) -> emits 1 profit
         im._handle_fill({
             "fill_id": "rc-1", "market_ticker": ticker, "action": "buy", "side": "yes",
@@ -205,6 +217,7 @@ def test_round_trip_counter_caps_total_on_fifo_outcome_reclassification():
         })
         assert emitted == {"profit": 1, "loss": 0, "scratch": 0}
         assert sum(emitted.values()) == 1
+        assert current_gauge == {"profit": 1, "loss": 0, "scratch": 0}
 
         # 2. Delayed earlier buy @ 70c (T+10) -> rebuild matches sell @ 60c against buy @ 70c (0 profit, 1 loss)
         im._handle_fill({
@@ -214,9 +227,10 @@ def test_round_trip_counter_caps_total_on_fifo_outcome_reclassification():
         market = im.pnl_tracker.get_or_create_market(ticker)
         assert market.winning_trades_count == 0
         assert market.losing_trades_count == 1
-        # Total emitted must NOT increase to 2 on reclassification
+        # Counter must NOT overcount or decrement; correction-aware Gauge reflects exact rebuilt outcomes
         assert emitted == {"profit": 1, "loss": 0, "scratch": 0}
         assert sum(emitted.values()) == 1
+        assert current_gauge == {"profit": 0, "loss": 1, "scratch": 0}
 
         # 3. Next genuine round-trip closes the remaining buy @ 50c at 45c -> accounting now has 2 losses
         im._handle_fill({
@@ -226,6 +240,7 @@ def test_round_trip_counter_caps_total_on_fifo_outcome_reclassification():
         assert market.losing_trades_count == 2
         assert emitted == {"profit": 1, "loss": 1, "scratch": 0}
         assert sum(emitted.values()) == 2
+        assert current_gauge == {"profit": 0, "loss": 2, "scratch": 0}
 
 
 def test_multislot_owned_ticker_prevents_sibling_gauge_overwrites_and_double_roundtrips():

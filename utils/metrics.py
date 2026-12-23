@@ -67,6 +67,11 @@ KALSHI_ROUND_TRIPS_TOTAL = Counter(
     "Total count of completed round-trip trades",
     ["ticker", "outcome"]
 )
+KALSHI_ROUND_TRIPS_CURRENT = Gauge(
+    "kalshi_round_trips_current",
+    "Authoritative correction-aware count of completed round-trip trades per ticker and outcome after any chronological FIFO rebuilds",
+    ["ticker", "outcome"]
+)
 SAFEGUARD_EVENTS_TOTAL = Counter(
     "safeguard_events_total",
     "Total count of risk safeguard trigger events (e.g. price collar breach, expiry cutoff)",

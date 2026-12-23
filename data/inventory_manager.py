@@ -31,6 +31,7 @@ from utils.metrics import (
     KALSHI_UNREALIZED_PNL_CENTS,
     KALSHI_FEES_PAID_CENTS,
     KALSHI_ROUND_TRIPS_TOTAL,
+    KALSHI_ROUND_TRIPS_CURRENT,
     KALSHI_PORTFOLIO_VALUE_CENTS,
     KALSHI_POSITIONS_VALUE_CENTS,
 )
@@ -230,6 +231,26 @@ class InventoryManager:
                     counter.inc(emit_delta)
                 emitted[outcome] += emit_delta
                 remaining_budget -= emit_delta
+
+        # Publish correction-aware authoritative outcome totals (reflects FIFO reclassifications
+        # accurately without ever decrementing the monotonic KALSHI_ROUND_TRIPS_TOTAL Counter).
+        ticker_totals = {o: 0 for o in outcomes}
+        found_session = False
+        for (sess_ticker, sess_id), counts in self._session_round_trip_counts.items():
+            if sess_ticker != ticker:
+                continue
+            if sess_id == session_id:
+                found_session = True
+                src = current_counts
+            else:
+                src = counts
+            for o in outcomes:
+                ticker_totals[o] += max(0, int(src.get(o, 0) or 0))
+        if not found_session:
+            for o in outcomes:
+                ticker_totals[o] += current_counts[o]
+        for outcome in outcomes:
+            KALSHI_ROUND_TRIPS_CURRENT.labels(ticker=ticker, outcome=outcome).set(ticker_totals[outcome])
 
     def get_last_fill_time(self, ticker: Optional[str] = None) -> float:
         """Returns the unix timestamp of the most recent fill for the ticker (or globally)."""
