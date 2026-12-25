@@ -262,10 +262,116 @@ class TestPolymarketUSClient:
         assert len(positions) == 1
         assert positions[0].market_id == "nba-lal-bos"
         assert positions[0].net_quantity == Decimal("5")
+        # Aggregate `cost` must not be returned as per-contract avg_entry_price_dollars
+        assert positions[0].avg_entry_price_dollars is None
 
         balance = client.get_balance()
         assert balance.available_dollars == Decimal("250.50")
         assert balance.total_equity_dollars == Decimal("253.10")
+
+    def test_no_side_price_conversion_and_ambiguous_order_outcomes(self):
+        _, _, _, b64_32, _, _ = _generate_test_ed25519_material()
+        auth = PolymarketUSAuth(key_id="k-test", secret_key=b64_32)
+        mock_session = MagicMock()
+        client = PolymarketUSClient(auth=auth, session=mock_session)
+
+        # #7: side="no" @ $0.40 must submit YES wire price "0.60"
+        ok_resp = MagicMock(status_code=201, content=b'{"id": "o-no", "cumQuantity": "0", "leavesQuantity": "5"}')
+        ok_resp.json.return_value = {"id": "o-no", "cumQuantity": "0", "leavesQuantity": "5"}
+        mock_session.request.return_value = ok_resp
+        res_no = client.place_order(
+            NormalizedOrderRequest("nba-lal-bos", "buy", "no", Decimal("0.40"), Decimal("5"), client_order_id="cid-no")
+        )
+        assert res_no.status == "resting"
+        assert mock_session.request.call_args.kwargs["json"]["intent"] == "ORDER_INTENT_BUY_SHORT"
+        assert mock_session.request.call_args.kwargs["json"]["price"] == {"value": "0.6", "currency": "USD"}
+
+        # get_open_orders converts BUY_SHORT wire YES price 0.60 back to NO price 0.40
+        open_no_resp = MagicMock(status_code=200, content=b"{}")
+        open_no_resp.json.return_value = {
+            "orders": [{
+                "id": "o-no",
+                "marketSlug": "nba-lal-bos",
+                "intent": "ORDER_INTENT_BUY_SHORT",
+                "price": {"value": "0.60"},
+                "quantity": "5",
+                "leavesQuantity": "5",
+            }]
+        }
+        mock_session.request.return_value = open_no_resp
+        open_orders = client.get_open_orders("nba-lal-bos")
+        assert len(open_orders) == 1
+        assert open_orders[0].side == "no"
+        assert open_orders[0].price_dollars == Decimal("0.40")
+
+        # #8 & #9: HTML 502 and JSON 502 return status="unknown" and preserve client_order_id
+        html_502 = MagicMock(status_code=502, content=b"<html>Bad Gateway</html>", text="<html>Bad Gateway</html>")
+        html_502.json.side_effect = ValueError("not json")
+        mock_session.request.return_value = html_502
+        res_html = client.place_order(
+            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"), client_order_id="cid-502h")
+        )
+        assert res_html.status == "unknown"
+        assert res_html.client_order_id == "cid-502h"
+
+        json_502 = MagicMock(status_code=502, content=b'{"error": "upstream"}')
+        json_502.json.return_value = {"error": "upstream"}
+        mock_session.request.return_value = json_502
+        res_j502 = client.place_order(
+            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"), client_order_id="cid-502j")
+        )
+        assert res_j502.status == "unknown"
+        assert res_j502.client_order_id == "cid-502j"
+
+        # #10: Minimal ack {"id": "o1"} or empty 200 {} must return unknown, NOT resting
+        min_ack = MagicMock(status_code=201, content=b'{"id": "o1"}')
+        min_ack.json.return_value = {"id": "o1"}
+        mock_session.request.return_value = min_ack
+        res_ack = client.place_order(
+            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"), time_in_force="ioc", post_only=False)
+        )
+        assert res_ack.status == "unknown"
+        assert res_ack.order_id == "o1"
+        assert res_ack.remaining_quantity == Decimal("0")
+
+        empty_ok = MagicMock(status_code=200, content=b"{}")
+        empty_ok.json.return_value = {}
+        mock_session.request.return_value = empty_ok
+        res_empty = client.place_order(
+            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"))
+        )
+        assert res_empty.status == "unknown"
+        assert res_empty.order_id is None
+
+    def test_balance_preserves_numeric_zero_and_rejects_unusable_payloads(self):
+        _, _, _, b64_32, _, _ = _generate_test_ed25519_material()
+        auth = PolymarketUSAuth(key_id="k-test", secret_key=b64_32)
+        mock_session = MagicMock()
+        client = PolymarketUSClient(auth=auth, session=mock_session)
+
+        # #13: numeric 0 buyingPower must NOT fall through to currentBalance=100
+        zero_bp = MagicMock(status_code=200, content=b"{}")
+        zero_bp.json.return_value = {"balances": [{"buyingPower": 0, "currentBalance": 100}]}
+        mock_session.request.return_value = zero_bp
+        bal = client.get_balance()
+        assert bal.available_dollars == Decimal("0")
+        assert bal.total_equity_dollars == Decimal("100")
+
+        # Invalid truthy string "n/a" skips to next valid candidate; genuine zero total preserved
+        fallback_bp = MagicMock(status_code=200, content=b"{}")
+        fallback_bp.json.return_value = {"balances": [{"buyingPower": "n/a", "availableBalance": "12.50", "currentBalance": 0}]}
+        mock_session.request.return_value = fallback_bp
+        bal2 = client.get_balance()
+        assert bal2.available_dollars == Decimal("12.50")
+        assert bal2.total_equity_dollars == Decimal("0")
+
+        # #12: Empty / error-shaped balance payloads must raise ValueError instead of fabricating $0
+        for bad_payload in ({}, {"balances": []}, {"error": "unavailable"}):
+            bad_resp = MagicMock(status_code=200, content=b"{}")
+            bad_resp.json.return_value = bad_payload
+            mock_session.request.return_value = bad_resp
+            with pytest.raises(ValueError, match="no usable balance"):
+                client.get_balance()
 
 
 class TestPolymarketUSWebSocketClient:
@@ -323,8 +429,8 @@ class TestPolymarketUSWebSocketClient:
         )
         ws_client.register_subscription("ORDER")
         ws_client.add_message_handler(lambda msg: received.append(msg))
-        ws_client._running = True
 
+        # #4: Standalone connect_once() works without setting private _running
         asyncio.run(ws_client.connect_once())
 
         headers = captured_connect_kwargs["additional_headers"]
@@ -335,3 +441,144 @@ class TestPolymarketUSWebSocketClient:
         )
         assert sent_frames == [{"subscribe": {"requestId": "sub-order", "subscriptionType": "ORDER"}}]
         assert received == [{"type": "ORDER", "orderId": "o-1"}]
+
+    def test_ws_replay_snapshot_awaitable_handler_shutdown_race_and_backoff(self):
+        # #1 & #2: Concurrent subscribe during replay + custom __await__ Awaitable handler
+        custom_awaited = []
+
+        class _CustomAwaitable:
+            def __init__(self, msg):
+                self.msg = msg
+
+            def __await__(self):
+                async def _work():
+                    custom_awaited.append(self.msg)
+                return _work().__await__()
+
+        ws_client = PolymarketUSWebSocketClient(url="wss://example.test/ws", reconnect_base_seconds=0.1, reconnect_max_seconds=0.5)
+
+        class _MutatingReplayWS:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+                self._frames = [json.dumps({"type": "TRADE", "id": "t1"})]
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, data):
+                self.sent.append(json.loads(data))
+                # Mutate _subscriptions while replay is suspended
+                if len(self.sent) == 1:
+                    ws_client.register_subscription("POSITION")
+                    await asyncio.sleep(0)
+
+            async def close(self):
+                self.closed = True
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._frames:
+                    raise StopAsyncIteration
+                return self._frames.pop(0)
+
+        fake_ws = _MutatingReplayWS()
+        ws_client._connect_fn = lambda url, **kwargs: fake_ws
+        ws_client.register_subscription("ORDER")
+        ws_client.add_message_handler(lambda msg: _CustomAwaitable(msg))
+
+        asyncio.run(ws_client.connect_once())
+        assert len(fake_ws.sent) == 1
+        assert custom_awaited == [{"type": "TRADE", "id": "t1"}]
+
+        # #3: stop() during handshake rejects connection completion and closes socket
+        async def _test_shutdown_race():
+            handshake_entered = asyncio.Event()
+            release_handshake = asyncio.Event()
+            closed_flag = {"closed": False}
+
+            class _SlowWS:
+                async def __aenter__(self):
+                    handshake_entered.set()
+                    await release_handshake.wait()
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+                async def close(self):
+                    closed_flag["closed"] = True
+
+                async def send(self, data):
+                    raise AssertionError("Should not replay subscriptions after stop()")
+
+            c = PolymarketUSWebSocketClient(url="wss://example.test/ws", connect_fn=lambda url, **kw: _SlowWS())
+            task = asyncio.create_task(c.connect_once())
+            await handshake_entered.wait()
+            await c.stop()
+            release_handshake.set()
+            await task
+            assert not c.is_connected
+            assert closed_flag["closed"] is True
+
+        asyncio.run(_test_shutdown_race())
+
+        # #6: High attempt count must never raise OverflowError
+        delay = ws_client._compute_backoff_delay(2000)
+        assert 0.5 <= delay <= 0.625
+
+        # #5: Clean server close in run() applies backoff before reconnecting
+        async def _test_clean_close_backoff():
+            connect_calls = 0
+            sleep_calls = []
+
+            class _CleanCloseWS:
+                async def __aenter__(self):
+                    nonlocal connect_calls
+                    connect_calls += 1
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+                async def send(self, data):
+                    pass
+
+                async def close(self):
+                    pass
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    raise StopAsyncIteration
+
+            c = PolymarketUSWebSocketClient(
+                url="wss://example.test/ws",
+                reconnect_base_seconds=0.1,
+                reconnect_max_seconds=0.5,
+                connect_fn=lambda url, **kw: _CleanCloseWS(),
+            )
+            orig_sleep = asyncio.sleep
+
+            async def _fake_sleep(secs):
+                sleep_calls.append(secs)
+                if len(sleep_calls) >= 2:
+                    await c.stop()
+                await orig_sleep(0)
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(asyncio, "sleep", _fake_sleep)
+                await c.run()
+
+            assert connect_calls == 2
+            assert len(sleep_calls) == 2
+            assert sleep_calls[0] >= 0.1
+            assert sleep_calls[1] >= 0.2
+
+        asyncio.run(_test_clean_close_backoff())

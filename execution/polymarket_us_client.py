@@ -56,6 +56,8 @@ _ORDER_TYPE_MAP: Dict[str, str] = {
     "market": "ORDER_TYPE_MARKET",
 }
 
+_CONCLUSIVE_REJECT_STATUSES = {400, 401, 403, 404, 409, 422}
+
 
 def _to_decimal(raw: Any, default: Optional[Decimal] = None) -> Optional[Decimal]:
     """Safely converts wire strings, numbers, or {'value': ...} dicts into finite Decimal."""
@@ -70,6 +72,29 @@ def _to_decimal(raw: Any, default: Optional[Decimal] = None) -> Optional[Decimal
         return val
     except (InvalidOperation, ValueError, TypeError):
         return default
+
+
+def _first_valid_decimal(obj: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[Decimal]:
+    """Returns the first key in priority order that parses to a valid finite Decimal (preserving zero)."""
+    if not isinstance(obj, dict):
+        return None
+    for key in keys:
+        if key in obj:
+            parsed = _to_decimal(obj.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _safe_json(resp: requests.Response) -> Tuple[Any, bool]:
+    """Decodes JSON defensively without raising on HTML/plain-text responses."""
+    if not getattr(resp, "content", None):
+        return {}, False
+    try:
+        return resp.json(), True
+    except (ValueError, TypeError):
+        text = getattr(resp, "text", None)
+        return {"raw_text": text if isinstance(text, str) else ""}, False
 
 
 def map_intent(action: str, side: str) -> str:
@@ -275,8 +300,10 @@ class PolymarketUSClient:
             "clientOrderId": client_order_id,
         }
         if order_type_key == "limit" and price is not None:
+            # Polymarket US price.value always represents the long (YES) side price.
+            wire_price = (Decimal("1") - price) if str(request.side).strip().lower() == "no" else price
             payload["price"] = {
-                "value": format(price.normalize(), "f"),
+                "value": format(wire_price.normalize(), "f"),
                 "currency": "USD",
             }
         if request.post_only and order_type_key == "limit":
@@ -285,14 +312,15 @@ class PolymarketUSClient:
             payload["reduceOnly"] = True
 
         resp = self._request("POST", "/v1/orders", authenticated=True, json_body=payload)
-        raw = resp.json() if resp.content else {}
+        raw, is_valid_json = _safe_json(resp)
+        raw_dict = raw if isinstance(raw, dict) else {"body": raw}
 
-        if resp.status_code not in (200, 201):
+        if resp.status_code in _CONCLUSIVE_REJECT_STATUSES:
             logger.warning(
                 "Polymarket US order rejected (HTTP %s) for %s: %s",
                 resp.status_code,
                 slug,
-                raw,
+                raw_dict,
             )
             return NormalizedOrderResult(
                 venue=self.venue,
@@ -302,26 +330,75 @@ class PolymarketUSClient:
                 status="rejected",
                 filled_quantity=Decimal("0"),
                 remaining_quantity=Decimal("0"),
-                raw=raw if isinstance(raw, dict) else {"body": raw},
+                raw=raw_dict,
             )
 
-        order_obj = raw.get("order", raw) if isinstance(raw, dict) else {}
-        order_id = str(order_obj.get("id") or order_obj.get("orderId") or raw.get("id") or "") or None
-        filled_qty = _to_decimal(
-            order_obj.get("cumQuantity") or order_obj.get("filledQuantity") or order_obj.get("fill_count"),
-            default=Decimal("0"),
-        ) or Decimal("0")
-        remaining_qty = _to_decimal(
-            order_obj.get("leavesQuantity") or order_obj.get("remainingQuantity") or order_obj.get("remaining_count"),
-            default=max(Decimal("0"), qty - filled_qty),
-        ) or Decimal("0")
+        if resp.status_code not in (200, 201) or not is_valid_json or not isinstance(raw, dict):
+            logger.warning(
+                "Polymarket US order outcome ambiguous (HTTP %s, valid_json=%s) for %s (cid=%s); reconciliation required.",
+                resp.status_code,
+                is_valid_json,
+                slug,
+                client_order_id,
+            )
+            return NormalizedOrderResult(
+                venue=self.venue,
+                market_id=slug,
+                order_id=None,
+                client_order_id=client_order_id,
+                status="unknown",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=Decimal("0"),
+                raw=raw_dict,
+            )
 
-        if remaining_qty == Decimal("0") and filled_qty > Decimal("0"):
+        order_obj = raw.get("order", raw)
+        if not isinstance(order_obj, dict):
+            order_obj = {}
+        order_id = str(order_obj.get("id") or order_obj.get("orderId") or raw.get("id") or "").strip() or None
+        filled_qty = _first_valid_decimal(order_obj, ("cumQuantity", "filledQuantity", "fill_count"))
+        remaining_qty = _first_valid_decimal(order_obj, ("leavesQuantity", "remainingQuantity", "remaining_count"))
+        raw_state = str(order_obj.get("state") or order_obj.get("status") or "").strip().lower()
+
+        if order_id is None or (filled_qty is None and remaining_qty is None and not raw_state):
+            return NormalizedOrderResult(
+                venue=self.venue,
+                market_id=slug,
+                order_id=order_id,
+                client_order_id=client_order_id,
+                status="unknown",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=Decimal("0"),
+                raw=raw_dict,
+            )
+
+        if raw_state in ("rejected", "order_state_rejected"):
+            status = "rejected"
+            filled_out = Decimal("0")
+            remaining_out = Decimal("0")
+        elif filled_qty is not None or remaining_qty is not None:
+            filled_out = filled_qty if filled_qty is not None else max(Decimal("0"), qty - remaining_qty)
+            remaining_out = remaining_qty if remaining_qty is not None else max(Decimal("0"), qty - filled_out)
+            if remaining_out == Decimal("0") and filled_out > Decimal("0"):
+                status = "filled"
+            elif filled_out > Decimal("0") and remaining_out > Decimal("0"):
+                status = "partial"
+            elif remaining_out > Decimal("0"):
+                status = "resting"
+            else:
+                status = "unknown"
+        elif raw_state in ("filled", "order_state_filled"):
             status = "filled"
-        elif filled_qty > Decimal("0") and remaining_qty > Decimal("0"):
-            status = "partial"
-        else:
+            filled_out = qty
+            remaining_out = Decimal("0")
+        elif raw_state in ("open", "resting", "new", "order_state_new", "order_state_open"):
             status = "resting"
+            filled_out = Decimal("0")
+            remaining_out = qty
+        else:
+            status = "unknown"
+            filled_out = Decimal("0")
+            remaining_out = Decimal("0")
 
         return NormalizedOrderResult(
             venue=self.venue,
@@ -329,9 +406,9 @@ class PolymarketUSClient:
             order_id=order_id,
             client_order_id=client_order_id,
             status=status,
-            filled_quantity=filled_qty,
-            remaining_quantity=remaining_qty,
-            raw=raw if isinstance(raw, dict) else {},
+            filled_quantity=filled_out,
+            remaining_quantity=remaining_out,
+            raw=raw_dict,
         )
 
     def cancel_order(self, order_id: str, market_id: Optional[str] = None) -> bool:
@@ -396,6 +473,7 @@ class PolymarketUSClient:
                 action, side = parse_intent(str(intent_raw))
             except ValueError:
                 continue
+            normalized_price = (Decimal("1") - price) if side == "no" else price
             result.append(
                 NormalizedOpenOrder(
                     venue=self.venue,
@@ -404,7 +482,7 @@ class PolymarketUSClient:
                     client_order_id=item.get("clientOrderId") or item.get("client_order_id"),
                     action=action,
                     side=side,
-                    price_dollars=price,
+                    price_dollars=normalized_price,
                     quantity=qty,
                     remaining_quantity=rem,
                     status=str(item.get("state") or item.get("status") or "resting").lower(),
@@ -436,11 +514,13 @@ class PolymarketUSClient:
             slug_clean = slug.strip()
             if not slug_clean:
                 continue
-            net_qty = _to_decimal(pos_data.get("netPosition") or pos_data.get("net_position") or pos_data.get("quantity"))
+            net_qty = _first_valid_decimal(pos_data, ("netPosition", "net_position", "quantity"))
             if net_qty is None:
                 continue
-            avg_px = _to_decimal(pos_data.get("cost") or pos_data.get("avgEntryPrice") or pos_data.get("avg_price"))
-            mkt_val = _to_decimal(pos_data.get("cashValue") or pos_data.get("marketValue"))
+            # Only populate avg_entry_price_dollars from explicit per-contract fields;
+            # vendor `cost` is aggregate position cost basis, not per-contract average price.
+            avg_px = _first_valid_decimal(pos_data, ("avgEntryPrice", "avg_price"))
+            mkt_val = _first_valid_decimal(pos_data, ("cashValue", "marketValue"))
             result.append(
                 NormalizedPosition(
                     venue=self.venue,
@@ -457,25 +537,28 @@ class PolymarketUSClient:
         """Retrieves USD account balances from GET /v1/account/balances."""
         resp = self._request("GET", "/v1/account/balances", authenticated=True)
         resp.raise_for_status()
-        payload = resp.json() if resp.content else {}
+        payload, is_valid_json = _safe_json(resp)
+        if not is_valid_json or not isinstance(payload, dict):
+            raise ValueError("Polymarket US balance response is not a valid JSON object.")
 
-        balances = payload.get("balances", []) if isinstance(payload, dict) else []
-        primary = balances[0] if isinstance(balances, list) and balances and isinstance(balances[0], dict) else (
-            payload if isinstance(payload, dict) else {}
-        )
+        balances = payload.get("balances")
+        if isinstance(balances, list):
+            primary = balances[0] if balances and isinstance(balances[0], dict) else {}
+        else:
+            primary = payload
 
-        available = _to_decimal(
-            primary.get("buyingPower") or primary.get("availableBalance") or primary.get("currentBalance"),
-            default=Decimal("0"),
-        ) or Decimal("0")
-        total = _to_decimal(
-            primary.get("currentBalance") or primary.get("totalEquity") or primary.get("buyingPower"),
-            default=available,
-        ) or available
+        available = _first_valid_decimal(primary, ("buyingPower", "availableBalance", "currentBalance"))
+        total = _first_valid_decimal(primary, ("currentBalance", "totalEquity", "buyingPower"))
+        if available is None and total is None:
+            raise ValueError("Polymarket US balance response contains no usable balance fields.")
+        if available is None:
+            available = total
+        if total is None:
+            total = available
 
         return NormalizedBalance(
             venue=self.venue,
             available_dollars=available,
             total_equity_dollars=total,
-            raw=payload if isinstance(payload, dict) else {},
+            raw=payload,
         )
