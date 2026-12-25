@@ -323,25 +323,32 @@ class TestPolymarketUSClient:
         assert res_j502.status == "unknown"
         assert res_j502.client_order_id == "cid-502j"
 
-        # #10: Minimal ack {"id": "o1"} or empty 200 {} must return unknown, NOT resting
-        min_ack = MagicMock(status_code=201, content=b'{"id": "o1"}')
-        min_ack.json.return_value = {"id": "o1"}
-        mock_session.request.return_value = min_ack
-        res_ack = client.place_order(
-            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"), time_in_force="ioc", post_only=False)
+        # Follow-up 1: HTTP 409 Conflict (e.g. duplicate ClOrdID) must return unknown, NOT rejected
+        conflict_409 = MagicMock(status_code=409, content=b'{"error": "duplicate_client_order_id"}')
+        conflict_409.json.return_value = {"error": "duplicate_client_order_id"}
+        mock_session.request.return_value = conflict_409
+        res_409 = client.place_order(
+            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"), client_order_id="cid-409")
         )
-        assert res_ack.status == "unknown"
-        assert res_ack.order_id == "o1"
-        assert res_ack.remaining_quantity == Decimal("0")
+        assert res_409.status == "unknown"
+        assert res_409.client_order_id == "cid-409"
 
-        empty_ok = MagicMock(status_code=200, content=b"{}")
-        empty_ok.json.return_value = {}
-        mock_session.request.return_value = empty_ok
-        res_empty = client.place_order(
-            NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"))
-        )
-        assert res_empty.status == "unknown"
-        assert res_empty.order_id is None
+        # #10 & Follow-up 2: Minimal ack {"id": "o1"}, partial ack {"id": "o1", "cumQuantity": "0"},
+        # and empty 200 {} must return unknown, NOT resting
+        for ack_payload, expected_oid in (
+            ({"id": "o1"}, "o1"),
+            ({"id": "o1", "cumQuantity": "0"}, "o1"),
+            ({}, None),
+        ):
+            ack_resp = MagicMock(status_code=201, content=json.dumps(ack_payload).encode("utf-8"))
+            ack_resp.json.return_value = ack_payload
+            mock_session.request.return_value = ack_resp
+            res_ack = client.place_order(
+                NormalizedOrderRequest("nba-lal-bos", "buy", "yes", Decimal("0.50"), Decimal("5"), time_in_force="ioc", post_only=False)
+            )
+            assert res_ack.status == "unknown"
+            assert res_ack.order_id == expected_oid
+            assert res_ack.remaining_quantity == Decimal("0")
 
     def test_balance_preserves_numeric_zero_and_rejects_unusable_payloads(self):
         _, _, _, b64_32, _, _ = _generate_test_ed25519_material()
@@ -365,12 +372,19 @@ class TestPolymarketUSClient:
         assert bal2.available_dollars == Decimal("12.50")
         assert bal2.total_equity_dollars == Decimal("0")
 
-        # #12: Empty / error-shaped balance payloads must raise ValueError instead of fabricating $0
-        for bad_payload in ({}, {"balances": []}, {"error": "unavailable"}):
+        # #12 & Follow-up 3: Empty, error-shaped, or partial (missing available or total) balance payloads
+        # must raise ValueError instead of fabricating $0 or cross-copying totalEquity <-> availableBalance
+        for bad_payload in (
+            {},
+            {"balances": []},
+            {"error": "unavailable"},
+            {"balances": [{"totalEquity": "100.00"}]},
+            {"balances": [{"availableBalance": "50.00"}]},
+        ):
             bad_resp = MagicMock(status_code=200, content=b"{}")
             bad_resp.json.return_value = bad_payload
             mock_session.request.return_value = bad_resp
-            with pytest.raises(ValueError, match="no usable balance"):
+            with pytest.raises(ValueError, match="no usable"):
                 client.get_balance()
 
 

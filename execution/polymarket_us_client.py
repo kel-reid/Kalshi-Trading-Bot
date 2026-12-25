@@ -56,7 +56,7 @@ _ORDER_TYPE_MAP: Dict[str, str] = {
     "market": "ORDER_TYPE_MARKET",
 }
 
-_CONCLUSIVE_REJECT_STATUSES = {400, 401, 403, 404, 409, 422}
+_CONCLUSIVE_REJECT_STATUSES = {400, 401, 403, 404, 422}
 
 
 def _to_decimal(raw: Any, default: Optional[Decimal] = None) -> Optional[Decimal]:
@@ -376,9 +376,9 @@ class PolymarketUSClient:
             status = "rejected"
             filled_out = Decimal("0")
             remaining_out = Decimal("0")
-        elif filled_qty is not None or remaining_qty is not None:
+        elif remaining_qty is not None:
             filled_out = filled_qty if filled_qty is not None else max(Decimal("0"), qty - remaining_qty)
-            remaining_out = remaining_qty if remaining_qty is not None else max(Decimal("0"), qty - filled_out)
+            remaining_out = remaining_qty
             if remaining_out == Decimal("0") and filled_out > Decimal("0"):
                 status = "filled"
             elif filled_out > Decimal("0") and remaining_out > Decimal("0"):
@@ -387,17 +387,23 @@ class PolymarketUSClient:
                 status = "resting"
             else:
                 status = "unknown"
+        elif filled_qty is not None and filled_qty >= qty:
+            status = "filled"
+            filled_out = filled_qty
+            remaining_out = Decimal("0")
         elif raw_state in ("filled", "order_state_filled"):
             status = "filled"
-            filled_out = qty
+            filled_out = filled_qty if filled_qty is not None else qty
             remaining_out = Decimal("0")
         elif raw_state in ("open", "resting", "new", "order_state_new", "order_state_open"):
             status = "resting"
-            filled_out = Decimal("0")
-            remaining_out = qty
+            filled_out = filled_qty if filled_qty is not None else Decimal("0")
+            remaining_out = max(Decimal("0"), qty - filled_out)
         else:
+            # Partial ack (e.g. {"id": "o1", "cumQuantity": "0"} without leavesQuantity or state)
+            # does not establish whether remaining contracts are resting, canceled, or expired.
             status = "unknown"
-            filled_out = Decimal("0")
+            filled_out = filled_qty if filled_qty is not None else Decimal("0")
             remaining_out = Decimal("0")
 
         return NormalizedOrderResult(
@@ -547,14 +553,12 @@ class PolymarketUSClient:
         else:
             primary = payload
 
-        available = _first_valid_decimal(primary, ("buyingPower", "availableBalance", "currentBalance"))
-        total = _first_valid_decimal(primary, ("currentBalance", "totalEquity", "buyingPower"))
-        if available is None and total is None:
-            raise ValueError("Polymarket US balance response contains no usable balance fields.")
-        if available is None:
-            available = total
-        if total is None:
-            total = available
+        available = _first_valid_decimal(primary, ("buyingPower", "availableBalance"))
+        total = _first_valid_decimal(primary, ("currentBalance", "totalEquity"))
+        if available is None or total is None:
+            raise ValueError(
+                "Polymarket US balance response contains no usable available and total balance fields."
+            )
 
         return NormalizedBalance(
             venue=self.venue,
