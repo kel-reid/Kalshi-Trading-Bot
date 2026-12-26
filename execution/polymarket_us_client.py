@@ -357,6 +357,9 @@ class PolymarketUSClient:
             payload["postOnly"] = True
         if request.reduce_only:
             payload["reduceOnly"] = True
+        if tif_key in ("ioc", "fok"):
+            # Polymarket US docs recommend synchronousExecution for immediately-fillable orders
+            payload["synchronousExecution"] = True
 
         resp = self._request("POST", "/v1/orders", authenticated=True, json_body=payload)
         raw, is_valid_json = _safe_json(resp)
@@ -399,15 +402,50 @@ class PolymarketUSClient:
                 raw=raw_dict,
             )
 
-        order_obj = raw.get("order", raw)
-        if not isinstance(order_obj, dict):
-            order_obj = {}
+        order_obj: Dict[str, Any] = raw
+        if isinstance(raw.get("order"), dict):
+            order_obj = raw["order"]
+        elif isinstance(raw.get("executions"), list) and raw["executions"]:
+            # Polymarket US returns {"id": "...", "executions": [{"order": {...}, ...}]}.
+            # Skip execution entries without a nested "order" dict so an execution ID never
+            # overwrites the top-level order ID.
+            for exec_entry in reversed(raw["executions"]):
+                if isinstance(exec_entry, dict) and isinstance(exec_entry.get("order"), dict):
+                    order_obj = exec_entry["order"]
+                    break
+
         order_id = str(order_obj.get("id") or order_obj.get("orderId") or raw.get("id") or "").strip() or None
         filled_qty = _first_valid_decimal(order_obj, ("cumQuantity", "filledQuantity", "fill_count"))
         remaining_qty = _first_valid_decimal(order_obj, ("leavesQuantity", "remainingQuantity", "remaining_count"))
         raw_state = str(order_obj.get("state") or order_obj.get("status") or "").strip().lower()
 
-        if order_id is None or (filled_qty is None and remaining_qty is None and not raw_state):
+        if order_id is None:
+            return NormalizedOrderResult(
+                venue=self.venue,
+                market_id=slug,
+                order_id=None,
+                client_order_id=client_order_id,
+                status="unknown",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=Decimal("0"),
+                raw=raw_dict,
+            )
+
+        if filled_qty is None and remaining_qty is None and not raw_state:
+            # Empirically verified Polymarket US behavior: resting GTC postOnly orders return an
+            # asynchronous HTTP 200/201 ack {"id": "<order_id>", "executions": []} without order quantities.
+            # Track the order ID as resting immediately; live fills/cancels/rejects stream over private WS.
+            if order_type_key == "limit" and tif_key == "gtc" and request.post_only:
+                return NormalizedOrderResult(
+                    venue=self.venue,
+                    market_id=slug,
+                    order_id=order_id,
+                    client_order_id=client_order_id,
+                    status="resting",
+                    filled_quantity=Decimal("0"),
+                    remaining_quantity=qty,
+                    raw=raw_dict,
+                )
             return NormalizedOrderResult(
                 venue=self.venue,
                 market_id=slug,
@@ -442,7 +480,15 @@ class PolymarketUSClient:
             status = "filled"
             filled_out = filled_qty if filled_qty is not None else qty
             remaining_out = Decimal("0")
-        elif raw_state in ("open", "resting", "new", "order_state_new", "order_state_open"):
+        elif raw_state in (
+            "open",
+            "resting",
+            "new",
+            "pending_new",
+            "order_state_new",
+            "order_state_open",
+            "order_state_pending_new",
+        ):
             status = "resting"
             filled_out = filled_qty if filled_qty is not None else Decimal("0")
             remaining_out = max(Decimal("0"), qty - filled_out)

@@ -71,6 +71,7 @@ class PolymarketUSBotConfig:
     reconcile_interval_seconds: float = 30.0
     max_book_age_seconds: float = 15.0
     drain_timeout_seconds: float = 10.0
+    cancel_verify_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5)
     replace_tolerance_dollars: Decimal = Decimal("0.005")
     dry_run: bool = True
     end_time: Optional[datetime.datetime] = None
@@ -116,12 +117,39 @@ def quantize_bid_ask(
     return bid_out, ask_out
 
 
+async def _verify_open_orders_cleared(
+    gateway: ExchangeGateway,
+    market_slug: Optional[str],
+    poll_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5),
+) -> list:
+    """
+    Polls gateway.get_open_orders() briefly after cancel_all_orders() to absorb Polymarket US's
+    asynchronous cancel propagation (~100-500ms) while still failing closed if orders remain stuck.
+    """
+    remaining = await asyncio.to_thread(gateway.get_open_orders, market_slug)
+    if not remaining:
+        return []
+    for delay in poll_delays:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        remaining = await asyncio.to_thread(gateway.get_open_orders, market_slug)
+        if not remaining:
+            return []
+    return list(remaining)
+
+
 class PolymarketUSKillSwitch:
     """Emergency order cancellation safeguard for Polymarket US."""
 
-    def __init__(self, gateway: ExchangeGateway, market_slug: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        gateway: ExchangeGateway,
+        market_slug: Optional[str] = None,
+        cancel_verify_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5),
+    ) -> None:
         self.gateway = gateway
         self.market_slug = market_slug
+        self.cancel_verify_delays = cancel_verify_delays
         self.triggered: bool = False
 
     async def trigger(self, reason: str = "manual") -> bool:
@@ -130,7 +158,9 @@ class PolymarketUSKillSwitch:
         logger.warning("PolymarketUSKillSwitch triggered (%s) for %s", reason, self.market_slug or "ALL")
         try:
             await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
-            remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+            remaining = await _verify_open_orders_cleared(
+                self.gateway, self.market_slug, self.cancel_verify_delays
+            )
             if remaining:
                 logger.error(
                     "KillSwitch verification failed: %d open order(s) still active on Polymarket US.",
@@ -166,7 +196,11 @@ class PolymarketUSMarketMaker:
         self.cfg = cfg
         self.market_slug = cfg.market_slug
         self.pnl_tracker = pnl_tracker or PnLTracker()
-        self.kill_switch = PolymarketUSKillSwitch(gateway, market_slug=cfg.market_slug)
+        self.kill_switch = PolymarketUSKillSwitch(
+            gateway,
+            market_slug=cfg.market_slug,
+            cancel_verify_delays=cfg.cancel_verify_delays,
+        )
         self.heartbeat_path = heartbeat_path
 
         auth = getattr(gateway, "auth", None)
@@ -201,6 +235,8 @@ class PolymarketUSMarketMaker:
 
         self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=120)
         self._seen_fill_ids: set[str] = set()
+        self._terminal_order_ids: Deque[str] = deque(maxlen=500)
+        self._terminal_order_id_set: set[str] = set()
         self._running: bool = False
         self._stop_event = asyncio.Event()
         self._ambiguous_order_latch: bool = False
@@ -252,7 +288,9 @@ class PolymarketUSMarketMaker:
                         self.market_slug,
                     )
                     await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
-                    remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                    remaining = await _verify_open_orders_cleared(
+                        self.gateway, self.market_slug, self.cfg.cancel_verify_delays
+                    )
                     if remaining:
                         logger.error(
                             "Orphan cleanup failed for %s: %d orders still open.",
@@ -405,6 +443,16 @@ class PolymarketUSMarketMaker:
             levels.append(NormalizedBookLevel(price_dollars=px, quantity=qty))
         return levels
 
+    def _record_terminal_order_id(self, oid: str) -> None:
+        """Retains recent terminal order IDs so pre-ack WS rejections/fills are never installed as resting."""
+        if not oid or oid in self._terminal_order_id_set:
+            return
+        if self._terminal_order_ids.maxlen and len(self._terminal_order_ids) >= self._terminal_order_ids.maxlen:
+            evicted = self._terminal_order_ids.popleft()
+            self._terminal_order_id_set.discard(evicted)
+        self._terminal_order_ids.append(oid)
+        self._terminal_order_id_set.add(oid)
+
     def handle_private_ws_message(self, msg: Dict[str, Any]) -> None:
         """
         Processes private ORDER / POSITION / ACCOUNT_BALANCE updates from Polymarket US WS.
@@ -528,6 +576,7 @@ class PolymarketUSMarketMaker:
                     "order_state_expired",
                     "order_state_rejected",
                 ):
+                    self._record_terminal_order_id(oid)
                     if oid == self.active_bid_id:
                         self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
                     if oid == self.active_ask_id:
@@ -920,7 +969,9 @@ class PolymarketUSMarketMaker:
                                 sorted(exchange_ids - tracked_ids),
                             )
                             await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
-                            remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                            remaining = await _verify_open_orders_cleared(
+                                self.gateway, self.market_slug, self.cfg.cancel_verify_delays
+                            )
                             if remaining:
                                 self._ambiguous_order_latch = True
                                 return False
@@ -1038,9 +1089,17 @@ class PolymarketUSMarketMaker:
                 )
                 self._ambiguous_order_latch = True
                 return "ambiguous_hold"
-            exit_action = "sell" if ask_px is not None else "buy"
-            exit_px = ask_px if ask_px is not None else bid_px
-            exit_qty = ask_qty if ask_px is not None else bid_qty
+            # Recompute exit side, quantity, and touch price AFTER cancel-settlement polling
+            # in case fills arrived while resting orders were cancelling.
+            if self.net_position == Decimal("0"):
+                logger.info("Position already flat after stop-loss sweep on %s; skipping IOC exit.", self.market_slug)
+                return mode
+            if self.orderbook is None or self.is_book_stale():
+                logger.warning("Skipping stop-loss IOC on %s: orderbook missing or stale after sweep.", self.market_slug)
+                return mode
+            exit_action = "sell" if self.net_position > 0 else "buy"
+            exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
+            exit_qty = abs(self.net_position)
             if exit_px is not None and exit_qty > Decimal("0"):
                 try:
                     res = await self._submit_order_tracked(
@@ -1158,6 +1217,13 @@ class PolymarketUSMarketMaker:
             self._ambiguous_order_latch = True
             return
         if res.status in ("resting", "partial") and res.order_id:
+            if res.order_id in self._terminal_order_id_set:
+                logger.info(
+                    "Skipping active tracking for %s on %s: terminal private WS update already received.",
+                    res.order_id,
+                    self.market_slug,
+                )
+                return
             logger.info(
                 "Placed %s %s YES @ $%s on %s (id=%s, status=%s, rem=%s)",
                 action.upper(),
@@ -1182,7 +1248,9 @@ class PolymarketUSMarketMaker:
             open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
             if open_orders:
                 await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
-                remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                remaining = await _verify_open_orders_cleared(
+                    self.gateway, self.market_slug, self.cfg.cancel_verify_delays
+                )
                 if remaining:
                     logger.error(
                         "Ambiguous order reconciliation incomplete for %s: %d orders still open.",
