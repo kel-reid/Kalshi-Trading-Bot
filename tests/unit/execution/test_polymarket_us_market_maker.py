@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 from decimal import Decimal
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -444,10 +445,13 @@ class TestPolymarketUSOrchestratorStandby:
             captured_handlers[sig] = handler
 
         with patch("utils.metrics.start_metrics_server") as mock_metrics, \
-             patch("main.signal.signal", side_effect=_fake_signal):
+             patch("main.signal.signal", side_effect=_fake_signal), \
+             patch("logging.basicConfig") as mock_basic_config:
             task = asyncio.create_task(main_mod.main())
             await asyncio.sleep(0.05)
             mock_metrics.assert_called_once_with(8000)
+            mock_basic_config.assert_called_once()
+            assert mock_basic_config.call_args.kwargs["level"] == logging.INFO
             assert len(captured_handlers) >= 1
             # Trigger graceful SIGTERM shutdown
             next(iter(captured_handlers.values()))(15, None)

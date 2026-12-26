@@ -304,6 +304,15 @@ class PolymarketUSMarketMaker:
             logger.warning("Initial orderbook fetch failed for %s (will await WS): %s", self.market_slug, exc)
 
         self._publish_metrics()
+        logger.info(
+            "Hydrated %s | avail=$%s | equity=$%s | net_pos=%s | book=%s/%s",
+            self.market_slug,
+            self.available_dollars,
+            self.total_equity_dollars,
+            self.net_position,
+            self.orderbook.best_bid if self.orderbook else None,
+            self.orderbook.best_ask if self.orderbook else None,
+        )
         return self.is_hydrated
 
     # ------------------------------------------------------------------
@@ -493,6 +502,15 @@ class PolymarketUSMarketMaker:
                             delta = fill_qty if yes_action == "buy" else -fill_qty
                             self.net_position += delta
                             self._private_state_version += 1
+                            logger.info(
+                                "Fill on %s: %s %s YES @ $%s (fee=$%s) | net_pos=%s",
+                                self.market_slug,
+                                yes_action.upper(),
+                                fill_qty,
+                                fill_px,
+                                fee_dollars,
+                                self.net_position,
+                            )
                             self._publish_metrics()
 
                 # Clear resting order tracking if order reached terminal state
@@ -1140,6 +1158,16 @@ class PolymarketUSMarketMaker:
             self._ambiguous_order_latch = True
             return
         if res.status in ("resting", "partial") and res.order_id:
+            logger.info(
+                "Placed %s %s YES @ $%s on %s (id=%s, status=%s, rem=%s)",
+                action.upper(),
+                target_qty,
+                target_px,
+                self.market_slug,
+                res.order_id,
+                res.status,
+                res.remaining_quantity,
+            )
             if is_bid:
                 self.active_bid_id = res.order_id
                 self.active_bid_price = target_px
