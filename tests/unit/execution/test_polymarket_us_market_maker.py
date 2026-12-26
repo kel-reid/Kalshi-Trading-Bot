@@ -1330,3 +1330,44 @@ class TestPR112ReviewHardening:
         assert mode2 == "stop_loss"
         assert bot.net_position == Decimal("0")
         gw.place_order.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_polymarket_us_slack_alerts_use_exchange_header_and_fire_on_risk_events(self, monkeypatch):
+        import config
+        import utils.alerting as alerting_mod
+
+        alerting_mod.reset_alert_history()
+        monkeypatch.setattr(config, "EXCHANGE", "polymarket_us")
+        monkeypatch.setattr(alerting_mod, "ALERT_WEBHOOK_URL", "https://hooks.slack.com/services/T00/B00/XXX")
+
+        posted_payloads = []
+
+        def _fake_post(url, json=None, headers=None, timeout=5):
+            posted_payloads.append(json)
+            resp = MagicMock(status_code=200, text="ok")
+            return resp
+
+        with patch("utils.alerting.requests.post", side_effect=_fake_post):
+            await alerting_mod.send_alert("Test Polymarket US live alert", bypass_throttle=True)
+            assert len(posted_payloads) == 1
+            assert posted_payloads[0]["text"].startswith("*Polymarket US Bot Alert*")
+
+        # Verify PolymarketUSMarketMaker dispatches Slack alerts on session stop-loss
+        slug = "aec-nba-det-chi-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        bot = PolymarketUSMarketMaker(
+            gw, PolymarketUSBotConfig(market_slug=slug, max_session_loss_cents=50.0, dry_run=True)
+        )
+        assert await bot.hydrate_state() is True
+        bot.pnl_tracker.record_fill(slug, "buy", "yes", 10, 60.0)
+        bot.pnl_tracker.record_fill(slug, "sell", "yes", 10, 50.0)  # -100c loss
+
+        with patch("strategy.polymarket_us_market_maker.send_alert") as mock_send_alert:
+            mock_send_alert.return_value = None
+            async def _noop(*args, **kwargs):
+                return None
+            mock_send_alert.side_effect = _noop
+            mode = await bot.execute_quote_cycle()
+        assert mode == "session_stop"
+        mock_send_alert.assert_called_once()
+        assert "SESSION STOP-LOSS" in mock_send_alert.call_args.args[0]

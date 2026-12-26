@@ -38,6 +38,7 @@ from execution.exchange_gateway import (
     NormalizedOrderbook,
 )
 from execution.polymarket_us_client import _first_valid_decimal, _to_decimal, parse_intent
+from utils.alerting import send_alert
 from utils.metrics import (
     BOT_INVENTORY_NET_POSITION,
     KALSHI_MID_PRICE_CENTS,
@@ -166,10 +167,19 @@ class PolymarketUSKillSwitch:
                     "KillSwitch verification failed: %d open order(s) still active on Polymarket US.",
                     len(remaining),
                 )
+                await send_alert(
+                    f"CRITICAL: Polymarket US KillSwitch verification failed ({reason}) for "
+                    f"{self.market_slug or 'ALL'}: {len(remaining)} order(s) still open!",
+                    bypass_throttle=True,
+                )
                 return False
             return True
         except Exception as exc:
             logger.error("PolymarketUSKillSwitch failed: %s", exc)
+            await send_alert(
+                f"CRITICAL: Polymarket US KillSwitch raised error ({reason}) for {self.market_slug or 'ALL'}: {exc}",
+                bypass_throttle=True,
+            )
             return False
 
 
@@ -1031,6 +1041,11 @@ class PolymarketUSMarketMaker:
         if self.private_ws is not None and not self.cfg.dry_run:
             cur_epoch = self._get_private_ws_epoch()
             if not self.private_ws.is_connected or cur_epoch <= 0:
+                if self._last_synced_private_epoch > 0:
+                    await send_alert(
+                        f"WARNING: Polymarket US private WS disconnected on {self.market_slug}; "
+                        f"quoting paused and resting orders cancelled until reconnect + reconciliation."
+                    )
                 self._last_synced_private_epoch = 0
                 await self._sync_side("buy", None, Decimal("0"))
                 await self._sync_side("sell", None, Decimal("0"))
@@ -1065,6 +1080,14 @@ class PolymarketUSMarketMaker:
         bid_px, ask_px, bid_qty, ask_qty, mode = self.compute_target_quotes()
 
         if mode in ("session_stop", "expiring"):
+            if mode == "session_stop":
+                pooled = self._get_pooled_session_pnl_cents()
+                await send_alert(
+                    f"CRITICAL: Polymarket US SESSION STOP-LOSS triggered on {self.market_slug} "
+                    f"(pooled PnL={pooled:+.1f}c <= -{self.cfg.max_session_loss_cents:.0f}c). "
+                    f"Halting quoting and cancelling all open orders.",
+                    bypass_throttle=True,
+                )
             if not self.cfg.dry_run:
                 cleared = await self._drain_and_sweep(reason=mode)
                 if not cleared:
@@ -1101,6 +1124,11 @@ class PolymarketUSMarketMaker:
             exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
             exit_qty = abs(self.net_position)
             if exit_px is not None and exit_qty > Decimal("0"):
+                await send_alert(
+                    f"WARNING: Polymarket US underwater stop-loss on {self.market_slug}: "
+                    f"submitting reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} "
+                    f"(net_pos={self.net_position})."
+                )
                 try:
                     res = await self._submit_order_tracked(
                         NormalizedOrderRequest(
@@ -1314,6 +1342,9 @@ class PolymarketUSMarketMaker:
     async def start(self) -> None:
         """Runs startup hydration, WS feeds, and the periodic quoting loop until stopped."""
         if not await self.hydrate_state():
+            await send_alert(
+                f"CRITICAL: Polymarket US startup hydration failed for {self.market_slug}; failing closed."
+            )
             raise RuntimeError(f"Fail-closed: Polymarket US hydration failed for {self.market_slug}.")
 
         self._running = True

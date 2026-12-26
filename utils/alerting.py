@@ -15,9 +15,19 @@ import threading
 import requests
 from typing import Dict, Tuple, Optional
 
+import config
 from config import ALERT_WEBHOOK_URL
 
 logger = logging.getLogger("Alerting")
+
+
+def _resolve_alert_title(title: Optional[str] = None) -> str:
+    """Returns an explicit alert title or infers the venue header from config.EXCHANGE."""
+    if title and str(title).strip():
+        return str(title).strip()
+    if getattr(config, "EXCHANGE", "kalshi") == "polymarket_us":
+        return "Polymarket US Bot Alert"
+    return "Kalshi Bot Alert"
 
 DEFAULT_ALERT_COOLDOWN_SECONDS: float = 300.0
 
@@ -55,6 +65,7 @@ async def send_alert(
     message: str,
     cooldown_seconds: Optional[float] = DEFAULT_ALERT_COOLDOWN_SECONDS,
     bypass_throttle: bool = False,
+    title: Optional[str] = None,
 ):
     """
     Sends an asynchronous alert to a configured webhook URL (e.g., Slack or Discord).
@@ -102,8 +113,9 @@ async def send_alert(
         return
 
     # Slack expects a JSON payload with a "text" field
+    header = _resolve_alert_title(title)
     payload = {
-        "text": f"*Kalshi Bot Alert* \n{delivered_message}"
+        "text": f"*{header}* \n{delivered_message}"
     }
 
     delivery_succeeded = False
@@ -155,6 +167,7 @@ def send_alert_sync(
     message: str,
     cooldown_seconds: Optional[float] = DEFAULT_ALERT_COOLDOWN_SECONDS,
     bypass_throttle: bool = False,
+    title: Optional[str] = None,
 ):
     """
     Sends a synchronous alert to a configured webhook URL (e.g., Slack or Discord).
@@ -195,8 +208,9 @@ def send_alert_sync(
         logger.warning(f"ALERT (Local Only - No Webhook Configured): {delivered_message}")
         return
 
+    header = _resolve_alert_title(title)
     payload = {
-        "text": f"*Kalshi Bot Alert* \n{delivered_message}"
+        "text": f"*{header}* \n{delivered_message}"
     }
 
     delivery_succeeded = False
