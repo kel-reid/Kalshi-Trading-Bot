@@ -349,15 +349,23 @@ class TestSmokeTestCLI:
         with pytest.raises(RuntimeError, match="Incomplete verification"):
             run_smoke_test(leagues=["nba"], limit=5, public_only=True, client=empty_client)
 
-        # 2. Malformed orderbook response {} must raise ValueError, while valid empty book succeeds
+        # 2. Malformed orderbook payloads ({}, non-object levels, invalid price/qty, all-invalid levels)
+        # must raise ValueError, while a genuinely empty book {"bids": [], "offers": []} succeeds
         mock_session = MagicMock()
         real_client = PolymarketUSClient(session=mock_session)
 
-        malformed_resp = MagicMock(status_code=200, content=b"{}")
-        malformed_resp.json.return_value = {}
-        mock_session.request.return_value = malformed_resp
-        with pytest.raises(ValueError, match="missing expected book fields"):
-            real_client.get_orderbook("nba-lal-bos")
+        for bad_book in (
+            {},
+            {"marketData": {"bids": ["bad"], "offers": []}},
+            {"marketData": {"bids": [{"foo": "bar"}], "offers": []}},
+            {"marketData": {"bids": [{"px": "not-a-number", "qty": "5"}], "offers": []}},
+            {"marketData": {"bids": [{"px": "0.00", "qty": "5"}], "offers": []}},
+        ):
+            bad_resp = MagicMock(status_code=200, content=json.dumps(bad_book).encode("utf-8"))
+            bad_resp.json.return_value = bad_book
+            mock_session.request.return_value = bad_resp
+            with pytest.raises(ValueError):
+                real_client.get_orderbook("nba-lal-bos")
 
         valid_empty_resp = MagicMock(status_code=200, content=b'{"marketData": {"bids": [], "offers": []}}')
         valid_empty_resp.json.return_value = {"marketData": {"bids": [], "offers": []}}

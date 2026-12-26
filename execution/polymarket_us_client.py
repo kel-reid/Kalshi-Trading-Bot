@@ -253,7 +253,7 @@ class PolymarketUSClient:
     def _parse_book_side(raw_levels: Any) -> List[NormalizedBookLevel]:
         levels: List[NormalizedBookLevel] = []
         if not isinstance(raw_levels, list):
-            return levels
+            raise ValueError(f"Orderbook side must be a list, got {type(raw_levels).__name__}.")
         for lvl in raw_levels:
             if isinstance(lvl, dict):
                 price = _to_decimal(lvl.get("px") if "px" in lvl else lvl.get("price"))
@@ -262,12 +262,14 @@ class PolymarketUSClient:
                 price = _to_decimal(lvl[0])
                 qty = _to_decimal(lvl[1])
             else:
-                continue
+                raise ValueError(f"Malformed orderbook level entry: {lvl!r}")
             if price is None or qty is None:
-                continue
+                raise ValueError(f"Malformed orderbook level price/quantity: {lvl!r}")
             if price <= Decimal("0") or price >= Decimal("1") or qty <= Decimal("0"):
                 continue
             levels.append(NormalizedBookLevel(price_dollars=price, quantity=qty))
+        if raw_levels and not levels:
+            raise ValueError("Orderbook side contained entries but zero valid price/quantity levels.")
         return levels
 
     # ------------------------------------------------------------------
