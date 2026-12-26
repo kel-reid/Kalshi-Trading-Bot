@@ -24,11 +24,13 @@ if ENVIRONMENT == "prod":
 else:
     BASE_URL = "https://demo-api.kalshi.co"
 
-# Polymarket US endpoints & credentials
+# Polymarket US endpoints, enablement & credentials
 POLYMARKET_US_TRADING_BASE_URL = os.getenv("POLYMARKET_US_TRADING_BASE_URL", "https://api.polymarket.us")
 POLYMARKET_US_GATEWAY_BASE_URL = os.getenv("POLYMARKET_US_GATEWAY_BASE_URL", "https://gateway.polymarket.us")
 POLYMARKET_KEY_ID = os.getenv("POLYMARKET_KEY_ID")
 POLYMARKET_SECRET_KEY = os.getenv("POLYMARKET_SECRET_KEY")
+POLYMARKET_BOT_ENABLED = os.getenv("POLYMARKET_BOT_ENABLED", "false").lower() in ("true", "1", "yes")
+POLYMARKET_DRY_RUN = os.getenv("POLYMARKET_DRY_RUN", "true").lower() in ("true", "1", "yes")
 
 # API Authentication configuration
 API_KEY = os.getenv("KALSHI_API_KEY")
@@ -52,9 +54,9 @@ if EXCHANGE == "kalshi":
             f"Please check your KALSHI_PRIVATE_KEY_PATH environment variable."
         )
 elif EXCHANGE == "polymarket_us":
-    if "pytest" not in sys.modules and (not POLYMARKET_KEY_ID or not POLYMARKET_SECRET_KEY):
+    if "pytest" not in sys.modules and POLYMARKET_BOT_ENABLED and (not POLYMARKET_KEY_ID or not POLYMARKET_SECRET_KEY):
         raise ValueError(
-            "POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY environment variables must be set when EXCHANGE='polymarket_us'!"
+            "POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY environment variables must be set when EXCHANGE='polymarket_us' and POLYMARKET_BOT_ENABLED='true'!"
         )
 
 # Alerting & Reporting
@@ -285,6 +287,27 @@ except (ValueError, TypeError):
     MARKOUT_ADVERSE_THRESHOLD_CENTS = -1.0
 MARKOUT_MAX_PADDING_CENTS = _get_int_env("MARKOUT_MAX_PADDING_CENTS", 4, allow_zero=True)
 MARKOUT_MIN_SAMPLES = _get_int_env("MARKOUT_MIN_SAMPLES", 3)
+
+# Polymarket US Execution Bot Tuning Parameters (used by EXCHANGE=polymarket_us container)
+POLYMARKET_LEAGUES = tuple(
+    s.strip().lower()
+    for s in os.getenv("POLYMARKET_LEAGUES", "nba,nfl").split(",")
+    if s.strip()
+) or ("nba", "nfl")
+POLYMARKET_TARGET_SLUG = os.getenv("POLYMARKET_TARGET_SLUG", "").strip()
+POLYMARKET_MAX_CONCURRENT_MARKETS = _get_int_env("POLYMARKET_MAX_CONCURRENT_MARKETS", 1)
+POLYMARKET_RISK_GAMMA = _get_float_env("POLYMARKET_RISK_GAMMA", 0.10)
+POLYMARKET_MIN_SPREAD_CENTS = _get_float_env("POLYMARKET_MIN_SPREAD_CENTS", 3.0)
+POLYMARKET_ORDER_SIZE = _get_int_env("POLYMARKET_ORDER_SIZE", 5)
+POLYMARKET_ORDER_DOLLARS = max(1.0, _get_float_env("POLYMARKET_ORDER_DOLLARS", 25.0))
+POLYMARKET_MAX_POSITION_CONTRACTS = _get_int_env("POLYMARKET_MAX_POSITION_CONTRACTS", 5)
+POLYMARKET_MAX_QUOTE_POSITION_RATIO = min(1.0, _get_float_env("POLYMARKET_MAX_QUOTE_POSITION_RATIO", 1.0, allow_zero=True))
+POLYMARKET_DANGER_PRICE_LOW = _get_float_env("POLYMARKET_DANGER_PRICE_LOW", 30.0, allow_zero=True)
+POLYMARKET_DANGER_PRICE_HIGH = _get_float_env("POLYMARKET_DANGER_PRICE_HIGH", 70.0, allow_zero=True)
+POLYMARKET_POSITION_TIGHTEN_CENTS = _get_float_env("POLYMARKET_POSITION_TIGHTEN_CENTS", 5.0, allow_zero=True)
+POLYMARKET_POSITION_STOP_LOSS_CENTS = _get_float_env("POLYMARKET_POSITION_STOP_LOSS_CENTS", 8.0, allow_zero=True)
+POLYMARKET_MAX_SESSION_LOSS_CENTS = _get_float_env("POLYMARKET_MAX_SESSION_LOSS_CENTS", 2500.0)
+POLYMARKET_EXPIRATION_BUFFER_MINUTES = _get_int_env("POLYMARKET_EXPIRATION_BUFFER_MINUTES", 25, allow_zero=True)
 
 # Database Configurations (PostgreSQL)
 DB_HOST = os.getenv("DB_HOST", "localhost")

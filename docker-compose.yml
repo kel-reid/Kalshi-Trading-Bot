@@ -121,6 +121,42 @@ services:
         max-size: "10m"
         max-file: "5"
 
+  polymarket-bot:
+    image: ghcr.io/kel-reid/kalshi-trading-bot:latest
+    container_name: polymarket-bot
+    restart: on-failure
+    ports:
+      - "127.0.0.1:8001:8000"
+    environment:
+      - EXCHANGE=polymarket_us
+      - POLYMARKET_BOT_ENABLED=${POLYMARKET_BOT_ENABLED:-false}
+      - POLYMARKET_DRY_RUN=${POLYMARKET_DRY_RUN:-true}
+      - POLYMARKET_KEY_ID
+      - POLYMARKET_SECRET_KEY
+      - POLYMARKET_US_TRADING_BASE_URL
+      - POLYMARKET_US_GATEWAY_BASE_URL
+      - POLYMARKET_LEAGUES
+      - POLYMARKET_TARGET_SLUG
+      - POLYMARKET_MAX_CONCURRENT_MARKETS
+      - POLYMARKET_RISK_GAMMA
+      - POLYMARKET_MIN_SPREAD_CENTS
+      - POLYMARKET_ORDER_SIZE
+      - POLYMARKET_ORDER_DOLLARS
+      - POLYMARKET_MAX_POSITION_CONTRACTS
+      - POLYMARKET_MAX_QUOTE_POSITION_RATIO
+      - POLYMARKET_DANGER_PRICE_LOW
+      - POLYMARKET_DANGER_PRICE_HIGH
+      - POLYMARKET_POSITION_TIGHTEN_CENTS
+      - POLYMARKET_POSITION_STOP_LOSS_CENTS
+      - POLYMARKET_MAX_SESSION_LOSS_CENTS
+      - POLYMARKET_EXPIRATION_BUFFER_MINUTES
+      - ALERT_WEBHOOK_URL
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
   recorder:
     image: ghcr.io/kel-reid/kalshi-trading-bot:latest
     container_name: kalshi-recorder
