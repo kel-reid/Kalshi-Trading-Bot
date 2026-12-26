@@ -1041,14 +1041,15 @@ class PolymarketUSMarketMaker:
         if self.private_ws is not None and not self.cfg.dry_run:
             cur_epoch = self._get_private_ws_epoch()
             if not self.private_ws.is_connected or cur_epoch <= 0:
-                if self._last_synced_private_epoch > 0:
+                was_synced = self._last_synced_private_epoch > 0
+                self._last_synced_private_epoch = 0
+                await self._sync_side("buy", None, Decimal("0"))
+                await self._sync_side("sell", None, Decimal("0"))
+                if was_synced:
                     await send_alert(
                         f"WARNING: Polymarket US private WS disconnected on {self.market_slug}; "
                         f"quoting paused and resting orders cancelled until reconnect + reconciliation."
                     )
-                self._last_synced_private_epoch = 0
-                await self._sync_side("buy", None, Decimal("0"))
-                await self._sync_side("sell", None, Decimal("0"))
                 return "private_ws_gap"
             if cur_epoch != self._last_synced_private_epoch:
                 reconciled = await self._reconcile_portfolio_state()
@@ -1080,21 +1081,23 @@ class PolymarketUSMarketMaker:
         bid_px, ask_px, bid_qty, ask_qty, mode = self.compute_target_quotes()
 
         if mode in ("session_stop", "expiring"):
+            cleared = True
+            if not self.cfg.dry_run:
+                cleared = await self._drain_and_sweep(reason=mode)
             if mode == "session_stop":
                 pooled = self._get_pooled_session_pnl_cents()
+                cancel_note = "all open orders cancelled." if cleared else "OPEN ORDER CANCELLATION UNCONFIRMED!"
                 await send_alert(
                     f"CRITICAL: Polymarket US SESSION STOP-LOSS triggered on {self.market_slug} "
                     f"(pooled PnL={pooled:+.1f}c <= -{self.cfg.max_session_loss_cents:.0f}c). "
-                    f"Halting quoting and cancelling all open orders.",
+                    f"Halting quoting — {cancel_note}",
                     bypass_throttle=True,
                 )
-            if not self.cfg.dry_run:
-                cleared = await self._drain_and_sweep(reason=mode)
-                if not cleared:
-                    self._ambiguous_order_latch = True
-                    raise RuntimeError(
-                        f"Fail-closed: could not confirm order cancellation on {mode} for {self.market_slug}."
-                    )
+            if not cleared:
+                self._ambiguous_order_latch = True
+                raise RuntimeError(
+                    f"Fail-closed: could not confirm order cancellation on {mode} for {self.market_slug}."
+                )
             return mode
 
         if mode == "stop_loss":
@@ -1124,11 +1127,7 @@ class PolymarketUSMarketMaker:
             exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
             exit_qty = abs(self.net_position)
             if exit_px is not None and exit_qty > Decimal("0"):
-                await send_alert(
-                    f"WARNING: Polymarket US underwater stop-loss on {self.market_slug}: "
-                    f"submitting reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} "
-                    f"(net_pos={self.net_position})."
-                )
+                outcome_note = "unknown"
                 try:
                     res = await self._submit_order_tracked(
                         NormalizedOrderRequest(
@@ -1143,11 +1142,18 @@ class PolymarketUSMarketMaker:
                             reduce_only=True,
                         )
                     )
+                    outcome_note = f"status={res.status}"
                     if res.status == "unknown":
                         self._ambiguous_order_latch = True
                 except Exception as exc:
+                    outcome_note = f"error={exc}"
                     logger.error("Stop-loss IOC submission raised for %s: %s", self.market_slug, exc)
                     self._ambiguous_order_latch = True
+                await send_alert(
+                    f"WARNING: Polymarket US underwater stop-loss on {self.market_slug}: "
+                    f"submitted reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} "
+                    f"(net_pos={self.net_position}, {outcome_note})."
+                )
             return mode
 
         if self.cfg.dry_run:

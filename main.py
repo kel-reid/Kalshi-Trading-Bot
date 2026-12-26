@@ -411,14 +411,14 @@ async def run_polymarket_us_orchestrator() -> None:
 
             if slot_exc is not None:
                 print(f"Polymarket US slot exited with error: {slot_exc}")
-                await send_alert(
-                    f"CRITICAL: Polymarket US slot crashed on {slot_slugs}: {slot_exc}",
-                    bypass_throttle=True,
-                )
                 if not POLYMARKET_DRY_RUN:
                     for b in bots:
                         await b.drain_inflight_submissions(timeout_seconds=None)
                     await global_killer.trigger(reason="slot_crash")
+                await send_alert(
+                    f"CRITICAL: Polymarket US slot crashed on {slot_slugs}: {slot_exc}",
+                    bypass_throttle=True,
+                )
                 raise slot_exc
             if any(b._session_stop_triggered for b in bots) or (
                 _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS)
