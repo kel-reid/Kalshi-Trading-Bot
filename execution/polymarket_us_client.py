@@ -505,15 +505,29 @@ class PolymarketUSClient:
 
         resp = self._request("GET", "/v1/orders/open", authenticated=True, params=params)
         resp.raise_for_status()
-        payload = resp.json() if resp.content else {}
-        raw_orders = payload.get("orders", payload) if isinstance(payload, dict) else payload
+        payload, is_valid_json = _safe_json(resp)
+        if not is_valid_json:
+            raise ValueError("Polymarket US open-orders response is not valid JSON.")
+
+        if isinstance(payload, dict):
+            if "orders" in payload:
+                raw_orders = payload["orders"]
+            elif not payload:
+                raw_orders = []
+            else:
+                raise ValueError(f"Unexpected Polymarket US open-orders response keys: {sorted(payload.keys())}")
+        elif isinstance(payload, list):
+            raw_orders = payload
+        else:
+            raise ValueError(f"Unsupported Polymarket US open-orders response type: {type(payload).__name__}")
+
         if not isinstance(raw_orders, list):
-            return []
+            raise ValueError(f"Polymarket US open-orders payload must be a list, got {type(raw_orders).__name__}.")
 
         result: List[NormalizedOpenOrder] = []
-        for item in raw_orders:
+        for idx, item in enumerate(raw_orders):
             if not isinstance(item, dict):
-                continue
+                raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: expected dict.")
             oid = str(item.get("id") or item.get("orderId") or "").strip()
             slug = str(item.get("marketSlug") or item.get("market_slug") or "").strip()
             intent_raw = item.get("intent")
@@ -521,11 +535,8 @@ class PolymarketUSClient:
             qty = _to_decimal(item.get("quantity"))
             rem = _to_decimal(item.get("leavesQuantity") or item.get("remainingQuantity"), default=qty)
             if not oid or not slug or not intent_raw or price is None or qty is None or rem is None:
-                continue
-            try:
-                action, side = parse_intent(str(intent_raw))
-            except ValueError:
-                continue
+                raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: missing required fields.")
+            action, side = parse_intent(str(intent_raw))
             normalized_price = (Decimal("1") - price) if side == "no" else price
             result.append(
                 NormalizedOpenOrder(
@@ -548,28 +559,45 @@ class PolymarketUSClient:
         """Retrieves active positions from GET /v1/portfolio/positions."""
         resp = self._request("GET", "/v1/portfolio/positions", authenticated=True)
         resp.raise_for_status()
-        payload = resp.json() if resp.content else {}
+        payload, is_valid_json = _safe_json(resp)
+        if not is_valid_json:
+            raise ValueError("Polymarket US positions response is not valid JSON.")
 
-        raw_positions = payload.get("positions", payload) if isinstance(payload, dict) else payload
+        if isinstance(payload, dict):
+            if "positions" in payload:
+                raw_positions = payload["positions"]
+            elif not payload:
+                raw_positions = {}
+            else:
+                raise ValueError(f"Unexpected Polymarket US positions response keys: {sorted(payload.keys())}")
+        elif isinstance(payload, list):
+            raw_positions = payload
+        else:
+            raise ValueError(f"Unsupported Polymarket US positions response type: {type(payload).__name__}")
+
         items: List[Tuple[str, Dict[str, Any]]] = []
         if isinstance(raw_positions, dict):
             for slug, pos_data in raw_positions.items():
-                if isinstance(pos_data, dict):
-                    items.append((str(slug), pos_data))
+                if not isinstance(pos_data, dict):
+                    raise ValueError(f"Malformed Polymarket US position record for {slug!r}: expected dict.")
+                items.append((str(slug), pos_data))
         elif isinstance(raw_positions, list):
-            for pos_data in raw_positions:
-                if isinstance(pos_data, dict):
-                    slug = str(pos_data.get("marketSlug") or pos_data.get("market_slug") or "")
-                    items.append((slug, pos_data))
+            for idx, pos_data in enumerate(raw_positions):
+                if not isinstance(pos_data, dict):
+                    raise ValueError(f"Malformed Polymarket US position record at index {idx}: expected dict.")
+                slug = str(pos_data.get("marketSlug") or pos_data.get("market_slug") or "")
+                items.append((slug, pos_data))
+        else:
+            raise ValueError(f"Polymarket US positions payload must be a dict or list, got {type(raw_positions).__name__}.")
 
         result: List[NormalizedPosition] = []
-        for slug, pos_data in items:
+        for idx, (slug, pos_data) in enumerate(items):
             slug_clean = slug.strip()
             if not slug_clean:
-                continue
+                raise ValueError(f"Malformed Polymarket US position record at index {idx}: missing market slug.")
             net_qty = _first_valid_decimal(pos_data, ("netPosition", "net_position", "quantity"))
             if net_qty is None:
-                continue
+                raise ValueError(f"Malformed Polymarket US position record for {slug_clean!r}: missing netPosition.")
             # Only populate avg_entry_price_dollars from explicit per-contract fields;
             # vendor `cost` is aggregate position cost basis, not per-contract average price.
             avg_px = _first_valid_decimal(pos_data, ("avgEntryPrice", "avg_price"))

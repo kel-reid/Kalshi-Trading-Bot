@@ -452,3 +452,422 @@ class TestPolymarketUSOrchestratorStandby:
             # Trigger graceful SIGTERM shutdown
             next(iter(captured_handlers.values()))(15, None)
             await asyncio.wait_for(task, timeout=2.0)
+
+    @pytest.mark.asyncio
+    async def test_enabled_orchestrator_uses_secret_key_and_retains_pooled_pnl(self, monkeypatch):
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        import config
+        import main as main_mod
+        from utils.polymarket_us_discovery import PolymarketUSMarketCandidate
+
+        priv = Ed25519PrivateKey.generate()
+        raw_32 = priv.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        )
+        secret_b64 = base64.b64encode(raw_32).decode("ascii")
+
+        monkeypatch.setattr(config, "EXCHANGE", "polymarket_us")
+        monkeypatch.setattr(config, "POLYMARKET_BOT_ENABLED", True)
+        monkeypatch.setattr(config, "POLYMARKET_DRY_RUN", True)
+        monkeypatch.setattr(config, "POLYMARKET_KEY_ID", "pm-live-key")
+        monkeypatch.setattr(config, "POLYMARKET_SECRET_KEY", secret_b64)
+        monkeypatch.setattr(config, "POLYMARKET_TARGET_SLUG", "")
+        monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 1)
+        monkeypatch.setattr(config, "POLYMARKET_MAX_SESSION_LOSS_CENTS", 100.0)
+
+        created_trackers = []
+
+        class _FakeSlot:
+            def __init__(self, client, cfg, **kwargs):
+                self.client = client
+                self.market_slug = cfg.market_slug
+                self.pnl_tracker = kwargs["pnl_tracker"]
+                self._session_stop_triggered = False
+                created_trackers.append(self.pnl_tracker)
+
+            def request_stop(self):
+                pass
+
+            async def drain_inflight_submissions(self):
+                return True
+
+            async def start(self):
+                # Cycle 1 incurs -60c loss; cycle 2 incurs another -50c loss (pooled -110c <= -100c)
+                if len(created_trackers) == 1:
+                    self.pnl_tracker.record_fill("slug-a", "buy", "yes", 10, 56.0)
+                    self.pnl_tracker.record_fill("slug-a", "sell", "yes", 10, 50.0)
+                else:
+                    self.pnl_tracker.record_fill("slug-b", "buy", "yes", 10, 55.0)
+                    self.pnl_tracker.record_fill("slug-b", "sell", "yes", 10, 50.0)
+
+            async def stop(self):
+                return True
+
+        cands = [
+            [PolymarketUSMarketCandidate(slug="slug-a", title="A", league="nba")],
+            [PolymarketUSMarketCandidate(slug="slug-b", title="B", league="nba")],
+            [PolymarketUSMarketCandidate(slug="slug-c", title="C", league="nba")],
+        ]
+
+        with patch("utils.metrics.start_metrics_server"), \
+             patch("main.signal.signal"), \
+             patch("utils.polymarket_us_discovery.discover_polymarket_us_markets", side_effect=cands), \
+             patch("strategy.polymarket_us_market_maker.PolymarketUSMarketMaker", _FakeSlot):
+            await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
+
+        # Should stop after cycle 2 because pooled loss (-110c) breached -100c limit, sharing one tracker
+        assert len(created_trackers) == 2
+        assert created_trackers[0] is created_trackers[1]
+
+
+class TestPR112ReviewHardening:
+    def test_docker_compose_uses_on_failure_restart_policy(self):
+        from pathlib import Path
+
+        compose_text = Path("docker-compose.yml").read_text(encoding="utf-8")
+        pm_section = compose_text.split("polymarket-bot:", 1)[1].split("recorder:", 1)[0]
+        assert "restart: on-failure" in pm_section
+        assert "restart: always" not in pm_section
+
+    def test_public_ws_receives_gateway_auth_headers(self):
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        from auth.polymarket_us_auth import PolymarketUSAuth
+
+        priv = Ed25519PrivateKey.generate()
+        raw_32 = priv.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        )
+        auth = PolymarketUSAuth(key_id="ws-auth-key", secret_key=base64.b64encode(raw_32).decode("ascii"))
+        gw = _make_gateway()
+        gw.auth = auth
+        bot = PolymarketUSMarketMaker(gw, PolymarketUSBotConfig(market_slug="slug-auth"))
+        assert bot.public_ws.auth is auth
+        headers = bot.public_ws.build_handshake_headers()
+        assert headers["X-PM-Access-Key"] == "ws-auth-key"
+        assert "X-PM-Signature" in headers
+
+    @pytest.mark.asyncio
+    async def test_hydration_cancels_orphans_before_fetching_positions(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        call_order = []
+        orphan = NormalizedOpenOrder(
+            venue="polymarket_us",
+            market_id=slug,
+            order_id="orphan-pre",
+            client_order_id="cid-o",
+            action="buy",
+            side="yes",
+            price_dollars=Decimal("0.48"),
+            quantity=Decimal("5"),
+            remaining_quantity=Decimal("5"),
+            status="open",
+        )
+        gw = _make_gateway()
+        open_calls = {"n": 0}
+
+        def _get_open(mkt):
+            call_order.append("get_open_orders")
+            open_calls["n"] += 1
+            return [orphan] if open_calls["n"] == 1 else []
+
+        def _cancel_all(mkt):
+            call_order.append("cancel_all_orders")
+            return 1
+
+        def _get_pos():
+            call_order.append("get_positions")
+            return [
+                NormalizedPosition(
+                    venue="polymarket_us",
+                    market_id=slug,
+                    net_quantity=Decimal("2"),
+                    avg_entry_price_dollars=Decimal("0.48"),
+                )
+            ]
+
+        gw.get_open_orders.side_effect = _get_open
+        gw.cancel_all_orders.side_effect = _cancel_all
+        gw.get_positions.side_effect = _get_pos
+
+        bot = PolymarketUSMarketMaker(gw, PolymarketUSBotConfig(market_slug=slug, dry_run=False))
+        assert await bot.hydrate_state() is True
+        assert call_order.index("cancel_all_orders") < call_order.index("get_positions")
+        assert bot.net_position == Decimal("2")
+
+    @pytest.mark.asyncio
+    async def test_documented_private_ws_execution_balance_and_position_envelopes(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.500", best_ask="0.520")
+        bot = PolymarketUSMarketMaker(gw, PolymarketUSBotConfig(market_slug=slug))
+        assert await bot.hydrate_state() is True
+        bot.active_bid_id = "ord-doc-1"
+
+        # Documented `orderSubscriptionUpdate.execution` envelope with `lastShares`, `lastPx`, nested `order`
+        bot.handle_private_ws_message({
+            "subscriptionType": "SUBSCRIPTION_TYPE_ORDER",
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-doc-1",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.505", "currency": "USD"},
+                    "fee": {"value": "-0.003"},
+                    "order": {
+                        "id": "ord-doc-1",
+                        "marketSlug": slug,
+                        "intent": "ORDER_INTENT_BUY_LONG",
+                        "state": "ORDER_STATE_FILLED",
+                    },
+                }
+            },
+        })
+        assert bot.net_position == Decimal("3")
+        assert bot.active_bid_id is None  # cleared by terminal ORDER_STATE_FILLED
+
+        # Duplicate execution id is ignored
+        bot.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-doc-1",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.505"},
+                    "order": {"id": "ord-doc-1", "marketSlug": slug, "intent": "ORDER_INTENT_BUY_LONG"},
+                }
+            }
+        })
+        assert bot.net_position == Decimal("3")
+
+        # Documented `accountBalancesSnapshot.balances`
+        bot.handle_private_ws_message({
+            "accountBalancesSnapshot": {
+                "balances": [{"buyingPower": "312.50", "currentBalance": "325.00"}]
+            }
+        })
+        assert bot.available_dollars == Decimal("312.50")
+        assert bot.total_equity_dollars == Decimal("325.00")
+
+        # Documented `accountBalancesUpdate.balanceChange.afterBalance`
+        bot.handle_private_ws_message({
+            "accountBalancesUpdate": {
+                "balanceChange": {
+                    "afterBalance": {"buyingPower": "300.00", "currentBalance": "324.50"}
+                }
+            }
+        })
+        assert bot.available_dollars == Decimal("300.00")
+        assert bot.total_equity_dollars == Decimal("324.50")
+
+        # Documented `positionSubscriptionUpdate` reconciles drift
+        bot.handle_private_ws_message({
+            "positionSubscriptionUpdate": {
+                "positions": {slug: {"netPosition": "5"}}
+            }
+        })
+        assert bot.net_position == Decimal("5")
+
+    @pytest.mark.asyncio
+    async def test_stale_book_cancels_quotes_and_ratio_cap_enforces_one_contract_floor(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            order_size=Decimal("5"),
+            max_position_contracts=Decimal("5"),
+            max_quote_position_ratio=0.1,  # 5 * 0.1 = 0.5 -> must floor to 1, NOT bypass to 5
+            max_book_age_seconds=10.0,
+            dry_run=False,
+        )
+        bot = PolymarketUSMarketMaker(gw, cfg)
+        assert await bot.hydrate_state() is True
+
+        bid_px, ask_px, bid_qty, ask_qty, mode = bot.compute_target_quotes()
+        assert mode == "normal"
+        assert bid_qty == Decimal("1")
+        assert ask_qty == Decimal("1")
+
+        # Place live quotes, then age book past max_book_age_seconds -> stale_book cancels quotes
+        await bot.execute_quote_cycle()
+        assert bot.active_bid_id == "ord-1"
+        bot._last_book_update_mono = bot._last_book_update_mono - 20.0
+        mode_stale = await bot.execute_quote_cycle()
+        assert mode_stale == "stale_book"
+        assert gw.cancel_order.call_count >= 1
+        assert bot.active_bid_id is None
+        assert bot.active_ask_id is None
+
+    @pytest.mark.asyncio
+    async def test_failed_cancellation_blocks_stop_loss_ioc_and_raises_on_session_stop(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        pos = NormalizedPosition(
+            venue="polymarket_us",
+            market_id=slug,
+            net_quantity=Decimal("4"),
+            avg_entry_price_dollars=Decimal("0.550"),
+        )
+        stuck = NormalizedOpenOrder(
+            venue="polymarket_us",
+            market_id=slug,
+            order_id="stuck-bid",
+            client_order_id="cid-s",
+            action="buy",
+            side="yes",
+            price_dollars=Decimal("0.450"),
+            quantity=Decimal("4"),
+            remaining_quantity=Decimal("4"),
+            status="open",
+        )
+        gw = _make_gateway(positions=[pos], best_bid="0.455", best_ask="0.465")
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                position_stop_loss_cents=8.0,
+                max_session_loss_cents=50.0,
+                dry_run=False,
+            ),
+        )
+        assert await bot.hydrate_state() is True
+        bot.active_bid_id = "stuck-bid"
+        gw.get_open_orders.return_value = [stuck]  # KillSwitch verification fails!
+
+        # 1. Stop-loss MUST NOT submit IOC or clear active_bid_id when cancellation fails
+        res_mode = await bot.execute_quote_cycle()
+        assert res_mode == "ambiguous_hold"
+        assert bot._ambiguous_order_latch is True
+        assert bot.active_bid_id == "stuck-bid"
+        gw.place_order.assert_not_called()
+
+        # 2. Session stop-loss MUST raise RuntimeError when cancellation fails
+        bot._ambiguous_order_latch = False
+        bot.pnl_tracker.record_fill(slug, "buy", "yes", 10, 60.0)
+        bot.pnl_tracker.record_fill(slug, "sell", "yes", 10, 50.0)  # -100c loss
+        with pytest.raises(RuntimeError, match="could not confirm order cancellation"):
+            await bot.execute_quote_cycle()
+
+    @pytest.mark.asyncio
+    async def test_private_ws_gap_reconnect_reconciliation_and_subscription_enums(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+
+        class _StubWS:
+            def __init__(self):
+                self.is_connected = False
+                self.connect_epoch = 0
+                self.subs = []
+
+            def add_message_handler(self, fn):
+                pass
+
+            def register_subscription(self, sub_type, slugs=None):
+                self.subs.append((sub_type, slugs))
+
+            async def run(self):
+                await asyncio.sleep(10)
+
+            async def stop(self):
+                self.is_connected = False
+
+        pub_ws = _StubWS()
+        priv_ws = _StubWS()
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                reconcile_interval_seconds=60.0,
+                dry_run=False,
+            ),
+            public_ws=pub_ws,
+            private_ws=priv_ws,
+        )
+        assert await bot.hydrate_state() is True
+
+        # 1. Disconnected private WS suspends quoting with private_ws_gap
+        assert await bot.execute_quote_cycle() == "private_ws_gap"
+        gw.place_order.assert_not_called()
+
+        # 2. Private WS connects (epoch=1) and exchange shows drifted position=2 -> reconciles before quoting
+        priv_ws.is_connected = True
+        priv_ws.connect_epoch = 1
+        gw.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=slug, net_quantity=Decimal("2"))
+        ]
+        assert await bot.execute_quote_cycle() == "normal"
+        assert bot.net_position == Decimal("2")
+        assert bot._last_synced_private_epoch == 1
+
+        # 3. Sub-second reconnect (epoch=2) triggers fresh reconciliation even if is_connected stayed True
+        priv_ws.connect_epoch = 2
+        gw.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=slug, net_quantity=Decimal("3"))
+        ]
+        assert await bot.execute_quote_cycle() == "normal"
+        assert bot.net_position == Decimal("3")
+        assert bot._last_synced_private_epoch == 2
+
+        # 4. start() registers documented SUBSCRIPTION_TYPE_* enum strings
+        bot.cfg = PolymarketUSBotConfig(market_slug=slug, dry_run=True)
+        task = asyncio.create_task(bot.start())
+        await asyncio.sleep(0.05)
+        bot.request_stop()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert ("SUBSCRIPTION_TYPE_MARKET_DATA", [slug]) in pub_ws.subs
+        assert ("SUBSCRIPTION_TYPE_ORDER", None) in priv_ws.subs
+        assert ("SUBSCRIPTION_TYPE_POSITION", None) in priv_ws.subs
+        assert ("SUBSCRIPTION_TYPE_ACCOUNT_BALANCE", None) in priv_ws.subs
+
+    @pytest.mark.asyncio
+    async def test_stop_drains_inflight_order_submission_before_kill_switch_sweep(self):
+        import threading
+
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        events = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_place(req):
+            events.append("place_started")
+            entered.set()
+            release.wait(timeout=2.0)
+            events.append("place_finished")
+            return NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=slug,
+                order_id="late-ord",
+                client_order_id="cid-late",
+                status="resting",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=req.quantity,
+            )
+
+        def _cancel_all(mkt):
+            events.append("cancel_all")
+            return 1
+
+        gw.place_order.side_effect = _slow_place
+        gw.cancel_all_orders.side_effect = _cancel_all
+
+        bot = PolymarketUSMarketMaker(
+            gw, PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False)
+        )
+        assert await bot.hydrate_state() is True
+
+        quote_task = asyncio.create_task(bot.execute_quote_cycle())
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        # Start stop() while place_order is still in-flight, then release worker thread
+        stop_task = asyncio.create_task(bot.stop())
+        await asyncio.sleep(0.05)
+        assert "cancel_all" not in events  # stop() MUST wait for in-flight place_order first!
+        release.set()
+
+        stopped_ok = await asyncio.wait_for(stop_task, timeout=3.0)
+        await asyncio.gather(quote_task, return_exceptions=True)
+        assert stopped_ok is True
+        assert events.index("place_finished") < events.index("cancel_all")

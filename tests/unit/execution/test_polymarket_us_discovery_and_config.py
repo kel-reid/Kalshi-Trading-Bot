@@ -467,3 +467,90 @@ class TestLiveEmpiricalDiscoveryQuirks:
         assert post_resp.status_code == 429
         assert mock_session.request.call_count == 1
         mock_sleep2.assert_not_called()
+
+    def test_crossed_bbo_does_not_trigger_early_stop_in_discovery(self):
+        now = datetime.datetime(2026, 12, 26, 18, 0, 0, tzinfo=datetime.timezone.utc)
+        mock_client = MagicMock()
+        mock_client.list_events.return_value = [
+            {
+                "slug": "nba-crossed-game",
+                "title": "NBA: Crossed Game",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T01:00:00Z",
+                "liquidity": "90000",
+                "volume": "90000",
+            },
+            {
+                "slug": "nba-healthy-game",
+                "title": "NBA: Healthy Game",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T01:00:00Z",
+                "liquidity": "50000",
+                "volume": "50000",
+            },
+        ]
+
+        def _bbo(slug):
+            if slug == "nba-crossed-game":
+                return (Decimal("0.55"), Decimal("0.45"))  # crossed!
+            return (Decimal("0.48"), Decimal("0.52"))
+
+        mock_client.get_bbo.side_effect = _bbo
+        res = discover_polymarket_us_markets(mock_client, leagues=("nba",), limit=1, enrich_bbo=True, now=now)
+        assert [c.slug for c in res] == ["nba-healthy-game"]
+        assert mock_client.get_bbo.call_count == 2
+
+    def test_client_rejects_malformed_open_orders_and_positions_payloads(self):
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        from auth.polymarket_us_auth import PolymarketUSAuth
+        from execution.polymarket_us_client import PolymarketUSClient
+
+        priv = Ed25519PrivateKey.generate()
+        raw_32 = priv.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        )
+        auth = PolymarketUSAuth(key_id="k-val", secret_key=base64.b64encode(raw_32).decode("ascii"))
+        mock_session = MagicMock()
+        client = PolymarketUSClient(auth=auth, session=mock_session)
+
+        # Valid empty payloads return []
+        for empty_orders in ({"orders": []}, {}, []):
+            r = MagicMock(status_code=200, content=json.dumps(empty_orders).encode("utf-8"))
+            r.json.return_value = empty_orders
+            mock_session.request.return_value = r
+            assert client.get_open_orders("nba-test") == []
+
+        for empty_pos in ({"positions": {}}, {"positions": []}, {}, []):
+            r = MagicMock(status_code=200, content=json.dumps(empty_pos).encode("utf-8"))
+            r.json.return_value = empty_pos
+            mock_session.request.return_value = r
+            assert client.get_positions() == []
+
+        # Malformed shapes or malformed items MUST raise ValueError (never silently return [])
+        for bad_orders in (
+            {"orders": {}},
+            {"orders": "unavailable"},
+            {"unexpected": []},
+            {"orders": ["not-a-dict"]},
+            {"orders": [{"id": "o1"}]},
+        ):
+            r = MagicMock(status_code=200, content=json.dumps(bad_orders).encode("utf-8"))
+            r.json.return_value = bad_orders
+            mock_session.request.return_value = r
+            with pytest.raises(ValueError):
+                client.get_open_orders("nba-test")
+
+        for bad_pos in (
+            {"positions": "unavailable"},
+            {"unexpected": {}},
+            {"positions": {"nba-test": "corrupt"}},
+            {"positions": {"nba-test": {"cashValue": "10"}}},
+            {"positions": [{"netPosition": "5"}]},
+        ):
+            r = MagicMock(status_code=200, content=json.dumps(bad_pos).encode("utf-8"))
+            r.json.return_value = bad_pos
+            mock_session.request.return_value = r
+            with pytest.raises(ValueError):
+                client.get_positions()

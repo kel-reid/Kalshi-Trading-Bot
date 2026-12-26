@@ -178,6 +178,7 @@ async def run_polymarket_us_orchestrator() -> None:
     """
     from decimal import Decimal
     from auth.polymarket_us_auth import PolymarketUSAuth
+    from data.pnl_tracker import PnLTracker
     from config import (
         POLYMARKET_BOT_ENABLED,
         POLYMARKET_DANGER_PRICE_HIGH,
@@ -242,13 +243,20 @@ async def run_polymarket_us_orchestrator() -> None:
             "POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY must be set when POLYMARKET_BOT_ENABLED=true."
         )
 
-    auth = PolymarketUSAuth(key_id=POLYMARKET_KEY_ID, secret_key_b64=POLYMARKET_SECRET_KEY)
+    auth = PolymarketUSAuth(key_id=POLYMARKET_KEY_ID, secret_key=POLYMARKET_SECRET_KEY)
     client = PolymarketUSClient(
         auth=auth,
         trading_base_url=POLYMARKET_US_TRADING_BASE_URL,
         gateway_base_url=POLYMARKET_US_GATEWAY_BASE_URL,
     )
     global_killer = PolymarketUSKillSwitch(client, market_slug=None)
+    session_pnl_tracker = PnLTracker()
+
+    def _get_pooled_session_pnl_cents() -> float:
+        return sum(
+            float(session_pnl_tracker.get_market_summary(slug).get("total_pnl_cents", 0.0))
+            for slug in list(session_pnl_tracker.markets.keys())
+        )
 
     mode_label = "DRY-RUN" if POLYMARKET_DRY_RUN else "LIVE"
     print(
@@ -258,6 +266,12 @@ async def run_polymarket_us_orchestrator() -> None:
 
     retry_interval = 30
     while not shutdown_event.is_set():
+        if _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS):
+            print(
+                f"Polymarket US pooled session stop-loss already breached "
+                f"({_get_pooled_session_pnl_cents():.1f}c <= -{POLYMARKET_MAX_SESSION_LOSS_CENTS}c); halting."
+            )
+            break
         candidates: list[PolymarketUSMarketCandidate] = []
         if POLYMARKET_TARGET_SLUG:
             pinned_tick = Decimal("0.01")
@@ -327,7 +341,14 @@ async def run_polymarket_us_orchestrator() -> None:
                 dry_run=POLYMARKET_DRY_RUN,
                 end_time=cand.end_time,
             )
-            bots.append(PolymarketUSMarketMaker(client, cfg, heartbeat_path="/tmp/bot_heartbeat"))
+            bots.append(
+                PolymarketUSMarketMaker(
+                    client,
+                    cfg,
+                    pnl_tracker=session_pnl_tracker,
+                    heartbeat_path="/tmp/bot_heartbeat",
+                )
+            )
 
         print(f"Launching {len(bots)} Polymarket US slot(s): {[b.market_slug for b in bots]}")
         tasks = [asyncio.create_task(b.start()) for b in bots]
@@ -337,41 +358,61 @@ async def run_polymarket_us_orchestrator() -> None:
                 [*tasks, stop_waiter],
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if stop_waiter in done:
+
+            async def _drain_and_cancel_tasks(target_tasks: list[asyncio.Task]) -> list[BaseException]:
                 for b in bots:
                     b.request_stop()
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                if target_tasks:
+                    _finished, still_running = await asyncio.wait(target_tasks, timeout=15.0)
+                    for t in still_running:
+                        t.cancel()
+                    results = await asyncio.gather(*target_tasks, return_exceptions=True)
+                    return [r for r in results if isinstance(r, BaseException) and not isinstance(r, asyncio.CancelledError)]
+                return []
+
+            if stop_waiter in done:
+                await _drain_and_cancel_tasks(tasks)
                 break
 
-            # A slot finished (expiry, session stop, or crash); cleanly stop all slots and re-evaluate
+            # A slot finished (expiry, session stop, or crash); gracefully drain siblings before sweeping
             slot_exc = None
             for t in done:
                 if t is stop_waiter:
                     continue
-                exc = t.exception()
-                if exc is not None:
-                    slot_exc = exc
-            for b in bots:
-                b.request_stop()
-            for t in pending:
-                if t is not stop_waiter:
-                    t.cancel()
-            await asyncio.gather(*[t for t in pending if t is not stop_waiter], return_exceptions=True)
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        slot_exc = exc
+            remaining_tasks = [t for t in pending if t is not stop_waiter]
+            sibling_errors = await _drain_and_cancel_tasks(remaining_tasks)
+            if slot_exc is None and sibling_errors:
+                slot_exc = sibling_errors[0]
+
             if slot_exc is not None:
                 print(f"Polymarket US slot exited with error: {slot_exc}")
                 if not POLYMARKET_DRY_RUN:
+                    for b in bots:
+                        await b.drain_inflight_submissions()
                     await global_killer.trigger(reason="slot_crash")
                 raise slot_exc
-            if any(b._session_stop_triggered for b in bots):
+            if any(b._session_stop_triggered for b in bots) or (
+                _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS)
+            ):
                 print("Polymarket US session stop-loss triggered; halting container without respawning.")
                 break
         finally:
             stop_waiter.cancel()
+            unconfirmed_slugs: list[str] = []
             for b in bots:
                 b.request_stop()
-                await b.stop()
+                if not await b.stop():
+                    unconfirmed_slugs.append(b.market_slug)
+            if unconfirmed_slugs:
+                if not POLYMARKET_DRY_RUN:
+                    await global_killer.trigger(reason="shutdown_unconfirmed")
+                raise RuntimeError(
+                    f"Shutdown failed: active Polymarket US orders could not be confirmed cancelled for {unconfirmed_slugs}."
+                )
 
         if POLYMARKET_TARGET_SLUG:
             break

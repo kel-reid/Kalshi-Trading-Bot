@@ -87,10 +87,15 @@ class PolymarketUSWebSocketClient:
         self._subscriptions: Dict[str, Set[str]] = {}  # subscriptionType -> set(marketSlugs)
         self._last_message_time: float = 0.0
         self._message_count: int = 0
+        self._connect_epoch: int = 0
 
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def connect_epoch(self) -> int:
+        return self._connect_epoch
 
     @property
     def last_message_time(self) -> float:
@@ -197,6 +202,7 @@ class PolymarketUSWebSocketClient:
             logger.info("Connected to Polymarket US WS: %s", self.url)
             try:
                 await self._replay_subscriptions(ws)
+                self._connect_epoch += 1
                 async for raw_frame in ws:
                     if self._stop_requested:
                         break

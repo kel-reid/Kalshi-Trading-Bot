@@ -124,7 +124,7 @@ services:
   polymarket-bot:
     image: ghcr.io/kel-reid/kalshi-trading-bot:latest
     container_name: polymarket-bot
-    restart: always
+    restart: on-failure
     ports:
       - "127.0.0.1:8001:8000"
     environment:

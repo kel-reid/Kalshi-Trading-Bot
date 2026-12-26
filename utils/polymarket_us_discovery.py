@@ -369,7 +369,12 @@ def discover_polymarket_us_markets(
                 bid, ask = client.get_bbo(cand.slug)
                 cand.best_bid = bid
                 cand.best_ask = ask
-                if bid is not None and ask is not None and Decimal("0.25") <= (bid + ask) / Decimal("2") <= Decimal("0.75") and (ask - bid) <= Decimal("0.15"):
+                if (
+                    bid is not None
+                    and ask is not None
+                    and Decimal("0.25") <= (bid + ask) / Decimal("2") <= Decimal("0.75")
+                    and Decimal("0") <= (ask - bid) <= Decimal("0.15")
+                ):
                     healthy_found += 1
                     if healthy_found >= max(limit, 1):
                         break
