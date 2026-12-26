@@ -402,20 +402,17 @@ class PolymarketUSClient:
                 raw=raw_dict,
             )
 
-        order_obj: Dict[str, Any] = {}
+        order_obj: Dict[str, Any] = raw
         if isinstance(raw.get("order"), dict):
             order_obj = raw["order"]
         elif isinstance(raw.get("executions"), list) and raw["executions"]:
-            # Polymarket US returns {"id": "...", "executions": [{"order": {...}, ...}]}
+            # Polymarket US returns {"id": "...", "executions": [{"order": {...}, ...}]}.
+            # Skip execution entries without a nested "order" dict so an execution ID never
+            # overwrites the top-level order ID.
             for exec_entry in reversed(raw["executions"]):
-                if isinstance(exec_entry, dict):
-                    if isinstance(exec_entry.get("order"), dict):
-                        order_obj = exec_entry["order"]
-                        break
-                    order_obj = exec_entry
+                if isinstance(exec_entry, dict) and isinstance(exec_entry.get("order"), dict):
+                    order_obj = exec_entry["order"]
                     break
-        else:
-            order_obj = raw
 
         order_id = str(order_obj.get("id") or order_obj.get("orderId") or raw.get("id") or "").strip() or None
         filled_qty = _first_valid_decimal(order_obj, ("cumQuantity", "filledQuantity", "fill_count"))

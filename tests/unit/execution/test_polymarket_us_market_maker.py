@@ -1199,3 +1199,134 @@ class TestPR112ReviewHardening:
         assert call_count["n"] == 2
         assert bot.net_position == Decimal("3")
         assert bot._last_synced_private_epoch == 1
+
+    @pytest.mark.asyncio
+    async def test_pre_ack_terminal_ws_rejection_prevents_installing_dead_order(self):
+        import threading
+
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_ack(req):
+            if req.action == "buy":
+                entered.set()
+                release.wait(timeout=2.0)
+                return NormalizedOrderResult(
+                    venue="polymarket_us",
+                    market_id=slug,
+                    order_id="rej-before-ack",
+                    client_order_id="cid-rej",
+                    status="resting",
+                    filled_quantity=Decimal("0"),
+                    remaining_quantity=req.quantity,
+                )
+            return NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=slug,
+                order_id="healthy-ask",
+                client_order_id="cid-ask",
+                status="resting",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=req.quantity,
+            )
+
+        gw.place_order.side_effect = _slow_ack
+        bot = PolymarketUSMarketMaker(
+            gw, PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False)
+        )
+        assert await bot.hydrate_state() is True
+
+        cycle_task = asyncio.create_task(bot.execute_quote_cycle())
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        # Terminal WS rejection arrives BEFORE the async HTTP 200 ack returns!
+        bot.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "order": {
+                    "id": "rej-before-ack",
+                    "marketSlug": slug,
+                    "state": "ORDER_STATE_REJECTED",
+                }
+            }
+        })
+        release.set()
+
+        await asyncio.wait_for(cycle_task, timeout=3.0)
+        # Rejected order MUST NOT be installed as active_bid_id; healthy ask IS installed
+        assert bot.active_bid_id is None
+        assert bot.active_ask_id == "healthy-ask"
+
+    @pytest.mark.asyncio
+    async def test_stop_loss_recomputes_exit_after_cancel_polling_fill(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        pos = NormalizedPosition(
+            venue="polymarket_us",
+            market_id=slug,
+            net_quantity=Decimal("4"),
+            avg_entry_price_dollars=Decimal("0.550"),
+        )
+        gw = _make_gateway(positions=[pos], best_bid="0.455", best_ask="0.465")
+        cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            position_stop_loss_cents=8.0,
+            cancel_verify_delays=(0.0, 0.0),
+            dry_run=False,
+        )
+        bot = PolymarketUSMarketMaker(gw, cfg)
+        assert await bot.hydrate_state() is True
+
+        # Case 1: Buy fill adds 2 more contracts (4 -> 6) during cancel sweep -> IOC must sell 6, not 4!
+        def _cancel_adds_position(mkt):
+            bot.handle_private_ws_message({
+                "orderSubscriptionUpdate": {
+                    "execution": {
+                        "id": "exec-sl-add",
+                        "lastShares": "2",
+                        "lastPx": {"value": "0.455"},
+                        "order": {"id": "ord-sl-1", "marketSlug": slug, "intent": "ORDER_INTENT_BUY_LONG"},
+                    }
+                }
+            })
+            return 1
+
+        gw.cancel_all_orders.side_effect = _cancel_adds_position
+        mode = await bot.execute_quote_cycle()
+        assert mode == "stop_loss"
+        gw.place_order.assert_called_once()
+        ioc_req = gw.place_order.call_args.args[0]
+        assert ioc_req.action == "sell"
+        assert ioc_req.quantity == Decimal("6")
+        assert ioc_req.price_dollars == Decimal("0.455")
+
+        # Case 2: Position flattens to 0 during cancel sweep -> MUST skip IOC submission entirely!
+        gw.place_order.reset_mock()
+        # Move mid down to 42.0c so avg entry (~51.83c) is >= 8c underwater (stop_loss)
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.415"}, "qty": "20"}],
+                "offers": [{"px": {"value": "0.425"}, "qty": "20"}],
+            }
+        })
+
+        def _cancel_flattens_position(mkt):
+            bot.handle_private_ws_message({
+                "orderSubscriptionUpdate": {
+                    "execution": {
+                        "id": "exec-sl-flat",
+                        "lastShares": "6",
+                        "lastPx": {"value": "0.415"},
+                        "order": {"id": "ord-sl-2", "marketSlug": slug, "intent": "ORDER_INTENT_SELL_LONG"},
+                    }
+                }
+            })
+            return 1
+
+        gw.cancel_all_orders.side_effect = _cancel_flattens_position
+        mode2 = await bot.execute_quote_cycle()
+        assert mode2 == "stop_loss"
+        assert bot.net_position == Decimal("0")
+        gw.place_order.assert_not_called()

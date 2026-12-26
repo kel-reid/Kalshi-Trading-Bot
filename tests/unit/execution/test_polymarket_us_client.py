@@ -374,6 +374,27 @@ class TestPolymarketUSClient:
         assert res_gtc.remaining_quantity == Decimal("5")
         assert "synchronousExecution" not in mock_session.request.call_args.kwargs["json"]
 
+        # Execution entry without nested "order" dict must NOT overwrite top-level order ID with execution ID
+        exec_no_order = {"id": "order-top-1", "executions": [{"id": "exec-only-1"}]}
+        exec_no_order_resp = MagicMock(status_code=200, content=json.dumps(exec_no_order).encode("utf-8"))
+        exec_no_order_resp.json.return_value = exec_no_order
+        mock_session.request.return_value = exec_no_order_resp
+        res_top = client.place_order(
+            NormalizedOrderRequest(
+                "aec-nba-cha-atl-2026-12-26-v2",
+                "buy",
+                "yes",
+                Decimal("0.420"),
+                Decimal("5"),
+                order_type="limit",
+                time_in_force="gtc",
+                post_only=True,
+            )
+        )
+        assert res_top.status == "resting"
+        assert res_top.order_id == "order-top-1"
+        assert res_top.remaining_quantity == Decimal("5")
+
         # IOC order sets synchronousExecution=True and parses nested executions[-1].order
         sync_exec_payload = {
             "id": "o-ioc-1",

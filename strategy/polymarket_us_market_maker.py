@@ -235,6 +235,8 @@ class PolymarketUSMarketMaker:
 
         self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=120)
         self._seen_fill_ids: set[str] = set()
+        self._terminal_order_ids: Deque[str] = deque(maxlen=500)
+        self._terminal_order_id_set: set[str] = set()
         self._running: bool = False
         self._stop_event = asyncio.Event()
         self._ambiguous_order_latch: bool = False
@@ -441,6 +443,16 @@ class PolymarketUSMarketMaker:
             levels.append(NormalizedBookLevel(price_dollars=px, quantity=qty))
         return levels
 
+    def _record_terminal_order_id(self, oid: str) -> None:
+        """Retains recent terminal order IDs so pre-ack WS rejections/fills are never installed as resting."""
+        if not oid or oid in self._terminal_order_id_set:
+            return
+        if self._terminal_order_ids.maxlen and len(self._terminal_order_ids) >= self._terminal_order_ids.maxlen:
+            evicted = self._terminal_order_ids.popleft()
+            self._terminal_order_id_set.discard(evicted)
+        self._terminal_order_ids.append(oid)
+        self._terminal_order_id_set.add(oid)
+
     def handle_private_ws_message(self, msg: Dict[str, Any]) -> None:
         """
         Processes private ORDER / POSITION / ACCOUNT_BALANCE updates from Polymarket US WS.
@@ -564,6 +576,7 @@ class PolymarketUSMarketMaker:
                     "order_state_expired",
                     "order_state_rejected",
                 ):
+                    self._record_terminal_order_id(oid)
                     if oid == self.active_bid_id:
                         self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
                     if oid == self.active_ask_id:
@@ -1076,9 +1089,17 @@ class PolymarketUSMarketMaker:
                 )
                 self._ambiguous_order_latch = True
                 return "ambiguous_hold"
-            exit_action = "sell" if ask_px is not None else "buy"
-            exit_px = ask_px if ask_px is not None else bid_px
-            exit_qty = ask_qty if ask_px is not None else bid_qty
+            # Recompute exit side, quantity, and touch price AFTER cancel-settlement polling
+            # in case fills arrived while resting orders were cancelling.
+            if self.net_position == Decimal("0"):
+                logger.info("Position already flat after stop-loss sweep on %s; skipping IOC exit.", self.market_slug)
+                return mode
+            if self.orderbook is None or self.is_book_stale():
+                logger.warning("Skipping stop-loss IOC on %s: orderbook missing or stale after sweep.", self.market_slug)
+                return mode
+            exit_action = "sell" if self.net_position > 0 else "buy"
+            exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
+            exit_qty = abs(self.net_position)
             if exit_px is not None and exit_qty > Decimal("0"):
                 try:
                     res = await self._submit_order_tracked(
@@ -1196,6 +1217,13 @@ class PolymarketUSMarketMaker:
             self._ambiguous_order_latch = True
             return
         if res.status in ("resting", "partial") and res.order_id:
+            if res.order_id in self._terminal_order_id_set:
+                logger.info(
+                    "Skipping active tracking for %s on %s: terminal private WS update already received.",
+                    res.order_id,
+                    self.market_slug,
+                )
+                return
             logger.info(
                 "Placed %s %s YES @ $%s on %s (id=%s, status=%s, rem=%s)",
                 action.upper(),
