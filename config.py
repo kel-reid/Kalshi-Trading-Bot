@@ -10,6 +10,11 @@ load_dotenv()
 # Project root directory
 PROJECT_ROOT = Path(__file__).resolve().parent
 
+# Target Exchange ("kalshi" or "polymarket_us")
+EXCHANGE = os.getenv("EXCHANGE", "kalshi").strip().lower()
+if EXCHANGE not in ("kalshi", "polymarket_us"):
+    raise ValueError(f"Unsupported EXCHANGE={EXCHANGE!r}. Expected 'kalshi' or 'polymarket_us'.")
+
 # Environment (Options: "demo" or "prod")
 ENVIRONMENT = os.getenv("KALSHI_ENV", "prod")
 
@@ -19,25 +24,38 @@ if ENVIRONMENT == "prod":
 else:
     BASE_URL = "https://demo-api.kalshi.co"
 
+# Polymarket US endpoints & credentials
+POLYMARKET_US_TRADING_BASE_URL = os.getenv("POLYMARKET_US_TRADING_BASE_URL", "https://api.polymarket.us")
+POLYMARKET_US_GATEWAY_BASE_URL = os.getenv("POLYMARKET_US_GATEWAY_BASE_URL", "https://gateway.polymarket.us")
+POLYMARKET_KEY_ID = os.getenv("POLYMARKET_KEY_ID")
+POLYMARKET_SECRET_KEY = os.getenv("POLYMARKET_SECRET_KEY")
+
 # API Authentication configuration
 API_KEY = os.getenv("KALSHI_API_KEY")
 
-if not API_KEY:
-    raise ValueError("KALSHI_API_KEY environment variable is not set!")
+import sys
+if EXCHANGE == "kalshi":
+    if not API_KEY:
+        raise ValueError("KALSHI_API_KEY environment variable is not set!")
 
 # Private key path
 # Use a different default key file for production, or allow overriding via environment variable
 default_key_filename = "kalshi_private_key_prod.pem" if ENVIRONMENT == "prod" else "kalshi_private_key_demo.pem"
 PRIVATE_KEY_PATH = Path(os.getenv("KALSHI_PRIVATE_KEY_PATH", PROJECT_ROOT / default_key_filename))
 
-# Verify private key file exists on startup to fail-fast (bypassed in pytest or if key is provided via env)
-import sys
+# Verify exchange credentials exist on startup to fail-fast (bypassed in pytest)
 has_env_key = bool(os.getenv("KALSHI_PRIVATE_KEY"))
-if "pytest" not in sys.modules and not has_env_key and not PRIVATE_KEY_PATH.exists():
-    raise FileNotFoundError(
-        f"Kalshi private key file not found at {PRIVATE_KEY_PATH}! "
-        f"Please check your KALSHI_PRIVATE_KEY_PATH environment variable."
-    )
+if EXCHANGE == "kalshi":
+    if "pytest" not in sys.modules and not has_env_key and not PRIVATE_KEY_PATH.exists():
+        raise FileNotFoundError(
+            f"Kalshi private key file not found at {PRIVATE_KEY_PATH}! "
+            f"Please check your KALSHI_PRIVATE_KEY_PATH environment variable."
+        )
+elif EXCHANGE == "polymarket_us":
+    if "pytest" not in sys.modules and (not POLYMARKET_KEY_ID or not POLYMARKET_SECRET_KEY):
+        raise ValueError(
+            "POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY environment variables must be set when EXCHANGE='polymarket_us'!"
+        )
 
 # Alerting & Reporting
 ALERT_WEBHOOK_URL = os.getenv("ALERT_WEBHOOK_URL")

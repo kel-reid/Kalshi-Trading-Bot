@@ -205,11 +205,25 @@ class PolymarketUSClient:
 
         resp = self._request("GET", f"/v1/markets/{slug}/book", authenticated=False, use_gateway=True)
         resp.raise_for_status()
-        payload = resp.json() if resp.content else {}
-        book_obj = payload.get("marketData", payload) if isinstance(payload, dict) else {}
+        payload, is_valid_json = _safe_json(resp)
+        if not is_valid_json or not isinstance(payload, dict):
+            raise ValueError(f"Polymarket US orderbook response for {slug} is not a valid JSON object.")
 
-        bids = self._parse_book_side(book_obj.get("bids") or [])
-        asks = self._parse_book_side(book_obj.get("offers") or book_obj.get("asks") or [])
+        book_obj = payload.get("marketData", payload)
+        if not isinstance(book_obj, dict) or not any(k in book_obj for k in ("bids", "offers", "asks")):
+            raise ValueError(
+                f"Polymarket US orderbook response for {slug} is missing expected book fields (bids/offers/asks)."
+            )
+
+        bids_raw = book_obj.get("bids")
+        asks_raw = book_obj.get("offers") if "offers" in book_obj else book_obj.get("asks")
+        if (bids_raw is not None and not isinstance(bids_raw, list)) or (
+            asks_raw is not None and not isinstance(asks_raw, list)
+        ):
+            raise ValueError(f"Polymarket US orderbook levels for {slug} must be lists.")
+
+        bids = self._parse_book_side(bids_raw or [])
+        asks = self._parse_book_side(asks_raw or [])
         ts_raw = book_obj.get("timestampMs") or book_obj.get("timestamp_ms")
         ts_ms = int(ts_raw) if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) else None
 
@@ -239,7 +253,7 @@ class PolymarketUSClient:
     def _parse_book_side(raw_levels: Any) -> List[NormalizedBookLevel]:
         levels: List[NormalizedBookLevel] = []
         if not isinstance(raw_levels, list):
-            return levels
+            raise ValueError(f"Orderbook side must be a list, got {type(raw_levels).__name__}.")
         for lvl in raw_levels:
             if isinstance(lvl, dict):
                 price = _to_decimal(lvl.get("px") if "px" in lvl else lvl.get("price"))
@@ -248,12 +262,14 @@ class PolymarketUSClient:
                 price = _to_decimal(lvl[0])
                 qty = _to_decimal(lvl[1])
             else:
-                continue
+                raise ValueError(f"Malformed orderbook level entry: {lvl!r}")
             if price is None or qty is None:
-                continue
+                raise ValueError(f"Malformed orderbook level price/quantity: {lvl!r}")
             if price <= Decimal("0") or price >= Decimal("1") or qty <= Decimal("0"):
                 continue
             levels.append(NormalizedBookLevel(price_dollars=price, quantity=qty))
+        if raw_levels and not levels:
+            raise ValueError("Orderbook side contained entries but zero valid price/quantity levels.")
         return levels
 
     # ------------------------------------------------------------------
