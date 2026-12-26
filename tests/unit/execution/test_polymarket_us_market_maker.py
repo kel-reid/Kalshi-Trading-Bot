@@ -148,9 +148,14 @@ class TestFailClosedHydration:
 
         # Live mode cancels orphans and fails closed if any remain open
         gw_live_stuck = _make_gateway(open_orders=[orphan])
-        gw_live_stuck.get_open_orders.side_effect = [[orphan], [orphan]]
+        gw_live_stuck.get_open_orders.return_value = [orphan]
         bot_live_stuck = PolymarketUSMarketMaker(
-            gw_live_stuck, PolymarketUSBotConfig(market_slug="aec-nba-por-was-2026-12-26-v2", dry_run=False)
+            gw_live_stuck,
+            PolymarketUSBotConfig(
+                market_slug="aec-nba-por-was-2026-12-26-v2",
+                dry_run=False,
+                cancel_verify_delays=(0.0, 0.0),
+            ),
         )
         assert await bot_live_stuck.hydrate_state() is False
         gw_live_stuck.cancel_all_orders.assert_called_once_with("aec-nba-por-was-2026-12-26-v2")
@@ -364,7 +369,13 @@ class TestRiskGuardrailsAndExecution:
             remaining_quantity=Decimal("0"),
         )
         bot = PolymarketUSMarketMaker(
-            gw, PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False)
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                dry_run=False,
+                cancel_verify_delays=(0.0, 0.0),
+            ),
         )
         assert await bot.hydrate_state() is True
 
@@ -384,13 +395,14 @@ class TestRiskGuardrailsAndExecution:
             remaining_quantity=Decimal("5"),
             status="open",
         )
-        gw.get_open_orders.side_effect = [[orphan], [orphan]]
+        gw.get_open_orders.return_value = [orphan]
         mode_hold = await bot.execute_quote_cycle()
         assert mode_hold == "ambiguous_hold"
         assert bot._ambiguous_order_latch is True
 
-        # Once open orders clear and positions reconcile, latch releases
-        gw.get_open_orders.side_effect = [[orphan], []]
+        # Once open orders clear after async propagation delay (returns [orphan] on first poll, then []),
+        # latch releases cleanly without false failure
+        gw.get_open_orders.side_effect = [[orphan], [orphan], []]
         gw.place_order.return_value = NormalizedOrderResult(
             venue="polymarket_us",
             market_id=slug,
@@ -407,24 +419,29 @@ class TestRiskGuardrailsAndExecution:
     @pytest.mark.asyncio
     async def test_kill_switch_verification(self):
         gw = _make_gateway()
-        ks = PolymarketUSKillSwitch(gw, market_slug="slug-1")
+        ks = PolymarketUSKillSwitch(gw, market_slug="slug-1", cancel_verify_delays=(0.0, 0.0))
         assert await ks.trigger("test") is True
         gw.cancel_all_orders.assert_called_once_with("slug-1")
 
-        gw.get_open_orders.return_value = [
-            NormalizedOpenOrder(
-                venue="polymarket_us",
-                market_id="slug-1",
-                order_id="stuck-1",
-                client_order_id="cid-stuck",
-                action="buy",
-                side="yes",
-                price_dollars=Decimal("0.50"),
-                quantity=Decimal("1"),
-                remaining_quantity=Decimal("1"),
-                status="open",
-            )
-        ]
+        stuck_order = NormalizedOpenOrder(
+            venue="polymarket_us",
+            market_id="slug-1",
+            order_id="stuck-1",
+            client_order_id="cid-stuck",
+            action="buy",
+            side="yes",
+            price_dollars=Decimal("0.50"),
+            quantity=Decimal("1"),
+            remaining_quantity=Decimal("1"),
+            status="open",
+        )
+        # Async cancel propagation: still visible on first poll, cleared on second -> succeeds!
+        gw.get_open_orders.side_effect = [[stuck_order], []]
+        assert await ks.trigger("test-async-clear") is True
+
+        # Truly stuck order across all polls -> fails closed
+        gw.get_open_orders.side_effect = None
+        gw.get_open_orders.return_value = [stuck_order]
         assert await ks.trigger("test-stuck") is False
 
 

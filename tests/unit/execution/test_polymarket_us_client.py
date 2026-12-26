@@ -350,6 +350,67 @@ class TestPolymarketUSClient:
             assert res_ack.order_id == expected_oid
             assert res_ack.remaining_quantity == Decimal("0")
 
+        # PR #114: Live Polymarket US async ack {"id": "...", "executions": []} on resting GTC postOnly
+        # limit orders returns status="resting" (not unknown) and does NOT set synchronousExecution
+        async_ack = {"id": "EJMWNXX057S6", "executions": []}
+        async_resp = MagicMock(status_code=200, content=json.dumps(async_ack).encode("utf-8"))
+        async_resp.json.return_value = async_ack
+        mock_session.request.return_value = async_resp
+        res_gtc = client.place_order(
+            NormalizedOrderRequest(
+                "aec-nba-cha-atl-2026-12-26-v2",
+                "sell",
+                "yes",
+                Decimal("0.422"),
+                Decimal("5"),
+                order_type="limit",
+                time_in_force="gtc",
+                post_only=True,
+                client_order_id="cid-gtc",
+            )
+        )
+        assert res_gtc.status == "resting"
+        assert res_gtc.order_id == "EJMWNXX057S6"
+        assert res_gtc.remaining_quantity == Decimal("5")
+        assert "synchronousExecution" not in mock_session.request.call_args.kwargs["json"]
+
+        # IOC order sets synchronousExecution=True and parses nested executions[-1].order
+        sync_exec_payload = {
+            "id": "o-ioc-1",
+            "executions": [
+                {
+                    "id": "exec-1",
+                    "order": {
+                        "id": "o-ioc-1",
+                        "cumQuantity": "5",
+                        "leavesQuantity": "0",
+                        "state": "ORDER_STATE_FILLED",
+                    },
+                }
+            ],
+        }
+        sync_resp = MagicMock(status_code=200, content=json.dumps(sync_exec_payload).encode("utf-8"))
+        sync_resp.json.return_value = sync_exec_payload
+        mock_session.request.return_value = sync_resp
+        res_ioc = client.place_order(
+            NormalizedOrderRequest(
+                "aec-nba-cha-atl-2026-12-26-v2",
+                "buy",
+                "yes",
+                Decimal("0.472"),
+                Decimal("5"),
+                order_type="limit",
+                time_in_force="ioc",
+                post_only=False,
+                reduce_only=True,
+            )
+        )
+        assert res_ioc.status == "filled"
+        assert res_ioc.order_id == "o-ioc-1"
+        assert res_ioc.filled_quantity == Decimal("5")
+        assert res_ioc.remaining_quantity == Decimal("0")
+        assert mock_session.request.call_args.kwargs["json"]["synchronousExecution"] is True
+
     def test_balance_preserves_numeric_zero_and_rejects_unusable_payloads(self):
         _, _, _, b64_32, _, _ = _generate_test_ed25519_material()
         auth = PolymarketUSAuth(key_id="k-test", secret_key=b64_32)
