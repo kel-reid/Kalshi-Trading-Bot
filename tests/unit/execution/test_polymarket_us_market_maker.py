@@ -1330,3 +1330,97 @@ class TestPR112ReviewHardening:
         assert mode2 == "stop_loss"
         assert bot.net_position == Decimal("0")
         gw.place_order.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_polymarket_us_slack_alerts_use_exchange_header_and_fire_on_risk_events(self, monkeypatch):
+        import config
+        import utils.alerting as alerting_mod
+
+        alerting_mod.reset_alert_history()
+        monkeypatch.setattr(config, "EXCHANGE", "polymarket_us")
+        monkeypatch.setattr(alerting_mod, "ALERT_WEBHOOK_URL", "https://hooks.slack.com/services/T00/B00/XXX")
+
+        posted_payloads = []
+
+        def _fake_post(url, json=None, headers=None, timeout=5):
+            posted_payloads.append(json)
+            resp = MagicMock(status_code=200, text="ok")
+            return resp
+
+        with patch("utils.alerting.requests.post", side_effect=_fake_post):
+            await alerting_mod.send_alert("Test Polymarket US live alert", bypass_throttle=True)
+            assert len(posted_payloads) == 1
+            assert posted_payloads[0]["text"].startswith("*Polymarket US Bot Alert*")
+
+        # Verify PolymarketUSMarketMaker executes risk-reducing sweeps/IOCs BEFORE awaiting Slack alerts
+        slug = "aec-nba-det-chi-2026-12-26-v2"
+        call_order = []
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        gw.cancel_all_orders.side_effect = lambda mkt: (call_order.append("cancel_all"), 1)[1]
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                max_session_loss_cents=50.0,
+                cancel_verify_delays=(0.0, 0.0),
+                dry_run=False,
+            ),
+        )
+        assert await bot.hydrate_state() is True
+        bot.pnl_tracker.record_fill(slug, "buy", "yes", 10, 60.0)
+        bot.pnl_tracker.record_fill(slug, "sell", "yes", 10, 50.0)  # -100c loss
+
+        async def _record_alert(msg, *args, **kwargs):
+            call_order.append(("alert", msg))
+
+        with patch("strategy.polymarket_us_market_maker.send_alert", side_effect=_record_alert):
+            mode = await bot.execute_quote_cycle()
+        assert mode == "session_stop"
+        assert call_order[0] == "cancel_all"
+        assert call_order[1][0] == "alert"
+        assert "SESSION STOP-LOSS" in call_order[1][1]
+
+        # Verify underwater stop-loss submits IOC exit BEFORE awaiting Slack alert
+        sl_order = []
+        pos = NormalizedPosition(
+            venue="polymarket_us",
+            market_id=slug,
+            net_quantity=Decimal("4"),
+            avg_entry_price_dollars=Decimal("0.550"),
+        )
+        gw2 = _make_gateway(positions=[pos], best_bid="0.455", best_ask="0.465")
+
+        def _place_rec(req):
+            sl_order.append("place_ioc")
+            return NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=slug,
+                order_id="ioc-1",
+                client_order_id="cid-ioc",
+                status="filled",
+                filled_quantity=req.quantity,
+                remaining_quantity=Decimal("0"),
+            )
+
+        gw2.place_order.side_effect = _place_rec
+        bot2 = PolymarketUSMarketMaker(
+            gw2,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                position_stop_loss_cents=8.0,
+                cancel_verify_delays=(0.0, 0.0),
+                dry_run=False,
+            ),
+        )
+        assert await bot2.hydrate_state() is True
+
+        async def _record_sl_alert(msg, *args, **kwargs):
+            sl_order.append(("alert", msg))
+
+        with patch("strategy.polymarket_us_market_maker.send_alert", side_effect=_record_sl_alert):
+            mode_sl = await bot2.execute_quote_cycle()
+        assert mode_sl == "stop_loss"
+        assert sl_order[0] == "place_ioc"
+        assert sl_order[1][0] == "alert"
+        assert "underwater stop-loss" in sl_order[1][1]

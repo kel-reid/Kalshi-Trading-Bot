@@ -544,10 +544,9 @@ class PolymarketUSClient:
         return cancelled
 
     def get_open_orders(self, market_id: Optional[str] = None) -> List[NormalizedOpenOrder]:
-        """Retrieves active working orders from GET /v1/orders/open."""
-        params: Optional[Dict[str, Any]] = None
-        if market_id and str(market_id).strip():
-            params = {"marketSlug": str(market_id).strip()}
+        """Retrieves active working orders from GET /v1/orders/open, filtered client-side by market_id."""
+        target_slug = str(market_id).strip() if market_id and str(market_id).strip() else None
+        params: Optional[Dict[str, Any]] = {"marketSlug": target_slug} if target_slug else None
 
         resp = self._request("GET", "/v1/orders/open", authenticated=True, params=params)
         resp.raise_for_status()
@@ -589,6 +588,8 @@ class PolymarketUSClient:
             if not isinstance(intent_raw, str) or not intent_raw.strip() or price is None or qty is None or rem is None:
                 raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: missing required fields.")
             action, side = parse_intent(intent_raw)
+            if target_slug is not None and slug != target_slug:
+                continue
             normalized_price = (Decimal("1") - price) if side == "no" else price
             result.append(
                 NormalizedOpenOrder(

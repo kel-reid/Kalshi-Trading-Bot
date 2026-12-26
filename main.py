@@ -209,6 +209,7 @@ async def run_polymarket_us_orchestrator() -> None:
         PolymarketUSKillSwitch,
         PolymarketUSMarketMaker,
     )
+    from utils.alerting import send_alert
     from utils.metrics import start_metrics_server
     from utils.polymarket_us_discovery import (
         PolymarketUSMarketCandidate,
@@ -364,7 +365,13 @@ async def run_polymarket_us_orchestrator() -> None:
                 )
             )
 
-        print(f"Launching {len(bots)} Polymarket US slot(s): {[b.market_slug for b in bots]}")
+        slot_slugs = [b.market_slug for b in bots]
+        print(f"Launching {len(bots)} Polymarket US slot(s): {slot_slugs}")
+        await send_alert(
+            f"Polymarket US Bot started ({mode_label}) on {len(bots)} slot(s): {', '.join(slot_slugs)} "
+            f"| order_dollars=${POLYMARKET_ORDER_DOLLARS:.2f} | session_stop=-${POLYMARKET_MAX_SESSION_LOSS_CENTS / 100.0:.2f}",
+            bypass_throttle=True,
+        )
         tasks = [asyncio.create_task(b.start()) for b in bots]
         stop_waiter = asyncio.create_task(shutdown_event.wait())
         try:
@@ -408,11 +415,20 @@ async def run_polymarket_us_orchestrator() -> None:
                     for b in bots:
                         await b.drain_inflight_submissions(timeout_seconds=None)
                     await global_killer.trigger(reason="slot_crash")
+                await send_alert(
+                    f"CRITICAL: Polymarket US slot crashed on {slot_slugs}: {slot_exc}",
+                    bypass_throttle=True,
+                )
                 raise slot_exc
             if any(b._session_stop_triggered for b in bots) or (
                 _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS)
             ):
                 print("Polymarket US session stop-loss triggered; halting container without respawning.")
+                await send_alert(
+                    f"CRITICAL: Polymarket US session stop-loss halted container "
+                    f"(pooled PnL={_get_pooled_session_pnl_cents():+.1f}c, limit=-{POLYMARKET_MAX_SESSION_LOSS_CENTS:.0f}c).",
+                    bypass_throttle=True,
+                )
                 break
         finally:
             stop_waiter.cancel()
@@ -424,6 +440,10 @@ async def run_polymarket_us_orchestrator() -> None:
             if unconfirmed_slugs:
                 if not POLYMARKET_DRY_RUN:
                     await global_killer.trigger(reason="shutdown_unconfirmed")
+                await send_alert(
+                    f"CRITICAL: Polymarket US shutdown failed — open orders unconfirmed for {unconfirmed_slugs}!",
+                    bypass_throttle=True,
+                )
                 raise RuntimeError(
                     f"Shutdown failed: active Polymarket US orders could not be confirmed cancelled for {unconfirmed_slugs}."
                 )

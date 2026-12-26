@@ -287,22 +287,36 @@ class TestPolymarketUSClient:
         assert mock_session.request.call_args.kwargs["json"]["price"] == {"value": "0.6", "currency": "USD"}
 
         # get_open_orders converts BUY_SHORT wire YES price 0.60 back to NO price 0.40
+        # and filters client-side by market_id when the API returns sibling-market orders
         open_no_resp = MagicMock(status_code=200, content=b"{}")
         open_no_resp.json.return_value = {
-            "orders": [{
-                "id": "o-no",
-                "marketSlug": "nba-lal-bos",
-                "intent": "ORDER_INTENT_BUY_SHORT",
-                "price": {"value": "0.60"},
-                "quantity": "5",
-                "leavesQuantity": "5",
-            }]
+            "orders": [
+                {
+                    "id": "o-no",
+                    "marketSlug": "nba-lal-bos",
+                    "intent": "ORDER_INTENT_BUY_SHORT",
+                    "price": {"value": "0.60"},
+                    "quantity": "5",
+                    "leavesQuantity": "5",
+                },
+                {
+                    "id": "o-sibling",
+                    "marketSlug": "nba-det-chi",
+                    "intent": "ORDER_INTENT_BUY_LONG",
+                    "price": {"value": "0.45"},
+                    "quantity": "5",
+                    "leavesQuantity": "5",
+                },
+            ]
         }
         mock_session.request.return_value = open_no_resp
         open_orders = client.get_open_orders("nba-lal-bos")
         assert len(open_orders) == 1
+        assert open_orders[0].order_id == "o-no"
         assert open_orders[0].side == "no"
         assert open_orders[0].price_dollars == Decimal("0.40")
+        # Unfiltered call (market_id=None) returns both markets
+        assert len(client.get_open_orders(None)) == 2
 
         # #8 & #9: HTML 502 and JSON 502 return status="unknown" and preserve client_order_id
         html_502 = MagicMock(status_code=502, content=b"<html>Bad Gateway</html>", text="<html>Bad Gateway</html>")
