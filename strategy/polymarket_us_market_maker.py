@@ -1,0 +1,800 @@
+"""
+Polymarket US Live Avellaneda-Stoikov Market Maker & KillSwitch.
+
+Decoupled execution engine for the separate `polymarket-bot` container (`EXCHANGE=polymarket_us`).
+Features:
+- Fail-closed startup hydration (requires both balance and positions verified + orphan cancel).
+- Public orderbook WS (`wss://api.polymarket.us/v1/ws/markets`) + Ed25519 private WS (`wss://api.polymarket.us/v1/ws/private`).
+- Avellaneda-Stoikov reservation-price & volatility-adjusted spread calculation quantized safely
+  outward to each market's `tick_size` (e.g. $0.001 or $0.01) so post-only quotes never cross.
+- Complete risk guardrails: max_position_contracts, max_quote_position_ratio, danger-price band,
+  per-position underwater tighten (5c) & reduce-only IOC stop-loss (8c), session stop-loss,
+  expiry cutoff, and strict dry-run mode (`POLYMARKET_DRY_RUN=true` by default).
+- Conserved PnL accounting via PnLTracker (Total PnL = Realized + Unrealized) and Prometheus export.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass
+import datetime
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+import logging
+import math
+import time
+from typing import Any, Deque, Dict, Optional, Tuple
+
+from data.pnl_tracker import PnLTracker
+from data.polymarket_us_ws import (
+    DEFAULT_MARKETS_WS_URL,
+    DEFAULT_PRIVATE_WS_URL,
+    PolymarketUSWebSocketClient,
+)
+from execution.exchange_gateway import (
+    ExchangeGateway,
+    NormalizedBookLevel,
+    NormalizedOrderRequest,
+    NormalizedOrderbook,
+)
+from execution.polymarket_us_client import _first_valid_decimal, _to_decimal, parse_intent
+from utils.metrics import (
+    BOT_INVENTORY_NET_POSITION,
+    KALSHI_MID_PRICE_CENTS,
+    KALSHI_PORTFOLIO_VALUE_CENTS,
+    KALSHI_REALIZED_PNL_CENTS,
+    KALSHI_UNREALIZED_PNL_CENTS,
+)
+
+logger = logging.getLogger("PolymarketUSMarketMaker")
+
+
+@dataclass(frozen=True)
+class PolymarketUSBotConfig:
+    """Configuration for a single Polymarket US Avellaneda-Stoikov quoting slot."""
+
+    market_slug: str
+    tick_size: Decimal = Decimal("0.01")
+    gamma: float = 0.10
+    min_spread_cents: float = 3.0
+    order_size: Decimal = Decimal("5")
+    order_dollars: Decimal = Decimal("25.0")
+    max_position_contracts: Decimal = Decimal("5")
+    max_quote_position_ratio: float = 1.0
+    danger_price_low_cents: float = 30.0
+    danger_price_high_cents: float = 70.0
+    position_tighten_cents: float = 5.0
+    position_stop_loss_cents: float = 8.0
+    max_session_loss_cents: float = 2500.0
+    expiration_buffer_minutes: int = 25
+    quote_interval_seconds: float = 1.0
+    reconcile_interval_seconds: float = 30.0
+    replace_tolerance_dollars: Decimal = Decimal("0.005")
+    dry_run: bool = True
+    end_time: Optional[datetime.datetime] = None
+
+
+def quantize_bid_ask(
+    reservation_dollars: Decimal,
+    half_spread_dollars: Decimal,
+    tick_size: Decimal,
+    best_bid: Optional[Decimal] = None,
+    best_ask: Optional[Decimal] = None,
+) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+    """
+    Quantizes bid down and ask up to multiples of tick_size within [tick_size, 1 - tick_size],
+    clamping passively behind the opposing touch so post-only quotes never cross.
+    """
+    if tick_size <= Decimal("0") or tick_size >= Decimal("1"):
+        raise ValueError(f"Invalid tick_size: {tick_size!r}")
+
+    min_px = tick_size
+    max_px = Decimal("1") - tick_size
+
+    raw_bid = reservation_dollars - half_spread_dollars
+    raw_ask = reservation_dollars + half_spread_dollars
+
+    bid_ticks = (raw_bid / tick_size).to_integral_value(rounding=ROUND_FLOOR)
+    ask_ticks = (raw_ask / tick_size).to_integral_value(rounding=ROUND_CEILING)
+
+    bid = bid_ticks * tick_size
+    ask = ask_ticks * tick_size
+
+    # Passive post-only clamp: bid strictly below best_ask, ask strictly above best_bid
+    if best_ask is not None and bid >= best_ask:
+        bid = best_ask - tick_size
+    if best_bid is not None and ask <= best_bid:
+        ask = best_bid + tick_size
+
+    bid_out: Optional[Decimal] = bid if (min_px <= bid <= max_px) else None
+    ask_out: Optional[Decimal] = ask if (min_px <= ask <= max_px) else None
+
+    if bid_out is not None and ask_out is not None and bid_out >= ask_out:
+        return None, None
+    return bid_out, ask_out
+
+
+class PolymarketUSKillSwitch:
+    """Emergency order cancellation safeguard for Polymarket US."""
+
+    def __init__(self, gateway: ExchangeGateway, market_slug: Optional[str] = None) -> None:
+        self.gateway = gateway
+        self.market_slug = market_slug
+        self.triggered: bool = False
+
+    async def trigger(self, reason: str = "manual") -> bool:
+        """Cancels all open orders and confirms zero remaining open orders on the exchange."""
+        self.triggered = True
+        logger.warning("PolymarketUSKillSwitch triggered (%s) for %s", reason, self.market_slug or "ALL")
+        try:
+            await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
+            remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+            if remaining:
+                logger.error(
+                    "KillSwitch verification failed: %d open order(s) still active on Polymarket US.",
+                    len(remaining),
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.error("PolymarketUSKillSwitch failed: %s", exc)
+            return False
+
+
+class PolymarketUSMarketMaker:
+    """
+    Single-market Avellaneda-Stoikov market maker for Polymarket US implementing:
+    - Complete fail-closed startup hydration (balance + positions + orphan cleanup)
+    - Live L2 book and private fill tracking
+    - Inventory-skewed AS quoting + underwater tighten / IOC stop-loss
+    - Session stop-loss & clean KillSwitch shutdown
+    """
+
+    def __init__(
+        self,
+        gateway: ExchangeGateway,
+        cfg: PolymarketUSBotConfig,
+        *,
+        public_ws: Optional[PolymarketUSWebSocketClient] = None,
+        private_ws: Optional[PolymarketUSWebSocketClient] = None,
+        pnl_tracker: Optional[PnLTracker] = None,
+        heartbeat_path: Optional[str] = None,
+    ) -> None:
+        self.gateway = gateway
+        self.cfg = cfg
+        self.market_slug = cfg.market_slug
+        self.pnl_tracker = pnl_tracker or PnLTracker()
+        self.kill_switch = PolymarketUSKillSwitch(gateway, market_slug=cfg.market_slug)
+        self.heartbeat_path = heartbeat_path
+
+        auth = getattr(gateway, "auth", None)
+        self.public_ws = public_ws or PolymarketUSWebSocketClient(
+            url=DEFAULT_MARKETS_WS_URL,
+            is_private=False,
+        )
+        self.private_ws = private_ws
+        if self.private_ws is None and auth is not None:
+            self.private_ws = PolymarketUSWebSocketClient(
+                url=DEFAULT_PRIVATE_WS_URL,
+                auth=auth,
+                is_private=True,
+            )
+
+        self.hydrated_balance: bool = False
+        self.hydrated_positions: bool = False
+        self.available_dollars: Decimal = Decimal("0")
+        self.total_equity_dollars: Decimal = Decimal("0")
+        self.net_position: Decimal = Decimal("0")
+        self.orderbook: Optional[NormalizedOrderbook] = None
+
+        self.active_bid_id: Optional[str] = None
+        self.active_bid_price: Optional[Decimal] = None
+        self.active_bid_qty: Optional[Decimal] = None
+        self.active_ask_id: Optional[str] = None
+        self.active_ask_price: Optional[Decimal] = None
+        self.active_ask_qty: Optional[Decimal] = None
+
+        self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=120)
+        self._seen_fill_ids: set[str] = set()
+        self._running: bool = False
+        self._stop_event = asyncio.Event()
+        self._ambiguous_order_latch: bool = False
+        self._session_stop_triggered: bool = False
+
+    @property
+    def is_hydrated(self) -> bool:
+        return self.hydrated_balance and self.hydrated_positions
+
+    def request_stop(self) -> None:
+        self._running = False
+        self._stop_event.set()
+
+    # ------------------------------------------------------------------
+    # Startup Hydration & Reconciliation (Fail-Closed)
+    # ------------------------------------------------------------------
+
+    async def hydrate_state(self) -> bool:
+        """
+        Hydrates ground-truth balance and positions from Polymarket US, reconciles any
+        orphaned resting orders, and fetches initial L2 book. Requires BOTH balance and
+        positions to succeed before quoting can start.
+        """
+        self.hydrated_balance = False
+        self.hydrated_positions = False
+
+        try:
+            bal = await asyncio.to_thread(self.gateway.get_balance)
+            self.available_dollars = bal.available_dollars
+            self.total_equity_dollars = bal.total_equity_dollars
+            self.hydrated_balance = True
+        except Exception as exc:
+            logger.error("Balance hydration failed for %s: %s", self.market_slug, exc)
+            return False
+
+        try:
+            positions = await asyncio.to_thread(self.gateway.get_positions)
+            matched_pos = Decimal("0")
+            matched_avg_px: Optional[Decimal] = None
+            for pos in positions:
+                if pos.market_id == self.market_slug:
+                    matched_pos = pos.net_quantity
+                    matched_avg_px = pos.avg_entry_price_dollars
+                    break
+            self.net_position = matched_pos
+            if matched_pos != Decimal("0"):
+                cost_basis_cents = float(matched_avg_px * Decimal("100")) if matched_avg_px is not None else None
+                self.pnl_tracker.seed_initial_inventory(
+                    self.market_slug,
+                    float(matched_pos),
+                    cost_basis_cents=cost_basis_cents,
+                )
+            self.hydrated_positions = True
+        except Exception as exc:
+            logger.error("Position hydration failed for %s: %s", self.market_slug, exc)
+            return False
+
+        # Cancel any orphaned resting orders before starting a fresh quoting loop (skip mutations in dry-run)
+        if not self.cfg.dry_run:
+            try:
+                open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                if open_orders:
+                    logger.warning(
+                        "Found %d orphaned Polymarket US orders on %s; cancelling before quoting.",
+                        len(open_orders),
+                        self.market_slug,
+                    )
+                    await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
+                    remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                    if remaining:
+                        logger.error(
+                            "Orphan cleanup failed for %s: %d orders still open.",
+                            self.market_slug,
+                            len(remaining),
+                        )
+                        return False
+            except Exception as exc:
+                logger.error("Orphan order reconciliation failed for %s: %s", self.market_slug, exc)
+                return False
+
+        try:
+            self.orderbook = await asyncio.to_thread(self.gateway.get_orderbook, self.market_slug)
+            self._record_mid_from_book(self.orderbook)
+        except Exception as exc:
+            logger.warning("Initial orderbook fetch failed for %s (will await WS): %s", self.market_slug, exc)
+
+        self._publish_metrics()
+        return self.is_hydrated
+
+    # ------------------------------------------------------------------
+    # WebSocket Message Ingestion
+    # ------------------------------------------------------------------
+
+    def handle_public_ws_message(self, msg: Dict[str, Any]) -> None:
+        """Updates local L2 orderbook from public Polymarket US WS frames."""
+        if not isinstance(msg, dict):
+            return
+        data = msg.get("marketData") or msg.get("marketDataLite") or msg
+        if not isinstance(data, dict):
+            return
+        slug = str(data.get("marketSlug") or msg.get("marketSlug") or "").strip()
+        if slug and slug != self.market_slug:
+            return
+
+        bids_raw = data.get("bids")
+        asks_raw = data.get("offers") if "offers" in data else data.get("asks")
+        if isinstance(bids_raw, list) or isinstance(asks_raw, list):
+            bids = self._parse_ws_levels(bids_raw) if isinstance(bids_raw, list) else (self.orderbook.bids if self.orderbook else [])
+            asks = self._parse_ws_levels(asks_raw) if isinstance(asks_raw, list) else (self.orderbook.asks if self.orderbook else [])
+            self.orderbook = NormalizedOrderbook(
+                venue=self.gateway.venue,
+                market_id=self.market_slug,
+                bids=bids,
+                asks=asks,
+                timestamp_ms=int(time.time() * 1000),
+            )
+            self._record_mid_from_book(self.orderbook)
+            return
+
+        # Handle lightweight BBO tick
+        best_bid = _first_valid_decimal(data, ("bestBid", "best_bid"))
+        best_ask = _first_valid_decimal(data, ("bestAsk", "bestOffer", "best_ask"))
+        if best_bid is not None or best_ask is not None:
+            bids = [NormalizedBookLevel(best_bid, Decimal("1"))] if (best_bid is not None and Decimal("0") < best_bid < Decimal("1")) else []
+            asks = [NormalizedBookLevel(best_ask, Decimal("1"))] if (best_ask is not None and Decimal("0") < best_ask < Decimal("1")) else []
+            self.orderbook = NormalizedOrderbook(
+                venue=self.gateway.venue,
+                market_id=self.market_slug,
+                bids=bids,
+                asks=asks,
+                timestamp_ms=int(time.time() * 1000),
+            )
+            self._record_mid_from_book(self.orderbook)
+
+    @staticmethod
+    def _parse_ws_levels(raw_levels: Any) -> list[NormalizedBookLevel]:
+        levels: list[NormalizedBookLevel] = []
+        if not isinstance(raw_levels, list):
+            return levels
+        for lvl in raw_levels:
+            if not isinstance(lvl, dict):
+                continue
+            px = _to_decimal(lvl.get("px") if "px" in lvl else lvl.get("price"))
+            qty = _to_decimal(lvl.get("qty") if "qty" in lvl else lvl.get("size", lvl.get("quantity")))
+            if px is None or qty is None or px <= Decimal("0") or px >= Decimal("1") or qty <= Decimal("0"):
+                continue
+            levels.append(NormalizedBookLevel(price_dollars=px, quantity=qty))
+        return levels
+
+    def handle_private_ws_message(self, msg: Dict[str, Any]) -> None:
+        """Processes private ORDER / POSITION / ACCOUNT_BALANCE updates from Polymarket US WS."""
+        if not isinstance(msg, dict):
+            return
+
+        # 1. Execution / fill updates
+        is_explicit_fill = isinstance(msg.get("execution"), dict) or isinstance(msg.get("fill"), dict)
+        fill_obj = msg.get("execution") or msg.get("fill") or (msg.get("order") if msg.get("type") == "ORDER" else None)
+        if isinstance(fill_obj, dict):
+            slug = str(fill_obj.get("marketSlug") or msg.get("marketSlug") or "").strip()
+            if slug and slug != self.market_slug:
+                return
+            # On generic ORDER frames, never fall back to order total "quantity" — require explicit incremental fill fields.
+            qty_keys = ("lastFilledQuantity", "fillQuantity", "quantity") if is_explicit_fill else ("lastFilledQuantity", "fillQuantity")
+            fill_qty = _first_valid_decimal(fill_obj, qty_keys)
+            fill_px = _first_valid_decimal(fill_obj, ("lastFilledPrice", "fillPrice", "price"))
+            intent_raw = fill_obj.get("intent")
+            fill_id = str(fill_obj.get("executionId") or fill_obj.get("fillId") or "").strip()
+
+            if (
+                fill_qty is not None
+                and fill_qty > Decimal("0")
+                and fill_px is not None
+                and Decimal("0") < fill_px < Decimal("1")
+                and intent_raw
+            ):
+                try:
+                    action, side = parse_intent(str(intent_raw))
+                except ValueError:
+                    return
+                if fill_id and fill_id in self._seen_fill_ids:
+                    return
+                if fill_id:
+                    self._seen_fill_ids.add(fill_id)
+                # Polymarket US wire fill price is YES-perspective; convert to YES action & cents
+                yes_action = action if side == "yes" else ("sell" if action == "buy" else "buy")
+                fee_dollars = _first_valid_decimal(fill_obj, ("fee", "feeDollars")) or Decimal("0")
+                self.pnl_tracker.record_fill(
+                    ticker=self.market_slug,
+                    action=yes_action,
+                    side="yes",
+                    count=float(fill_qty),
+                    price_cents=float(fill_px * Decimal("100")),
+                    fee_cents=float(fee_dollars * Decimal("100")),
+                )
+                delta = fill_qty if yes_action == "buy" else -fill_qty
+                self.net_position += delta
+                self._publish_metrics()
+
+            # Clear resting order tracking if order reached terminal state
+            oid = str(fill_obj.get("id") or fill_obj.get("orderId") or "").strip()
+            state = str(fill_obj.get("state") or fill_obj.get("status") or "").strip().lower()
+            if oid and state in ("filled", "canceled", "cancelled", "expired", "rejected", "order_state_filled", "order_state_canceled"):
+                if oid == self.active_bid_id:
+                    self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+                if oid == self.active_ask_id:
+                    self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+
+        # 2. Direct balance update
+        bal_obj = msg.get("accountBalance") or msg.get("balance")
+        if isinstance(bal_obj, dict):
+            avail = _first_valid_decimal(bal_obj, ("buyingPower", "availableBalance"))
+            total = _first_valid_decimal(bal_obj, ("currentBalance", "totalEquity"))
+            if avail is not None:
+                self.available_dollars = avail
+            if total is not None:
+                self.total_equity_dollars = total
+            self._publish_metrics()
+
+    # ------------------------------------------------------------------
+    # Avellaneda-Stoikov Math & Risk Guardrails
+    # ------------------------------------------------------------------
+
+    def _record_mid_from_book(self, book: Optional[NormalizedOrderbook]) -> Optional[float]:
+        if book is None or book.best_bid is None or book.best_ask is None:
+            return None
+        mid_cents = float((book.best_bid + book.best_ask) * Decimal("50"))
+        self._mid_history.append((time.time(), mid_cents))
+        self.pnl_tracker.update_mid_price(self.market_slug, mid_cents)
+        return mid_cents
+
+    def _estimate_volatility_cents(self) -> float:
+        if len(self._mid_history) < 3:
+            return 1.0
+        diffs = [
+            self._mid_history[i][1] - self._mid_history[i - 1][1]
+            for i in range(1, len(self._mid_history))
+        ]
+        mean = sum(diffs) / len(diffs)
+        var = sum((d - mean) ** 2 for d in diffs) / max(1, len(diffs) - 1)
+        return max(0.25, min(10.0, math.sqrt(var)))
+
+    def _check_underwater_state(self, mid_cents: float) -> str:
+        """
+        Evaluates per-position underwater thresholds:
+        - Returns 'stop_loss' when adverse excursion >= position_stop_loss_cents
+        - Returns 'tighten' when adverse excursion >= position_tighten_cents
+        - Returns 'normal' otherwise
+        """
+        if self.net_position == Decimal("0"):
+            return "normal"
+        market = self.pnl_tracker.get_or_create_market(self.market_slug)
+        costed_lots = [l for l in market.open_lots if not l.is_uncosted and l.price_cents is not None and l.count > 0]
+        if not costed_lots:
+            return "normal"
+        total_cnt = sum(l.count for l in costed_lots)
+        avg_entry = sum(l.price_cents * l.count for l in costed_lots) / total_cnt
+        adverse = (avg_entry - mid_cents) if self.net_position > 0 else (mid_cents - avg_entry)
+        if adverse >= self.cfg.position_stop_loss_cents:
+            return "stop_loss"
+        if adverse >= self.cfg.position_tighten_cents:
+            return "tighten"
+        return "normal"
+
+    def compute_target_quotes(
+        self,
+        now: Optional[datetime.datetime] = None,
+    ) -> Tuple[Optional[Decimal], Optional[Decimal], Decimal, Decimal, str]:
+        """
+        Computes (bid_price, ask_price, bid_qty, ask_qty, mode).
+        mode is one of: 'normal', 'tighten', 'stop_loss', 'danger_band', 'expiring', 'no_book', 'not_hydrated', 'session_stop'.
+        """
+        if not self.is_hydrated:
+            return None, None, Decimal("0"), Decimal("0"), "not_hydrated"
+
+        summary = self.pnl_tracker.get_market_summary(self.market_slug)
+        if float(summary.get("total_pnl_cents", 0.0)) <= -float(self.cfg.max_session_loss_cents):
+            self._session_stop_triggered = True
+            return None, None, Decimal("0"), Decimal("0"), "session_stop"
+
+        ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+        if self.cfg.end_time is not None:
+            mins_left = (self.cfg.end_time - ref_now).total_seconds() / 60.0
+            if mins_left <= float(self.cfg.expiration_buffer_minutes):
+                return None, None, Decimal("0"), Decimal("0"), "expiring"
+
+        if self.orderbook is None or self.orderbook.best_bid is None or self.orderbook.best_ask is None:
+            return None, None, Decimal("0"), Decimal("0"), "no_book"
+
+        best_bid = self.orderbook.best_bid
+        best_ask = self.orderbook.best_ask
+        mid_dollars = (best_bid + best_ask) / Decimal("2")
+        mid_cents = float(mid_dollars * Decimal("100"))
+
+        underwater = self._check_underwater_state(mid_cents)
+        if underwater == "stop_loss":
+            # Reduce-only IOC cross on the exit side
+            abs_pos = abs(self.net_position)
+            if self.net_position > 0:
+                return None, best_bid, Decimal("0"), abs_pos, "stop_loss"
+            return best_ask, None, abs_pos, Decimal("0"), "stop_loss"
+
+        if mid_cents < self.cfg.danger_price_low_cents or mid_cents > self.cfg.danger_price_high_cents:
+            # Inside danger band: allow only passive inventory-reducing side if holding position
+            abs_pos = abs(self.net_position)
+            if self.net_position > 0:
+                return None, best_ask, Decimal("0"), abs_pos, "danger_band"
+            if self.net_position < 0:
+                return best_bid, None, abs_pos, Decimal("0"), "danger_band"
+            return None, None, Decimal("0"), Decimal("0"), "danger_band"
+
+        if underwater == "tighten":
+            abs_pos = abs(self.net_position)
+            if self.net_position > 0:
+                return None, best_ask, Decimal("0"), abs_pos, "tighten"
+            return best_bid, None, abs_pos, Decimal("0"), "tighten"
+
+        # Standard Avellaneda-Stoikov reservation price & spread
+        sigma = self._estimate_volatility_cents()
+        q = float(self.net_position)
+        reservation_cents = mid_cents - (q * self.cfg.gamma * (sigma ** 2))
+        spread_cents = max(self.cfg.min_spread_cents, self.cfg.gamma * (sigma ** 2) + 2.0)
+
+        res_dollars = Decimal(str(round(reservation_cents / 100.0, 4)))
+        half_spread_dollars = Decimal(str(round((spread_cents / 2.0) / 100.0, 4)))
+        bid_px, ask_px = quantize_bid_ask(
+            res_dollars,
+            half_spread_dollars,
+            self.cfg.tick_size,
+            best_bid=best_bid,
+            best_ask=best_ask,
+        )
+
+        # Size bounded by order_size, order_dollars, max_position_contracts, and max_quote_position_ratio
+        max_single_quote = self.cfg.order_size
+        if self.cfg.max_position_contracts > 0 and self.cfg.max_quote_position_ratio > 0:
+            ratio_cap = Decimal(str(math.floor(float(self.cfg.max_position_contracts) * self.cfg.max_quote_position_ratio)))
+            if ratio_cap >= Decimal("1"):
+                max_single_quote = min(max_single_quote, ratio_cap)
+
+        bid_qty = Decimal("0")
+        if bid_px is not None:
+            headroom_long = self.cfg.max_position_contracts - self.net_position
+            dollar_cap = (self.cfg.order_dollars / bid_px).to_integral_value(rounding=ROUND_FLOOR)
+            bid_qty = max(Decimal("0"), min(max_single_quote, headroom_long, dollar_cap))
+
+        ask_qty = Decimal("0")
+        if ask_px is not None:
+            headroom_short = self.cfg.max_position_contracts + self.net_position
+            dollar_cap = (self.cfg.order_dollars / (Decimal("1") - ask_px)).to_integral_value(rounding=ROUND_FLOOR)
+            ask_qty = max(Decimal("0"), min(max_single_quote, headroom_short, dollar_cap))
+
+        if bid_qty <= Decimal("0"):
+            bid_px = None
+        if ask_qty <= Decimal("0"):
+            ask_px = None
+        return bid_px, ask_px, bid_qty, ask_qty, "normal"
+
+    # ------------------------------------------------------------------
+    # Execution Cycle & Metrics
+    # ------------------------------------------------------------------
+
+    async def execute_quote_cycle(self) -> str:
+        """Runs a single quote evaluation + reconciliation/order update cycle."""
+        if self._ambiguous_order_latch:
+            if not await self._reconcile_ambiguous_orders():
+                return "ambiguous_hold"
+
+        bid_px, ask_px, bid_qty, ask_qty, mode = self.compute_target_quotes()
+
+        if mode in ("session_stop", "expiring"):
+            if not self.cfg.dry_run:
+                await self.kill_switch.trigger(reason=mode)
+                self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+                self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+            return mode
+
+        if mode == "stop_loss":
+            if self.cfg.dry_run:
+                logger.warning(
+                    "[DRY-RUN] Underwater stop-loss on %s: bid=%s (%s) ask=%s (%s)",
+                    self.market_slug, bid_px, bid_qty, ask_px, ask_qty,
+                )
+                return mode
+            await self.kill_switch.trigger(reason="underwater_stop_loss")
+            self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+            self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+            exit_action = "sell" if ask_px is not None else "buy"
+            exit_px = ask_px if ask_px is not None else bid_px
+            exit_qty = ask_qty if ask_px is not None else bid_qty
+            if exit_px is not None and exit_qty > Decimal("0"):
+                res = await asyncio.to_thread(
+                    self.gateway.place_order,
+                    NormalizedOrderRequest(
+                        market_id=self.market_slug,
+                        action=exit_action,
+                        side="yes",
+                        price_dollars=exit_px,
+                        quantity=exit_qty,
+                        order_type="limit",
+                        time_in_force="ioc",
+                        post_only=False,
+                        reduce_only=True,
+                    ),
+                )
+                if res.status == "unknown":
+                    self._ambiguous_order_latch = True
+            return mode
+
+        if self.cfg.dry_run:
+            logger.info(
+                "[DRY-RUN] %s (%s) | inv=%s | bid=%s (%s) | ask=%s (%s)",
+                self.market_slug, mode, self.net_position, bid_px, bid_qty, ask_px, ask_qty,
+            )
+            self._write_heartbeat()
+            self._publish_metrics()
+            return mode
+
+        await self._sync_side("buy", bid_px, bid_qty)
+        await self._sync_side("sell", ask_px, ask_qty)
+        self._write_heartbeat()
+        self._publish_metrics()
+        return mode
+
+    async def _sync_side(self, action: str, target_px: Optional[Decimal], target_qty: Decimal) -> None:
+        is_bid = action == "buy"
+        cur_id = self.active_bid_id if is_bid else self.active_ask_id
+        cur_px = self.active_bid_price if is_bid else self.active_ask_price
+        cur_qty = self.active_bid_qty if is_bid else self.active_ask_qty
+
+        if target_px is None or target_qty <= Decimal("0"):
+            if cur_id is not None:
+                try:
+                    cancelled = await asyncio.to_thread(self.gateway.cancel_order, cur_id, self.market_slug)
+                except Exception as exc:
+                    logger.error("Cancel failed for %s (%s): %s; engaging ambiguous-order latch.", cur_id, self.market_slug, exc)
+                    self._ambiguous_order_latch = True
+                    return
+                if not cancelled:
+                    logger.warning("Cancel unconfirmed for %s (%s); engaging ambiguous-order latch.", cur_id, self.market_slug)
+                    self._ambiguous_order_latch = True
+                    return
+                if is_bid:
+                    self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+                else:
+                    self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+            return
+
+        if (
+            cur_id is not None
+            and cur_px is not None
+            and cur_qty == target_qty
+            and abs(cur_px - target_px) < self.cfg.replace_tolerance_dollars
+        ):
+            return
+
+        if cur_id is not None:
+            try:
+                cancelled = await asyncio.to_thread(self.gateway.cancel_order, cur_id, self.market_slug)
+            except Exception as exc:
+                logger.error("Replace-cancel failed for %s (%s): %s; engaging ambiguous-order latch.", cur_id, self.market_slug, exc)
+                self._ambiguous_order_latch = True
+                return
+            if not cancelled:
+                logger.warning("Replace-cancel unconfirmed for %s (%s); engaging ambiguous-order latch.", cur_id, self.market_slug)
+                self._ambiguous_order_latch = True
+                return
+            if is_bid:
+                self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+            else:
+                self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+
+        try:
+            res = await asyncio.to_thread(
+                self.gateway.place_order,
+                NormalizedOrderRequest(
+                    market_id=self.market_slug,
+                    action=action,
+                    side="yes",
+                    price_dollars=target_px,
+                    quantity=target_qty,
+                    order_type="limit",
+                    time_in_force="gtc",
+                    post_only=True,
+                ),
+            )
+        except Exception as exc:
+            logger.error("Place order raised on %s (%s): %s; engaging ambiguous-order latch.", self.market_slug, action, exc)
+            self._ambiguous_order_latch = True
+            return
+
+        if res.status == "unknown":
+            self._ambiguous_order_latch = True
+            return
+        if res.status in ("resting", "partial") and res.order_id:
+            if is_bid:
+                self.active_bid_id = res.order_id
+                self.active_bid_price = target_px
+                self.active_bid_qty = res.remaining_quantity
+            else:
+                self.active_ask_id = res.order_id
+                self.active_ask_price = target_px
+                self.active_ask_qty = res.remaining_quantity
+
+    async def _reconcile_ambiguous_orders(self) -> bool:
+        try:
+            open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+            if open_orders:
+                await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
+                remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                if remaining:
+                    logger.error(
+                        "Ambiguous order reconciliation incomplete for %s: %d orders still open.",
+                        self.market_slug,
+                        len(remaining),
+                    )
+                    return False
+            positions = await asyncio.to_thread(self.gateway.get_positions)
+            matched_pos = Decimal("0")
+            for pos in positions:
+                if pos.market_id == self.market_slug:
+                    matched_pos = pos.net_quantity
+                    break
+            self.net_position = matched_pos
+            self.pnl_tracker.reconcile_inventory(self.market_slug, float(matched_pos))
+            self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+            self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+            self._ambiguous_order_latch = False
+            self._publish_metrics()
+            return True
+        except Exception as exc:
+            logger.error("Ambiguous order reconciliation failed for %s: %s", self.market_slug, exc)
+            return False
+
+    def _publish_metrics(self) -> None:
+        try:
+            BOT_INVENTORY_NET_POSITION.labels(ticker=self.market_slug).set(float(self.net_position))
+            KALSHI_REALIZED_PNL_CENTS.labels(ticker=self.market_slug).set(
+                self.pnl_tracker.get_realized_pnl(self.market_slug)
+            )
+            KALSHI_UNREALIZED_PNL_CENTS.labels(ticker=self.market_slug).set(
+                self.pnl_tracker.get_unrealized_pnl(self.market_slug)
+            )
+            KALSHI_PORTFOLIO_VALUE_CENTS.set(float(self.total_equity_dollars * Decimal("100")))
+            if self.orderbook and self.orderbook.best_bid is not None and self.orderbook.best_ask is not None:
+                mid_c = float((self.orderbook.best_bid + self.orderbook.best_ask) * Decimal("50"))
+                KALSHI_MID_PRICE_CENTS.labels(ticker=self.market_slug).set(mid_c)
+        except Exception:
+            pass
+
+    def _write_heartbeat(self) -> None:
+        if not self.heartbeat_path:
+            return
+        try:
+            with open(self.heartbeat_path, "w", encoding="utf-8") as fh:
+                fh.write(str(time.time()))
+        except OSError:
+            pass
+
+    async def start(self) -> None:
+        """Runs startup hydration, WS feeds, and the periodic quoting loop until stopped."""
+        if not await self.hydrate_state():
+            raise RuntimeError(f"Fail-closed: Polymarket US hydration failed for {self.market_slug}.")
+
+        self._running = True
+        self._stop_event.clear()
+
+        self.public_ws.add_message_handler(self.handle_public_ws_message)
+        self.public_ws.register_subscription("MARKET_DATA", [self.market_slug])
+        ws_tasks = [asyncio.create_task(self.public_ws.run())]
+
+        if self.private_ws is not None:
+            self.private_ws.add_message_handler(self.handle_private_ws_message)
+            self.private_ws.register_subscription("ORDER")
+            self.private_ws.register_subscription("POSITION")
+            self.private_ws.register_subscription("ACCOUNT_BALANCE")
+            ws_tasks.append(asyncio.create_task(self.private_ws.run()))
+
+        try:
+            while self._running and not self._stop_event.is_set():
+                mode = await self.execute_quote_cycle()
+                if mode in ("session_stop", "expiring"):
+                    break
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.cfg.quote_interval_seconds)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            await self.stop()
+            for task in ws_tasks:
+                task.cancel()
+            await asyncio.gather(*ws_tasks, return_exceptions=True)
+
+    async def stop(self) -> bool:
+        """Gracefully stops WS feeds and confirms all open orders are cancelled."""
+        self._running = False
+        self._stop_event.set()
+        await self.public_ws.stop()
+        if self.private_ws is not None:
+            await self.private_ws.stop()
+        if self.cfg.dry_run:
+            return True
+        return await self.kill_switch.trigger(reason="shutdown")

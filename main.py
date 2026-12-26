@@ -169,7 +169,220 @@ async def _rebalance_shards_on_startup(om, ticker_shards: dict) -> None:
         print("Warning: Startup shard transfer accepted, continuing after settlement poll window.")
 
 
+async def run_polymarket_us_orchestrator() -> None:
+    """
+    Standalone execution orchestrator for the separate `polymarket-bot` container
+    (`EXCHANGE=polymarket_us`). Starts the Prometheus metrics endpoint on port 8000,
+    stays cleanly in standby when POLYMARKET_BOT_ENABLED=false, and otherwise runs
+    Avellaneda-Stoikov quoting slots against live Polymarket US markets.
+    """
+    from decimal import Decimal
+    from auth.polymarket_us_auth import PolymarketUSAuth
+    from config import (
+        POLYMARKET_BOT_ENABLED,
+        POLYMARKET_DANGER_PRICE_HIGH,
+        POLYMARKET_DANGER_PRICE_LOW,
+        POLYMARKET_DRY_RUN,
+        POLYMARKET_EXPIRATION_BUFFER_MINUTES,
+        POLYMARKET_KEY_ID,
+        POLYMARKET_LEAGUES,
+        POLYMARKET_MAX_CONCURRENT_MARKETS,
+        POLYMARKET_MAX_POSITION_CONTRACTS,
+        POLYMARKET_MAX_QUOTE_POSITION_RATIO,
+        POLYMARKET_MAX_SESSION_LOSS_CENTS,
+        POLYMARKET_MIN_SPREAD_CENTS,
+        POLYMARKET_ORDER_DOLLARS,
+        POLYMARKET_ORDER_SIZE,
+        POLYMARKET_POSITION_STOP_LOSS_CENTS,
+        POLYMARKET_POSITION_TIGHTEN_CENTS,
+        POLYMARKET_RISK_GAMMA,
+        POLYMARKET_SECRET_KEY,
+        POLYMARKET_TARGET_SLUG,
+        POLYMARKET_US_GATEWAY_BASE_URL,
+        POLYMARKET_US_TRADING_BASE_URL,
+    )
+    from execution.polymarket_us_client import PolymarketUSClient
+    from strategy.polymarket_us_market_maker import (
+        PolymarketUSBotConfig,
+        PolymarketUSKillSwitch,
+        PolymarketUSMarketMaker,
+    )
+    from utils.metrics import start_metrics_server
+    from utils.polymarket_us_discovery import (
+        PolymarketUSMarketCandidate,
+        discover_polymarket_us_markets,
+    )
+
+    start_metrics_server(8000)
+
+    shutdown_event = asyncio.Event()
+    shutdown_in_progress = False
+
+    def handle_shutdown(signum, frame=None):
+        nonlocal shutdown_in_progress
+        if shutdown_in_progress:
+            return
+        shutdown_in_progress = True
+        print(f"\n\n>>> Signal {signum} received. Initiating Polymarket US graceful shutdown... <<<")
+        shutdown_event.set()
+
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+
+    if not POLYMARKET_BOT_ENABLED:
+        print(
+            "Polymarket US container is in STANDBY mode (POLYMARKET_BOT_ENABLED=false). "
+            "Metrics endpoint active on :8000; awaiting enablement or shutdown signal."
+        )
+        await shutdown_event.wait()
+        return
+
+    if not POLYMARKET_KEY_ID or not POLYMARKET_SECRET_KEY:
+        raise ValueError(
+            "POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY must be set when POLYMARKET_BOT_ENABLED=true."
+        )
+
+    auth = PolymarketUSAuth(key_id=POLYMARKET_KEY_ID, secret_key_b64=POLYMARKET_SECRET_KEY)
+    client = PolymarketUSClient(
+        auth=auth,
+        trading_base_url=POLYMARKET_US_TRADING_BASE_URL,
+        gateway_base_url=POLYMARKET_US_GATEWAY_BASE_URL,
+    )
+    global_killer = PolymarketUSKillSwitch(client, market_slug=None)
+
+    mode_label = "DRY-RUN" if POLYMARKET_DRY_RUN else "LIVE"
+    print(
+        f"Starting Polymarket US Market Maker ({mode_label}) | leagues={POLYMARKET_LEAGUES} "
+        f"| max_markets={POLYMARKET_MAX_CONCURRENT_MARKETS} | min_spread={POLYMARKET_MIN_SPREAD_CENTS}c"
+    )
+
+    retry_interval = 30
+    while not shutdown_event.is_set():
+        candidates: list[PolymarketUSMarketCandidate] = []
+        if POLYMARKET_TARGET_SLUG:
+            pinned_tick = Decimal("0.01")
+            pinned_end = None
+            try:
+                from utils.polymarket_us_discovery import _parse_iso_datetime
+                from execution.polymarket_us_client import _to_decimal
+
+                meta = await asyncio.to_thread(client.get_market_by_slug, POLYMARKET_TARGET_SLUG)
+                market_meta = meta.get("market", meta) if isinstance(meta, dict) else {}
+                if isinstance(market_meta, dict):
+                    raw_tick = _to_decimal(market_meta.get("orderPriceMinTickSize") or market_meta.get("tickSize"))
+                    if raw_tick is not None and Decimal("0") < raw_tick < Decimal("1"):
+                        pinned_tick = raw_tick
+                    pinned_end = _parse_iso_datetime(
+                        market_meta.get("endDate") or market_meta.get("end_date")
+                    )
+            except Exception as meta_exc:
+                print(f"Warning: metadata lookup for pinned slug {POLYMARKET_TARGET_SLUG} failed ({meta_exc}); using tick_size=0.01.")
+
+            candidates = [
+                PolymarketUSMarketCandidate(
+                    slug=POLYMARKET_TARGET_SLUG,
+                    title=POLYMARKET_TARGET_SLUG,
+                    league="custom",
+                    end_time=pinned_end,
+                    tick_size=pinned_tick,
+                )
+            ]
+        else:
+            try:
+                candidates = await asyncio.to_thread(
+                    discover_polymarket_us_markets,
+                    client,
+                    leagues=POLYMARKET_LEAGUES,
+                    limit=POLYMARKET_MAX_CONCURRENT_MARKETS,
+                    moneyline_only=True,
+                )
+            except Exception as exc:
+                print(f"Polymarket US discovery error: {exc}; retrying in {retry_interval}s...")
+
+        if not candidates:
+            print(f"No eligible Polymarket US sports moneyline markets found. Retrying in {retry_interval}s...")
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=retry_interval)
+            except asyncio.TimeoutError:
+                pass
+            continue
+
+        bots: list[PolymarketUSMarketMaker] = []
+        for cand in candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]:
+            cfg = PolymarketUSBotConfig(
+                market_slug=cand.slug,
+                tick_size=cand.tick_size,
+                gamma=POLYMARKET_RISK_GAMMA,
+                min_spread_cents=POLYMARKET_MIN_SPREAD_CENTS,
+                order_size=Decimal(str(POLYMARKET_ORDER_SIZE)),
+                order_dollars=Decimal(str(POLYMARKET_ORDER_DOLLARS)),
+                max_position_contracts=Decimal(str(POLYMARKET_MAX_POSITION_CONTRACTS)),
+                max_quote_position_ratio=POLYMARKET_MAX_QUOTE_POSITION_RATIO,
+                danger_price_low_cents=POLYMARKET_DANGER_PRICE_LOW,
+                danger_price_high_cents=POLYMARKET_DANGER_PRICE_HIGH,
+                position_tighten_cents=POLYMARKET_POSITION_TIGHTEN_CENTS,
+                position_stop_loss_cents=POLYMARKET_POSITION_STOP_LOSS_CENTS,
+                max_session_loss_cents=POLYMARKET_MAX_SESSION_LOSS_CENTS,
+                expiration_buffer_minutes=POLYMARKET_EXPIRATION_BUFFER_MINUTES,
+                dry_run=POLYMARKET_DRY_RUN,
+                end_time=cand.end_time,
+            )
+            bots.append(PolymarketUSMarketMaker(client, cfg, heartbeat_path="/tmp/bot_heartbeat"))
+
+        print(f"Launching {len(bots)} Polymarket US slot(s): {[b.market_slug for b in bots]}")
+        tasks = [asyncio.create_task(b.start()) for b in bots]
+        stop_waiter = asyncio.create_task(shutdown_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                [*tasks, stop_waiter],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_waiter in done:
+                for b in bots:
+                    b.request_stop()
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                break
+
+            # A slot finished (expiry, session stop, or crash); cleanly stop all slots and re-evaluate
+            slot_exc = None
+            for t in done:
+                if t is stop_waiter:
+                    continue
+                exc = t.exception()
+                if exc is not None:
+                    slot_exc = exc
+            for b in bots:
+                b.request_stop()
+            for t in pending:
+                if t is not stop_waiter:
+                    t.cancel()
+            await asyncio.gather(*[t for t in pending if t is not stop_waiter], return_exceptions=True)
+            if slot_exc is not None:
+                print(f"Polymarket US slot exited with error: {slot_exc}")
+                if not POLYMARKET_DRY_RUN:
+                    await global_killer.trigger(reason="slot_crash")
+                raise slot_exc
+            if any(b._session_stop_triggered for b in bots):
+                print("Polymarket US session stop-loss triggered; halting container without respawning.")
+                break
+        finally:
+            stop_waiter.cancel()
+            for b in bots:
+                b.request_stop()
+                await b.stop()
+
+        if POLYMARKET_TARGET_SLUG:
+            break
+
+
 async def main():
+    from config import EXCHANGE
+    if EXCHANGE == "polymarket_us":
+        await run_polymarket_us_orchestrator()
+        return
+
     from config import (
         ENVIRONMENT,
         TARGET_TICKER,

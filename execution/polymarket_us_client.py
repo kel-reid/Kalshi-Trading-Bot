@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import logging
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -153,24 +154,54 @@ class PolymarketUSClient:
         params: Optional[Dict[str, Any]] = None,
         json_body: Optional[Dict[str, Any]] = None,
         use_gateway: bool = False,
+        max_get_retries: int = 3,
     ) -> requests.Response:
+        method_upper = method.upper()
         base_url = self.gateway_base_url if use_gateway else self.trading_base_url
         url = f"{base_url}{path}"
-        headers: Dict[str, str] = {"Accept": "application/json"}
-        if json_body is not None:
-            headers["Content-Type"] = "application/json"
-        if authenticated:
-            auth_headers = self._require_auth().build_headers(method=method, path=path)
-            headers.update(auth_headers)
+        attempts = (1 + max(0, int(max_get_retries))) if method_upper == "GET" else 1
 
-        return self.session.request(
-            method=method.upper(),
-            url=url,
-            headers=headers,
-            params=params,
-            json=json_body,
-            timeout=self.timeout_seconds,
-        )
+        resp: Optional[requests.Response] = None
+        for attempt in range(attempts):
+            headers: Dict[str, str] = {"Accept": "application/json"}
+            if json_body is not None:
+                headers["Content-Type"] = "application/json"
+            if authenticated:
+                auth_headers = self._require_auth().build_headers(method=method_upper, path=path)
+                headers.update(auth_headers)
+
+            resp = self.session.request(
+                method=method_upper,
+                url=url,
+                headers=headers,
+                params=params,
+                json=json_body,
+                timeout=self.timeout_seconds,
+            )
+            if resp.status_code != 429 or attempt + 1 >= attempts:
+                return resp
+
+            retry_after_raw = resp.headers.get("Retry-After") if hasattr(resp, "headers") and resp.headers else None
+            delay = 0.5 * (2 ** attempt)
+            if retry_after_raw is not None:
+                try:
+                    parsed = float(str(retry_after_raw).strip())
+                    if parsed > 0:
+                        delay = parsed
+                except (ValueError, TypeError):
+                    pass
+            delay = max(0.25, min(5.0, delay))
+            logger.warning(
+                "Polymarket US GET %s rate-limited (429); retrying in %.2fs (attempt %d/%d).",
+                path,
+                delay,
+                attempt + 1,
+                attempts - 1,
+            )
+            time.sleep(delay)
+
+        assert resp is not None
+        return resp
 
     # ------------------------------------------------------------------
     # Public Market Data (gateway.polymarket.us)

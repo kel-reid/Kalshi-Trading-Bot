@@ -373,3 +373,97 @@ class TestSmokeTestCLI:
         empty_ob = real_client.get_orderbook("nba-lal-bos")
         assert empty_ob.bids == []
         assert empty_ob.asks == []
+
+
+class TestLiveEmpiricalDiscoveryQuirks:
+    def test_prefers_earlier_event_end_date_filters_moneyline_and_reads_tick_size(self):
+        now = datetime.datetime(2026, 12, 26, 18, 0, 0, tzinfo=datetime.timezone.utc)
+        events = [
+            {
+                "slug": "nba-por-was-2026-12-26",
+                "title": "Blazers vs Wizards",
+                "tags": [{"slug": "nba"}],
+                "endDate": "2026-12-27T04:59:00Z",  # 11h away (game end)
+                "markets": [
+                    {
+                        "slug": "aec-nba-por-was-2026-12-26-v2",
+                        "question": "Blazers vs Wizards",
+                        "status": "MARKET_STATUS_OPEN",
+                        "sportsMarketType": "basketball_team_full_game_winner",
+                        "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_MONEYLINE",
+                        "orderPriceMinTickSize": 0.001,
+                        "gameStartTime": "2026-12-26T23:00:00Z",
+                        "endDate": "2027-01-09T18:00:00Z",  # +14d settlement buffer
+                        "volume": "50000",
+                        "liquidity": "25000",
+                    },
+                    {
+                        "slug": "aec-nba-por-was-spread-2026-12-26",
+                        "question": "Blazers -4.5",
+                        "status": "MARKET_STATUS_OPEN",
+                        "sportsMarketType": "spread",
+                        "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_SPREAD",
+                        "orderPriceMinTickSize": 0.01,
+                        "endDate": "2027-01-09T18:00:00Z",
+                        "volume": "40000",
+                        "liquidity": "20000",
+                    },
+                ],
+            }
+        ]
+
+        # moneyline_only=True selects ONLY the moneyline market and uses earlier event.endDate
+        ml = extract_markets_from_events(events, leagues=("nba",), moneyline_only=True, now=now)
+        assert [c.slug for c in ml] == ["aec-nba-por-was-2026-12-26-v2"]
+        assert ml[0].tick_size == Decimal("0.001")
+        assert ml[0].end_time == datetime.datetime(2026, 12, 27, 4, 59, 0, tzinfo=datetime.timezone.utc)
+        assert ml[0].game_start_time == datetime.datetime(2026, 12, 26, 23, 0, 0, tzinfo=datetime.timezone.utc)
+
+        # moneyline_only=False returns both markets (still preferring earlier event.endDate)
+        all_mkts = extract_markets_from_events(events, leagues=("nba",), moneyline_only=False, now=now)
+        assert len(all_mkts) == 2
+        assert all_mkts[1].tick_size == Decimal("0.01")
+
+    def test_polymarket_standby_mode_does_not_require_keys(self, monkeypatch):
+        import config
+
+        monkeypatch.setenv("EXCHANGE", "polymarket_us")
+        monkeypatch.setenv("POLYMARKET_BOT_ENABLED", "false")
+        monkeypatch.delenv("POLYMARKET_KEY_ID", raising=False)
+        monkeypatch.delenv("POLYMARKET_SECRET_KEY", raising=False)
+        try:
+            reloaded = importlib.reload(config)
+            assert reloaded.EXCHANGE == "polymarket_us"
+            assert reloaded.POLYMARKET_BOT_ENABLED is False
+            assert reloaded.POLYMARKET_DRY_RUN is True
+            assert reloaded.POLYMARKET_MIN_SPREAD_CENTS == 3.0
+        finally:
+            monkeypatch.setenv("EXCHANGE", "kalshi")
+            monkeypatch.setenv("KALSHI_API_KEY", "test-key")
+            monkeypatch.delenv("POLYMARKET_BOT_ENABLED", raising=False)
+            importlib.reload(config)
+
+    def test_client_get_retries_on_429_but_post_never_retries(self):
+        from execution.polymarket_us_client import PolymarketUSClient
+
+        mock_session = MagicMock()
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "0.25"})
+        resp_ok = MagicMock(status_code=200, headers={}, content=b'{"events": []}')
+        resp_ok.json.return_value = {"events": []}
+        mock_session.request.side_effect = [resp_429, resp_ok]
+
+        client = PolymarketUSClient(session=mock_session)
+        with patch("execution.polymarket_us_client.time.sleep") as mock_sleep:
+            events = client.list_events()
+        assert events == []
+        assert mock_session.request.call_count == 2
+        mock_sleep.assert_called_once_with(0.25)
+
+        # POST requests MUST NOT retry on 429 (idempotency / duplicate-order safety)
+        mock_session.request.reset_mock()
+        mock_session.request.side_effect = [resp_429]
+        with patch("execution.polymarket_us_client.time.sleep") as mock_sleep2:
+            post_resp = client._request("POST", "/v1/orders", authenticated=False, json_body={})
+        assert post_resp.status_code == 429
+        assert mock_session.request.call_count == 1
+        mock_sleep2.assert_not_called()

@@ -38,6 +38,16 @@ _ACTIVE_STATUSES = {
 }
 
 
+_MONEYLINE_MARKET_TYPES = {
+    "moneyline",
+    "sports_market_type_moneyline",
+    "basketball_team_full_game_winner",
+    "football_team_full_game_winner",
+    "hockey_team_full_game_winner",
+    "baseball_team_full_game_winner",
+}
+
+
 @dataclass
 class PolymarketUSMarketCandidate:
     """Normalized Polymarket US market candidate returned by discovery."""
@@ -46,6 +56,8 @@ class PolymarketUSMarketCandidate:
     title: str
     league: str
     end_time: Optional[datetime.datetime] = None
+    game_start_time: Optional[datetime.datetime] = None
+    tick_size: Decimal = Decimal("0.01")
     volume_dollars: Decimal = Decimal("0")
     liquidity_dollars: Decimal = Decimal("0")
     best_bid: Optional[Decimal] = None
@@ -143,10 +155,14 @@ def extract_markets_from_events(
     leagues: Optional[Sequence[str]] = ("nba", "nfl"),
     min_minutes_to_expiry: int = 25,
     max_hours_to_expiry: Optional[float] = 72.0,
+    moneyline_only: bool = False,
     now: Optional[datetime.datetime] = None,
 ) -> List[PolymarketUSMarketCandidate]:
     """
     Extracts and filters active sports market candidates from Polymarket US event payloads.
+    Uses the earlier of event.endDate and market.endDate when both exist, because Polymarket US
+    market.endDate often carries a ~14-day post-game settlement buffer while event.endDate
+    tracks the actual game window.
     """
     ref_now = now or datetime.datetime.now(datetime.timezone.utc)
     if ref_now.tzinfo is None:
@@ -166,6 +182,7 @@ def extract_markets_from_events(
         event_end = _parse_iso_datetime(
             event.get("endDate") or event.get("endTime") or event.get("closeTime") or event.get("end_date")
         )
+        event_start = _parse_iso_datetime(event.get("startTime") or event.get("startDate"))
 
         nested = event.get("markets")
         raw_markets = nested if isinstance(nested, list) and nested else [event]
@@ -180,6 +197,14 @@ def extract_markets_from_events(
             if not slug or slug in seen_slugs:
                 continue
 
+            if moneyline_only:
+                mtype_v2 = str(mkt.get("sportsMarketTypeV2") or "").strip().lower()
+                mtype_v1 = str(mkt.get("sportsMarketType") or "").strip().lower()
+                if (mtype_v2 or mtype_v1) and (
+                    mtype_v2 not in _MONEYLINE_MARKET_TYPES and mtype_v1 not in _MONEYLINE_MARKET_TYPES
+                ):
+                    continue
+
             title = str(mkt.get("question") or mkt.get("title") or event_title or slug).strip()
             league = classify_sports_league(
                 slug=slug,
@@ -192,9 +217,13 @@ def extract_markets_from_events(
             if allowed_leagues is not None and league not in allowed_leagues:
                 continue
 
-            end_time = _parse_iso_datetime(
+            mkt_end = _parse_iso_datetime(
                 mkt.get("endDate") or mkt.get("endTime") or mkt.get("closeTime") or mkt.get("end_date")
-            ) or event_end
+            )
+            if event_end is not None and mkt_end is not None:
+                end_time = min(event_end, mkt_end)
+            else:
+                end_time = event_end or mkt_end
 
             if end_time is None:
                 if min_minutes_to_expiry > 0 or max_hours_to_expiry is not None:
@@ -206,6 +235,11 @@ def extract_markets_from_events(
                 if max_hours_to_expiry is not None and mins_left > float(max_hours_to_expiry) * 60.0:
                     continue
 
+            game_start = _parse_iso_datetime(mkt.get("gameStartTime")) or event_start
+            tick_size = _parse_decimal(mkt.get("orderPriceMinTickSize"), default=Decimal("0.01"))
+            if tick_size <= Decimal("0") or tick_size >= Decimal("1"):
+                tick_size = Decimal("0.01")
+
             vol = _parse_decimal(mkt.get("volume") or mkt.get("volume24hr") or event.get("volume"))
             liq = _parse_decimal(mkt.get("liquidity") or event.get("liquidity"))
 
@@ -216,6 +250,8 @@ def extract_markets_from_events(
                     title=title,
                     league=league,
                     end_time=end_time,
+                    game_start_time=game_start,
+                    tick_size=tick_size,
                     volume_dollars=vol,
                     liquidity_dollars=liq,
                     active=True,
@@ -279,10 +315,11 @@ def discover_polymarket_us_markets(
     limit: int = 5,
     min_minutes_to_expiry: int = 25,
     max_hours_to_expiry: Optional[float] = 72.0,
+    moneyline_only: bool = False,
     enrich_bbo: bool = True,
     max_bbo_probes: int = 20,
     page_size: int = 100,
-    max_event_pages: int = 10,
+    max_event_pages: int = 25,
     now: Optional[datetime.datetime] = None,
 ) -> List[PolymarketUSMarketCandidate]:
     """
@@ -312,23 +349,30 @@ def discover_polymarket_us_markets(
         leagues=leagues,
         min_minutes_to_expiry=min_minutes_to_expiry,
         max_hours_to_expiry=max_hours_to_expiry,
+        moneyline_only=moneyline_only,
         now=now,
     )
 
     # Pre-rank by liquidity/volume/imminence before probing BBO so we bound HTTP calls
+    probe_limit = min(max(limit, max_bbo_probes), max(limit * 2, 8))
     pre_ranked = rank_polymarket_us_markets(
         candidates,
-        max_results=max(limit, max_bbo_probes),
+        max_results=probe_limit,
         require_bbo=False,
         now=now,
     )
 
     if enrich_bbo:
+        healthy_found = 0
         for cand in pre_ranked:
             try:
                 bid, ask = client.get_bbo(cand.slug)
                 cand.best_bid = bid
                 cand.best_ask = ask
+                if bid is not None and ask is not None and Decimal("0.25") <= (bid + ask) / Decimal("2") <= Decimal("0.75") and (ask - bid) <= Decimal("0.15"):
+                    healthy_found += 1
+                    if healthy_found >= max(limit, 1):
+                        break
             except Exception as exc:
                 logger.debug("BBO lookup skipped for %s: %s", cand.slug, exc)
 
