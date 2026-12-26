@@ -70,6 +70,7 @@ class PolymarketUSBotConfig:
     quote_interval_seconds: float = 1.0
     reconcile_interval_seconds: float = 30.0
     max_book_age_seconds: float = 15.0
+    drain_timeout_seconds: float = 10.0
     replace_tolerance_dollars: Decimal = Decimal("0.005")
     dry_run: bool = True
     end_time: Optional[datetime.datetime] = None
@@ -188,7 +189,8 @@ class PolymarketUSMarketMaker:
         self.total_equity_dollars: Decimal = Decimal("0")
         self.net_position: Decimal = Decimal("0")
         self.orderbook: Optional[NormalizedOrderbook] = None
-        self._last_book_update_mono: Optional[float] = None
+        self._last_bid_update_mono: Optional[float] = None
+        self._last_ask_update_mono: Optional[float] = None
 
         self.active_bid_id: Optional[str] = None
         self.active_bid_price: Optional[Decimal] = None
@@ -290,8 +292,12 @@ class PolymarketUSMarketMaker:
 
         try:
             self.orderbook = await asyncio.to_thread(self.gateway.get_orderbook, self.market_slug)
-            if self.orderbook is not None and self.orderbook.best_bid is not None and self.orderbook.best_ask is not None:
-                self._last_book_update_mono = time.monotonic()
+            now_mono = time.monotonic()
+            if self.orderbook is not None:
+                if self.orderbook.best_bid is not None:
+                    self._last_bid_update_mono = now_mono
+                if self.orderbook.best_ask is not None:
+                    self._last_ask_update_mono = now_mono
             self._record_mid_from_book(self.orderbook)
         except Exception as exc:
             logger.warning("Initial orderbook fetch failed for %s (will await WS): %s", self.market_slug, exc)
@@ -317,8 +323,17 @@ class PolymarketUSMarketMaker:
         bids_raw = data.get("bids")
         asks_raw = data.get("offers") if "offers" in data else data.get("asks")
         if isinstance(bids_raw, list) or isinstance(asks_raw, list):
-            bids = self._parse_ws_levels(bids_raw) if isinstance(bids_raw, list) else (self.orderbook.bids if self.orderbook else [])
-            asks = self._parse_ws_levels(asks_raw) if isinstance(asks_raw, list) else (self.orderbook.asks if self.orderbook else [])
+            now_mono = time.monotonic()
+            if isinstance(bids_raw, list):
+                bids = self._parse_ws_levels(bids_raw)
+                self._last_bid_update_mono = now_mono if bids else None
+            else:
+                bids = self.orderbook.bids if self.orderbook else []
+            if isinstance(asks_raw, list):
+                asks = self._parse_ws_levels(asks_raw)
+                self._last_ask_update_mono = now_mono if asks else None
+            else:
+                asks = self.orderbook.asks if self.orderbook else []
             self.orderbook = NormalizedOrderbook(
                 venue=self.gateway.venue,
                 market_id=self.market_slug,
@@ -326,8 +341,6 @@ class PolymarketUSMarketMaker:
                 asks=asks,
                 timestamp_ms=int(time.time() * 1000),
             )
-            if self.orderbook.best_bid is not None and self.orderbook.best_ask is not None:
-                self._last_book_update_mono = time.monotonic()
             self._record_mid_from_book(self.orderbook)
             return
 
@@ -335,8 +348,27 @@ class PolymarketUSMarketMaker:
         best_bid = _first_valid_decimal(data, ("bestBid", "best_bid"))
         best_ask = _first_valid_decimal(data, ("bestAsk", "bestOffer", "best_ask"))
         if best_bid is not None or best_ask is not None:
-            bids = [NormalizedBookLevel(best_bid, Decimal("1"))] if (best_bid is not None and Decimal("0") < best_bid < Decimal("1")) else []
-            asks = [NormalizedBookLevel(best_ask, Decimal("1"))] if (best_ask is not None and Decimal("0") < best_ask < Decimal("1")) else []
+            now_mono = time.monotonic()
+            if best_bid is not None:
+                if Decimal("0") < best_bid < Decimal("1"):
+                    bids = [NormalizedBookLevel(best_bid, Decimal("1"))]
+                    self._last_bid_update_mono = now_mono
+                else:
+                    bids = []
+                    self._last_bid_update_mono = None
+            else:
+                bids = self.orderbook.bids if self.orderbook else []
+
+            if best_ask is not None:
+                if Decimal("0") < best_ask < Decimal("1"):
+                    asks = [NormalizedBookLevel(best_ask, Decimal("1"))]
+                    self._last_ask_update_mono = now_mono
+                else:
+                    asks = []
+                    self._last_ask_update_mono = None
+            else:
+                asks = self.orderbook.asks if self.orderbook else []
+
             self.orderbook = NormalizedOrderbook(
                 venue=self.gateway.venue,
                 market_id=self.market_slug,
@@ -344,8 +376,6 @@ class PolymarketUSMarketMaker:
                 asks=asks,
                 timestamp_ms=int(time.time() * 1000),
             )
-            if self.orderbook.best_bid is not None and self.orderbook.best_ask is not None:
-                self._last_book_update_mono = time.monotonic()
             self._record_mid_from_book(self.orderbook)
 
     @staticmethod
@@ -618,11 +648,18 @@ class PolymarketUSMarketMaker:
         )
 
     def is_book_stale(self, now_mono: Optional[float] = None) -> bool:
-        """Returns True if the local orderbook has never been populated or exceeded max_book_age_seconds."""
-        if self._last_book_update_mono is None:
+        """
+        Returns True if EITHER side of the orderbook has never been populated or has
+        exceeded max_book_age_seconds (preventing a one-sided update from reviving a stale opposite side).
+        """
+        if self._last_bid_update_mono is None or self._last_ask_update_mono is None:
             return True
         ref_mono = time.monotonic() if now_mono is None else now_mono
-        return (ref_mono - self._last_book_update_mono) > float(self.cfg.max_book_age_seconds)
+        max_age = float(self.cfg.max_book_age_seconds)
+        return (
+            (ref_mono - self._last_bid_update_mono) > max_age
+            or (ref_mono - self._last_ask_update_mono) > max_age
+        )
 
     def compute_target_quotes(
         self,
@@ -743,15 +780,66 @@ class PolymarketUSMarketMaker:
             else:
                 task.add_done_callback(lambda t: self._inflight_submissions.discard(t))
 
-    async def drain_inflight_submissions(self, timeout_seconds: float = 10.0) -> bool:
-        """Waits for any in-flight order submission threads to finish before sweeping cancels."""
+    async def drain_inflight_submissions(self, timeout_seconds: Optional[float] = None) -> bool:
+        """
+        Waits for all in-flight order submission threads to finish.
+        When `timeout_seconds` is None, waits until every in-flight submission completes.
+        """
         pending = [t for t in list(self._inflight_submissions) if not t.done()]
         if not pending:
+            return True
+        if timeout_seconds is None:
+            await asyncio.gather(*pending, return_exceptions=True)
+            for t in pending:
+                self._inflight_submissions.discard(t)
             return True
         done, still_pending = await asyncio.wait(pending, timeout=timeout_seconds)
         for t in done:
             self._inflight_submissions.discard(t)
         return len(still_pending) == 0
+
+    async def _drain_and_sweep(self, reason: str) -> bool:
+        """
+        Drains all in-flight submissions and runs the final KillSwitch sweep AFTER every
+        submission has completed. If the initial drain timeout elapses while a submission
+        is still running, performs an immediate interim sweep for already-resting orders,
+        waits for all remaining stragglers to complete, and then executes the final sweep.
+        """
+        drained_in_time = await self.drain_inflight_submissions(timeout_seconds=self.cfg.drain_timeout_seconds)
+        if not drained_in_time:
+            logger.warning(
+                "In-flight submission drain exceeded %.2fs on %s (%s); performing interim sweep and waiting for stragglers.",
+                self.cfg.drain_timeout_seconds,
+                self.market_slug,
+                reason,
+            )
+            if not self.cfg.dry_run:
+                await self.kill_switch.trigger(reason=f"{reason}_interim")
+            await self.drain_inflight_submissions(timeout_seconds=None)
+
+        if self.cfg.dry_run:
+            return True
+        cleared = await self.kill_switch.trigger(reason=reason)
+        if cleared:
+            self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+            self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+        return cleared
+
+    def _get_private_ws_epoch(self) -> int:
+        if self.private_ws is None:
+            return 0
+        return int(getattr(self.private_ws, "connect_epoch", 1 if self.private_ws.is_connected else 0))
+
+    def _is_private_ws_ready(self, expected_epoch: Optional[int] = None) -> bool:
+        """Verifies private WS is connected, replayed, and synchronized to the current epoch."""
+        if self.private_ws is None or self.cfg.dry_run:
+            return True
+        cur_epoch = self._get_private_ws_epoch()
+        if not self.private_ws.is_connected or cur_epoch <= 0:
+            return False
+        if expected_epoch is not None:
+            return cur_epoch == expected_epoch
+        return cur_epoch == self._last_synced_private_epoch
 
     async def _reconcile_portfolio_state(self) -> bool:
         """
@@ -819,14 +907,17 @@ class PolymarketUSMarketMaker:
 
         # Private-feed gap & reconnect gating (live mode when private_ws is configured)
         if self.private_ws is not None and not self.cfg.dry_run:
-            cur_epoch = getattr(self.private_ws, "connect_epoch", 1 if self.private_ws.is_connected else 0)
+            cur_epoch = self._get_private_ws_epoch()
             if not self.private_ws.is_connected or cur_epoch <= 0:
                 self._last_synced_private_epoch = 0
                 await self._sync_side("buy", None, Decimal("0"))
                 await self._sync_side("sell", None, Decimal("0"))
                 return "private_ws_gap"
             if cur_epoch != self._last_synced_private_epoch:
-                if not await self._reconcile_portfolio_state():
+                reconciled = await self._reconcile_portfolio_state()
+                # Recheck connection & epoch AFTER awaited reconciliation to prevent mid-reconcile drops/reconnects
+                if not reconciled or not self._is_private_ws_ready(expected_epoch=cur_epoch):
+                    self._last_synced_private_epoch = 0
                     await self._sync_side("buy", None, Decimal("0"))
                     await self._sync_side("sell", None, Decimal("0"))
                     return "private_ws_gap"
@@ -843,20 +934,22 @@ class PolymarketUSMarketMaker:
                     await self._sync_side("buy", None, Decimal("0"))
                     await self._sync_side("sell", None, Decimal("0"))
                 return "reconcile_failed"
+            if self.private_ws is not None and not self.cfg.dry_run and not self._is_private_ws_ready():
+                self._last_synced_private_epoch = 0
+                await self._sync_side("buy", None, Decimal("0"))
+                await self._sync_side("sell", None, Decimal("0"))
+                return "private_ws_gap"
 
         bid_px, ask_px, bid_qty, ask_qty, mode = self.compute_target_quotes()
 
         if mode in ("session_stop", "expiring"):
             if not self.cfg.dry_run:
-                drained = await self.drain_inflight_submissions()
-                cleared = await self.kill_switch.trigger(reason=mode)
-                if not drained or not cleared:
+                cleared = await self._drain_and_sweep(reason=mode)
+                if not cleared:
                     self._ambiguous_order_latch = True
                     raise RuntimeError(
                         f"Fail-closed: could not confirm order cancellation on {mode} for {self.market_slug}."
                     )
-                self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
-                self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
             return mode
 
         if mode == "stop_loss":
@@ -866,17 +959,14 @@ class PolymarketUSMarketMaker:
                     self.market_slug, bid_px, bid_qty, ask_px, ask_qty,
                 )
                 return mode
-            drained = await self.drain_inflight_submissions()
-            cleared = await self.kill_switch.trigger(reason="underwater_stop_loss")
-            if not drained or not cleared:
+            cleared = await self._drain_and_sweep(reason="underwater_stop_loss")
+            if not cleared:
                 logger.error(
                     "Stop-loss cancellation verification failed for %s; refusing to submit IOC exit.",
                     self.market_slug,
                 )
                 self._ambiguous_order_latch = True
                 return "ambiguous_hold"
-            self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
-            self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
             exit_action = "sell" if ask_px is not None else "buy"
             exit_px = ask_px if ask_px is not None else bid_px
             exit_qty = ask_qty if ask_px is not None else bid_qty
@@ -964,6 +1054,16 @@ class PolymarketUSMarketMaker:
                 self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
             else:
                 self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+
+        # Final connection/epoch verification immediately prior to order submission
+        if not self._is_private_ws_ready():
+            logger.warning(
+                "Aborting %s submission on %s: private WS disconnected or epoch changed before submit.",
+                action,
+                self.market_slug,
+            )
+            self._last_synced_private_epoch = 0
+            return
 
         try:
             res = await self._submit_order_tracked(
@@ -1094,17 +1194,10 @@ class PolymarketUSMarketMaker:
                 )
 
     async def stop(self) -> bool:
-        """Drains in-flight submissions, stops WS feeds, and confirms all open orders are cancelled."""
+        """Drains all in-flight submissions, stops WS feeds, and confirms all open orders are cancelled."""
         self._running = False
         self._stop_event.set()
-        drained = await self.drain_inflight_submissions()
         await self.public_ws.stop()
         if self.private_ws is not None:
             await self.private_ws.stop()
-        if self.cfg.dry_run:
-            return drained
-        cleared = await self.kill_switch.trigger(reason="shutdown")
-        if cleared:
-            self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
-            self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
-        return drained and cleared
+        return await self._drain_and_sweep(reason="shutdown")

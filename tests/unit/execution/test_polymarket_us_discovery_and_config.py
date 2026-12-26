@@ -535,6 +535,8 @@ class TestLiveEmpiricalDiscoveryQuirks:
             {"unexpected": []},
             {"orders": ["not-a-dict"]},
             {"orders": [{"id": "o1"}]},
+            {"orders": [{"id": {"bad": 1}, "marketSlug": "nba-test", "intent": "ORDER_INTENT_BUY_LONG", "price": "0.5", "quantity": "5"}]},
+            {"orders": [{"id": "o1", "marketSlug": {"bad": 1}, "intent": "ORDER_INTENT_BUY_LONG", "price": "0.5", "quantity": "5"}]},
         ):
             r = MagicMock(status_code=200, content=json.dumps(bad_orders).encode("utf-8"))
             r.json.return_value = bad_orders
@@ -548,6 +550,8 @@ class TestLiveEmpiricalDiscoveryQuirks:
             {"positions": {"nba-test": "corrupt"}},
             {"positions": {"nba-test": {"cashValue": "10"}}},
             {"positions": [{"netPosition": "5"}]},
+            {"positions": [{"marketSlug": {"bad": 1}, "netPosition": "5"}]},
+            {"positions": [{"marketSlug": 12345, "netPosition": "5"}]},
         ):
             r = MagicMock(status_code=200, content=json.dumps(bad_pos).encode("utf-8"))
             r.json.return_value = bad_pos

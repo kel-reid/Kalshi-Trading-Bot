@@ -692,12 +692,35 @@ class TestPR112ReviewHardening:
         # Place live quotes, then age book past max_book_age_seconds -> stale_book cancels quotes
         await bot.execute_quote_cycle()
         assert bot.active_bid_id == "ord-1"
-        bot._last_book_update_mono = bot._last_book_update_mono - 20.0
+        bot._last_bid_update_mono = bot._last_bid_update_mono - 20.0
+        bot._last_ask_update_mono = bot._last_ask_update_mono - 20.0
         mode_stale = await bot.execute_quote_cycle()
         assert mode_stale == "stale_book"
         assert gw.cancel_order.call_count >= 1
         assert bot.active_bid_id is None
         assert bot.active_ask_id is None
+
+        # Follow-up #3: A bid-only WS update after expiry MUST NOT revive a stale ask side
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.495"}, "qty": "25"}],
+            }
+        })
+        assert bot.is_book_stale() is True
+        _, _, _, _, mode_one_sided = bot.compute_target_quotes()
+        assert mode_one_sided == "stale_book"
+
+        # Once the ask side also receives a fresh update, quoting resumes normally
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "offers": [{"px": {"value": "0.515"}, "qty": "25"}],
+            }
+        })
+        assert bot.is_book_stale() is False
+        _, _, _, _, mode_fresh = bot.compute_target_quotes()
+        assert mode_fresh == "normal"
 
     @pytest.mark.asyncio
     async def test_failed_cancellation_blocks_stop_loss_ioc_and_raises_on_session_stop(self):
@@ -871,3 +894,166 @@ class TestPR112ReviewHardening:
         await asyncio.gather(quote_task, return_exceptions=True)
         assert stopped_ok is True
         assert events.index("place_finished") < events.index("cancel_all")
+
+    @pytest.mark.asyncio
+    async def test_stop_final_sweep_runs_after_submission_exceeding_drain_timeout(self):
+        import threading
+
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        events = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _very_slow_place(req):
+            events.append("place_started")
+            entered.set()
+            release.wait(timeout=2.0)
+            events.append("place_finished")
+            return NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=slug,
+                order_id="straggler-ord",
+                client_order_id="cid-straggler",
+                status="resting",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=req.quantity,
+            )
+
+        def _cancel_all(mkt):
+            events.append("cancel_all")
+            return 1
+
+        gw.place_order.side_effect = _very_slow_place
+        gw.cancel_all_orders.side_effect = _cancel_all
+
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                drain_timeout_seconds=0.05,
+                dry_run=False,
+            ),
+        )
+        assert await bot.hydrate_state() is True
+
+        quote_task = asyncio.create_task(bot.execute_quote_cycle())
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        # Hold submission past drain_timeout_seconds (0.05s); interim sweep runs, then straggler finishes,
+        # then FINAL sweep MUST run after place_finished!
+        stop_task = asyncio.create_task(bot.stop())
+        await asyncio.sleep(0.12)
+        assert "cancel_all" in events  # interim sweep ran without leaving resting orders exposed
+        assert not stop_task.done()    # stop() MUST still be waiting for the straggler before final sweep
+        release.set()
+
+        stopped_ok = await asyncio.wait_for(stop_task, timeout=3.0)
+        await asyncio.gather(quote_task, return_exceptions=True)
+        assert stopped_ok is True
+        last_cancel_idx = len(events) - 1 - events[::-1].index("cancel_all")
+        assert events.index("place_finished") < last_cancel_idx
+
+    @pytest.mark.asyncio
+    async def test_ws_publishes_connected_after_replay_and_rechecks_private_ws_before_submit(self):
+        from data.polymarket_us_ws import PolymarketUSWebSocketClient
+
+        # 1. PolymarketUSWebSocketClient must NOT publish is_connected=True before replay & epoch advance
+        observed_during_send = []
+
+        class _ReplayCheckWS:
+            def __init__(self, ws_client):
+                self._ws_client = ws_client
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, data):
+                observed_during_send.append((self._ws_client.is_connected, self._ws_client.connect_epoch))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                # Once iteration begins, replay finished so connected=True and epoch=1
+                assert self._ws_client.is_connected is True
+                assert self._ws_client.connect_epoch == 1
+                raise StopAsyncIteration
+
+        ws_client_holder = {}
+
+        def _connect_fn(url, **kwargs):
+            return _ReplayCheckWS(ws_client_holder["client"])
+
+        ws_client = PolymarketUSWebSocketClient(connect_fn=_connect_fn)
+        ws_client_holder["client"] = ws_client
+        ws_client.register_subscription("SUBSCRIPTION_TYPE_MARKET_DATA", ["slug-1"])
+        await ws_client.connect_once()
+        assert observed_during_send == [(False, 0)]
+        assert ws_client.connect_epoch == 1
+
+        # 2. Mid-reconciliation drop/reconnect AND pre-submit disconnect must abort order submission
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+
+        class _FlakyPrivWS:
+            def __init__(self):
+                self.is_connected = True
+                self.connect_epoch = 1
+
+            async def stop(self):
+                self.is_connected = False
+
+        priv_ws = _FlakyPrivWS()
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False),
+            private_ws=priv_ws,
+        )
+        assert await bot.hydrate_state() is True
+
+        # Drop private WS during awaited reconciliation -> must NOT mark epoch synced or place orders
+        def _pos_while_dropping():
+            priv_ws.is_connected = False
+            return []
+
+        gw.get_positions.side_effect = _pos_while_dropping
+        assert await bot.execute_quote_cycle() == "private_ws_gap"
+        assert bot._last_synced_private_epoch == 0
+        gw.place_order.assert_not_called()
+
+        # Reconnect cleanly, then drop private WS during replace-cancel right before place_order -> must abort submit
+        priv_ws.is_connected = True
+        priv_ws.connect_epoch = 2
+        gw.get_positions.side_effect = None
+        gw.get_positions.return_value = []
+        gw.get_open_orders.return_value = [
+            NormalizedOpenOrder(
+                venue="polymarket_us",
+                market_id=slug,
+                order_id="old-bid",
+                client_order_id="cid-old",
+                action="buy",
+                side="yes",
+                price_dollars=Decimal("0.400"),
+                quantity=Decimal("5"),
+                remaining_quantity=Decimal("5"),
+                status="open",
+            )
+        ]
+        bot.active_bid_id = "old-bid"
+        bot.active_bid_price = Decimal("0.400")
+        bot.active_bid_qty = Decimal("5")
+
+        def _cancel_while_dropping(oid, mkt):
+            priv_ws.is_connected = False
+            return True
+
+        gw.cancel_order.side_effect = _cancel_while_dropping
+        await bot.execute_quote_cycle()
+        gw.cancel_order.assert_called_once_with("old-bid", slug)
+        gw.place_order.assert_not_called()

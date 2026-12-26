@@ -198,11 +198,11 @@ class PolymarketUSWebSocketClient:
                     pass
                 return
             self._ws = ws
-            self._connected = True
-            logger.info("Connected to Polymarket US WS: %s", self.url)
             try:
                 await self._replay_subscriptions(ws)
                 self._connect_epoch += 1
+                self._connected = True
+                logger.info("Connected to Polymarket US WS: %s (epoch=%d)", self.url, self._connect_epoch)
                 async for raw_frame in ws:
                     if self._stop_requested:
                         break

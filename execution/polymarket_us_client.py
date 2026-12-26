@@ -528,15 +528,21 @@ class PolymarketUSClient:
         for idx, item in enumerate(raw_orders):
             if not isinstance(item, dict):
                 raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: expected dict.")
-            oid = str(item.get("id") or item.get("orderId") or "").strip()
-            slug = str(item.get("marketSlug") or item.get("market_slug") or "").strip()
+            raw_oid = item.get("id") if "id" in item else item.get("orderId")
+            raw_slug = item.get("marketSlug") if "marketSlug" in item else item.get("market_slug")
+            if not isinstance(raw_oid, str) or not raw_oid.strip():
+                raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: order id must be a non-empty string.")
+            if not isinstance(raw_slug, str) or not raw_slug.strip():
+                raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: marketSlug must be a non-empty string.")
+            oid = raw_oid.strip()
+            slug = raw_slug.strip()
             intent_raw = item.get("intent")
             price = _to_decimal(item.get("price"))
             qty = _to_decimal(item.get("quantity"))
             rem = _to_decimal(item.get("leavesQuantity") or item.get("remainingQuantity"), default=qty)
-            if not oid or not slug or not intent_raw or price is None or qty is None or rem is None:
+            if not isinstance(intent_raw, str) or not intent_raw.strip() or price is None or qty is None or rem is None:
                 raise ValueError(f"Malformed Polymarket US open-order record at index {idx}: missing required fields.")
-            action, side = parse_intent(str(intent_raw))
+            action, side = parse_intent(intent_raw)
             normalized_price = (Decimal("1") - price) if side == "no" else price
             result.append(
                 NormalizedOpenOrder(
@@ -578,15 +584,21 @@ class PolymarketUSClient:
         items: List[Tuple[str, Dict[str, Any]]] = []
         if isinstance(raw_positions, dict):
             for slug, pos_data in raw_positions.items():
+                if not isinstance(slug, str) or not slug.strip():
+                    raise ValueError(f"Malformed Polymarket US position key {slug!r}: expected non-empty string.")
                 if not isinstance(pos_data, dict):
                     raise ValueError(f"Malformed Polymarket US position record for {slug!r}: expected dict.")
-                items.append((str(slug), pos_data))
+                items.append((slug, pos_data))
         elif isinstance(raw_positions, list):
             for idx, pos_data in enumerate(raw_positions):
                 if not isinstance(pos_data, dict):
                     raise ValueError(f"Malformed Polymarket US position record at index {idx}: expected dict.")
-                slug = str(pos_data.get("marketSlug") or pos_data.get("market_slug") or "")
-                items.append((slug, pos_data))
+                raw_slug = pos_data.get("marketSlug") if "marketSlug" in pos_data else pos_data.get("market_slug")
+                if not isinstance(raw_slug, str) or not raw_slug.strip():
+                    raise ValueError(
+                        f"Malformed Polymarket US position record at index {idx}: marketSlug must be a non-empty string."
+                    )
+                items.append((raw_slug, pos_data))
         else:
             raise ValueError(f"Polymarket US positions payload must be a dict or list, got {type(raw_positions).__name__}.")
 
