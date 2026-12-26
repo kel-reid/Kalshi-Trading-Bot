@@ -28,7 +28,14 @@ _LEAGUE_PATTERNS = {
     "ncaaf": re.compile(r"(?<![a-z0-9])(?:ncaaf|cfb)(?![a-z0-9])", re.IGNORECASE),
 }
 
-_ACTIVE_STATUSES = {"open", "active", "trading"}
+_ACTIVE_STATUSES = {
+    "open",
+    "active",
+    "trading",
+    "market_status_open",
+    "market_status_active",
+    "market_status_trading",
+}
 
 
 @dataclass
@@ -189,7 +196,10 @@ def extract_markets_from_events(
                 mkt.get("endDate") or mkt.get("endTime") or mkt.get("closeTime") or mkt.get("end_date")
             ) or event_end
 
-            if end_time is not None:
+            if end_time is None:
+                if min_minutes_to_expiry > 0 or max_hours_to_expiry is not None:
+                    continue
+            else:
                 mins_left = (end_time - ref_now).total_seconds() / 60.0
                 if mins_left < float(min_minutes_to_expiry):
                     continue
@@ -224,11 +234,12 @@ def rank_polymarket_us_markets(
     min_midpoint: Decimal = Decimal("0.25"),
     max_midpoint: Decimal = Decimal("0.75"),
     max_spread: Decimal = Decimal("0.15"),
+    require_bbo: bool = False,
     now: Optional[datetime.datetime] = None,
 ) -> List[PolymarketUSMarketCandidate]:
     """
-    Filters candidates by BBO health (when BBO is populated) and ranks them prioritizing
-    imminent games first, then highest liquidity and volume.
+    Filters candidates by BBO health (when BBO is populated or require_bbo=True) and ranks
+    them prioritizing imminent games first, then highest liquidity and volume.
     """
     ref_now = now or datetime.datetime.now(datetime.timezone.utc)
     if ref_now.tzinfo is None:
@@ -238,7 +249,10 @@ def rank_polymarket_us_markets(
     for c in candidates:
         mid = c.midpoint
         spread = c.spread_dollars
-        if mid is not None and spread is not None:
+        if mid is None or spread is None:
+            if require_bbo:
+                continue
+        else:
             if spread < Decimal("0") or spread > max_spread:
                 continue
             if mid < min_midpoint or mid > max_midpoint:
@@ -267,13 +281,32 @@ def discover_polymarket_us_markets(
     max_hours_to_expiry: Optional[float] = 72.0,
     enrich_bbo: bool = True,
     max_bbo_probes: int = 20,
+    page_size: int = 100,
+    max_event_pages: int = 10,
     now: Optional[datetime.datetime] = None,
 ) -> List[PolymarketUSMarketCandidate]:
     """
-    End-to-end read-only discovery: fetches active events from gateway.polymarket.us,
+    End-to-end read-only discovery: paginates active events from gateway.polymarket.us,
     filters sports candidates, optionally enriches top candidates with live BBO, and ranks them.
     """
-    events = client.list_events(params={"active": "true", "closed": "false"})
+    resolved_page_size = max(1, int(page_size))
+    resolved_max_pages = max(1, int(max_event_pages))
+    events: List[Dict[str, Any]] = []
+    for page_idx in range(resolved_max_pages):
+        page = client.list_events(
+            params={
+                "active": "true",
+                "closed": "false",
+                "limit": resolved_page_size,
+                "offset": page_idx * resolved_page_size,
+            }
+        )
+        if not page:
+            break
+        events.extend(page)
+        if len(page) < resolved_page_size:
+            break
+
     candidates = extract_markets_from_events(
         events,
         leagues=leagues,
@@ -286,6 +319,7 @@ def discover_polymarket_us_markets(
     pre_ranked = rank_polymarket_us_markets(
         candidates,
         max_results=max(limit, max_bbo_probes),
+        require_bbo=False,
         now=now,
     )
 
@@ -298,4 +332,9 @@ def discover_polymarket_us_markets(
             except Exception as exc:
                 logger.debug("BBO lookup skipped for %s: %s", cand.slug, exc)
 
-    return rank_polymarket_us_markets(pre_ranked, max_results=limit, now=now)
+    return rank_polymarket_us_markets(
+        pre_ranked,
+        max_results=limit,
+        require_bbo=enrich_bbo,
+        now=now,
+    )

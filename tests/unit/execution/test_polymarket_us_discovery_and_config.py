@@ -107,10 +107,25 @@ class TestPolymarketUSDiscovery:
             {
                 "slug": "nfl-kc-buf-2026-12-28",
                 "title": "NFL: Chiefs vs Bills",
-                "status": "active",
+                "status": "MARKET_STATUS_OPEN",
                 "endDate": "2026-12-28T20:00:00Z",  # 50h away (distant)
                 "volume": "150000",
                 "liquidity": "80000",
+            },
+            {
+                "slug": "nfl-closed-prefixed",
+                "title": "NFL: Closed Prefixed",
+                "status": "MARKET_STATUS_CLOSED",
+                "endDate": "2026-12-28T20:00:00Z",
+                "volume": "200000",
+                "liquidity": "100000",
+            },
+            {
+                "slug": "nba-missing-expiry",
+                "title": "NBA: Missing End Date",
+                "status": "MARKET_STATUS_OPEN",
+                "volume": "250000",
+                "liquidity": "100000",
             },
             {
                 "slug": "btc-100k",
@@ -177,16 +192,97 @@ class TestPolymarketUSDiscovery:
         def _fake_bbo(slug):
             if slug == "nba-game-1":
                 return (Decimal("0.47"), Decimal("0.51"))
+            if slug == "nba-game-onesided":
+                return (Decimal("0.48"), None)
             raise RuntimeError("transient BBO timeout")
 
+        mock_client.list_events.return_value = [
+            {
+                "slug": "nba-game-1",
+                "title": "NBA: Heat vs Knicks",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T01:00:00Z",
+                "liquidity": "10000",
+                "volume": "20000",
+            },
+            {
+                "slug": "nba-game-onesided",
+                "title": "NBA: Bulls vs Bucks",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T01:30:00Z",
+                "liquidity": "50000",
+                "volume": "80000",
+            },
+            {
+                "slug": "nba-game-2",
+                "title": "NBA: Suns vs Nuggets",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T02:00:00Z",
+                "liquidity": "90000",
+                "volume": "90000",
+            },
+        ]
         mock_client.get_bbo.side_effect = _fake_bbo
-        res = discover_polymarket_us_markets(mock_client, leagues=("nba",), limit=5, now=now)
-        assert len(res) == 2
-        assert res[0].slug == "nba-game-1"
+
+        # When enrich_bbo=True, failed and one-sided BBO markets are excluded from final ranking
+        res = discover_polymarket_us_markets(mock_client, leagues=("nba",), limit=5, enrich_bbo=True, now=now)
+        assert [c.slug for c in res] == ["nba-game-1"]
         assert res[0].best_bid == Decimal("0.47")
         assert res[0].best_ask == Decimal("0.51")
-        assert res[1].slug == "nba-game-2"
-        assert res[1].best_bid is None
+
+        # When enrich_bbo=False, unquoted candidates remain usable and rank by liquidity
+        res_unquoted = discover_polymarket_us_markets(mock_client, leagues=("nba",), limit=5, enrich_bbo=False, now=now)
+        assert [c.slug for c in res_unquoted] == ["nba-game-2", "nba-game-onesided", "nba-game-1"]
+
+    def test_discover_polymarket_us_markets_paginates_events(self):
+        now = datetime.datetime(2026, 12, 26, 18, 0, 0, tzinfo=datetime.timezone.utc)
+        mock_client = MagicMock()
+
+        page_1 = [
+            {
+                "slug": f"politics-item-{i}",
+                "title": f"Non-sports event {i}",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T01:00:00Z",
+                "liquidity": "50000",
+            }
+            for i in range(2)
+        ]
+        page_2 = [
+            {
+                "slug": "nba-late-page-game",
+                "title": "NBA: Mavs vs Spurs",
+                "status": "MARKET_STATUS_OPEN",
+                "endDate": "2026-12-27T02:00:00Z",
+                "liquidity": "25000",
+                "volume": "40000",
+            }
+        ]
+        mock_client.list_events.side_effect = [page_1, page_2]
+        mock_client.get_bbo.return_value = (Decimal("0.48"), Decimal("0.52"))
+
+        res = discover_polymarket_us_markets(
+            mock_client,
+            leagues=("nba",),
+            limit=5,
+            page_size=2,
+            max_event_pages=5,
+            now=now,
+        )
+        assert [c.slug for c in res] == ["nba-late-page-game"]
+        assert mock_client.list_events.call_count == 2
+        assert mock_client.list_events.call_args_list[0].kwargs["params"] == {
+            "active": "true",
+            "closed": "false",
+            "limit": 2,
+            "offset": 0,
+        }
+        assert mock_client.list_events.call_args_list[1].kwargs["params"] == {
+            "active": "true",
+            "closed": "false",
+            "limit": 2,
+            "offset": 2,
+        }
 
 
 class TestSmokeTestCLI:
@@ -242,3 +338,30 @@ class TestSmokeTestCLI:
         assert rc == 0
         parsed_out = json.loads(capsys.readouterr().out)
         assert parsed_out["venue"] == "polymarket_us"
+
+    def test_smoke_test_fails_closed_when_no_market_found_or_orderbook_malformed(self):
+        from execution.polymarket_us_client import PolymarketUSClient
+
+        # 1. No markets discovered and no --slug -> must fail closed, not return success
+        empty_client = MagicMock()
+        empty_client.venue = "polymarket_us"
+        empty_client.list_events.return_value = []
+        with pytest.raises(RuntimeError, match="Incomplete verification"):
+            run_smoke_test(leagues=["nba"], limit=5, public_only=True, client=empty_client)
+
+        # 2. Malformed orderbook response {} must raise ValueError, while valid empty book succeeds
+        mock_session = MagicMock()
+        real_client = PolymarketUSClient(session=mock_session)
+
+        malformed_resp = MagicMock(status_code=200, content=b"{}")
+        malformed_resp.json.return_value = {}
+        mock_session.request.return_value = malformed_resp
+        with pytest.raises(ValueError, match="missing expected book fields"):
+            real_client.get_orderbook("nba-lal-bos")
+
+        valid_empty_resp = MagicMock(status_code=200, content=b'{"marketData": {"bids": [], "offers": []}}')
+        valid_empty_resp.json.return_value = {"marketData": {"bids": [], "offers": []}}
+        mock_session.request.return_value = valid_empty_resp
+        empty_ob = real_client.get_orderbook("nba-lal-bos")
+        assert empty_ob.bids == []
+        assert empty_ob.asks == []

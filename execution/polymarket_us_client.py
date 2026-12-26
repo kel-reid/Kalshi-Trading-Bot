@@ -205,11 +205,25 @@ class PolymarketUSClient:
 
         resp = self._request("GET", f"/v1/markets/{slug}/book", authenticated=False, use_gateway=True)
         resp.raise_for_status()
-        payload = resp.json() if resp.content else {}
-        book_obj = payload.get("marketData", payload) if isinstance(payload, dict) else {}
+        payload, is_valid_json = _safe_json(resp)
+        if not is_valid_json or not isinstance(payload, dict):
+            raise ValueError(f"Polymarket US orderbook response for {slug} is not a valid JSON object.")
 
-        bids = self._parse_book_side(book_obj.get("bids") or [])
-        asks = self._parse_book_side(book_obj.get("offers") or book_obj.get("asks") or [])
+        book_obj = payload.get("marketData", payload)
+        if not isinstance(book_obj, dict) or not any(k in book_obj for k in ("bids", "offers", "asks")):
+            raise ValueError(
+                f"Polymarket US orderbook response for {slug} is missing expected book fields (bids/offers/asks)."
+            )
+
+        bids_raw = book_obj.get("bids")
+        asks_raw = book_obj.get("offers") if "offers" in book_obj else book_obj.get("asks")
+        if (bids_raw is not None and not isinstance(bids_raw, list)) or (
+            asks_raw is not None and not isinstance(asks_raw, list)
+        ):
+            raise ValueError(f"Polymarket US orderbook levels for {slug} must be lists.")
+
+        bids = self._parse_book_side(bids_raw or [])
+        asks = self._parse_book_side(asks_raw or [])
         ts_raw = book_obj.get("timestampMs") or book_obj.get("timestamp_ms")
         ts_ms = int(ts_raw) if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) else None
 

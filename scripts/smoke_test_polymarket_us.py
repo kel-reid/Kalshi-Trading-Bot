@@ -78,18 +78,22 @@ def run_smoke_test(
         for c in discovered
     ]
 
-    # 2. Public L2 orderbook probe
+    # 2. Public L2 orderbook probe (required for complete verification)
     probe_slug = (slug or "").strip() or (discovered[0].slug if discovered else "")
-    if probe_slug:
-        ob = client.get_orderbook(probe_slug)
-        report["orderbook_sample"] = {
-            "slug": ob.market_id,
-            "bid_levels": len(ob.bids),
-            "ask_levels": len(ob.asks),
-            "best_bid": str(ob.best_bid) if ob.best_bid is not None else None,
-            "best_ask": str(ob.best_ask) if ob.best_ask is not None else None,
-            "timestamp_ms": ob.timestamp_ms,
-        }
+    if not probe_slug:
+        raise RuntimeError(
+            "Incomplete verification: discovery returned no matching markets and no --slug was provided. "
+            "Pass --slug <market-slug> to complete the orderbook check."
+        )
+    ob = client.get_orderbook(probe_slug)
+    report["orderbook_sample"] = {
+        "slug": ob.market_id,
+        "bid_levels": len(ob.bids),
+        "ask_levels": len(ob.asks),
+        "best_bid": str(ob.best_bid) if ob.best_bid is not None else None,
+        "best_ask": str(ob.best_ask) if ob.best_ask is not None else None,
+        "timestamp_ms": ob.timestamp_ms,
+    }
 
     # 3. Authenticated read-only checks (api.polymarket.us)
     if not public_only:
