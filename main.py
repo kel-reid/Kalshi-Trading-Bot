@@ -177,6 +177,7 @@ async def run_polymarket_us_orchestrator() -> None:
     Avellaneda-Stoikov quoting slots against live Polymarket US markets.
     """
     from decimal import Decimal
+    import logging
     from auth.polymarket_us_auth import PolymarketUSAuth
     from data.pnl_tracker import PnLTracker
     from config import (
@@ -213,6 +214,19 @@ async def run_polymarket_us_orchestrator() -> None:
         PolymarketUSMarketCandidate,
         discover_polymarket_us_markets,
     )
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        stream=sys.stdout,
+    )
+    for _logger_name in (
+        "PolymarketUSMarketMaker",
+        "PolymarketUSWS",
+        "PolymarketUSClient",
+        "PolymarketUSDiscovery",
+    ):
+        logging.getLogger(_logger_name).setLevel(logging.INFO)
 
     start_metrics_server(8000)
 
