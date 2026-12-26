@@ -1057,3 +1057,124 @@ class TestPR112ReviewHardening:
         await bot.execute_quote_cycle()
         gw.cancel_order.assert_called_once_with("old-bid", slug)
         gw.place_order.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stale_one_sided_book_does_not_corrupt_pnl_or_trigger_false_session_stop(self):
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        # Hold 10 contracts long @ 50c; max_session_loss_cents = 100c
+        pos = NormalizedPosition(
+            venue="polymarket_us",
+            market_id=slug,
+            net_quantity=Decimal("10"),
+            avg_entry_price_dollars=Decimal("0.500"),
+        )
+        gw = _make_gateway(positions=[pos], best_bid="0.490", best_ask="0.510")
+        cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            max_book_age_seconds=10.0,
+            max_session_loss_cents=100.0,
+            dry_run=True,
+        )
+        bot = PolymarketUSMarketMaker(gw, cfg)
+        assert await bot.hydrate_state() is True
+        initial_mid = bot.pnl_tracker.get_or_create_market(slug).last_mid_price
+        assert initial_mid == pytest.approx(50.0, abs=1e-4)
+
+        # Expire both sides, then deliver a crash bid-only update (0.05) while ask (0.51) is stale!
+        # Mid with stale ask would be 28c -> -220c unrealized loss -> would falsely breach -100c stop.
+        bot._last_bid_update_mono -= 20.0
+        bot._last_ask_update_mono -= 20.0
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.050"}, "qty": "10"}],
+            }
+        })
+        # Stale midpoint MUST NOT overwrite last_mid_price in PnLTracker
+        assert bot.pnl_tracker.get_or_create_market(slug).last_mid_price == pytest.approx(50.0, abs=1e-4)
+        # compute_target_quotes MUST return stale_book (NOT false session_stop)
+        _, _, _, _, mode = bot.compute_target_quotes()
+        assert mode == "stale_book"
+        assert bot._session_stop_triggered is False
+
+        # Realized-loss protection MUST still trigger session_stop even while book is stale!
+        bot.pnl_tracker.record_fill(slug, "sell", "yes", 10, 35.0)  # -150c realized loss <= -100c
+        _, _, _, _, mode_realized = bot.compute_target_quotes()
+        assert mode_realized == "session_stop"
+        assert bot._session_stop_triggered is True
+
+    @pytest.mark.asyncio
+    async def test_reconciliation_retries_when_private_ws_fill_races_in_flight_rest_snapshot(self):
+        import threading
+
+        slug = "aec-nba-por-was-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+
+        class _StubPrivWS:
+            def __init__(self):
+                self.is_connected = True
+                self.connect_epoch = 1
+
+            async def stop(self):
+                self.is_connected = False
+
+        priv_ws = _StubPrivWS()
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False),
+            private_ws=priv_ws,
+        )
+        assert await bot.hydrate_state() is True
+
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        call_count = {"n": 0}
+
+        def _racing_get_positions():
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                entered_first.set()
+                release_first.wait(timeout=2.0)
+                # Stale pre-fill snapshot: 0 contracts
+                return []
+            # Retry snapshot reflects the fill that landed during attempt 1: 3 contracts
+            return [
+                NormalizedPosition(
+                    venue="polymarket_us",
+                    market_id=slug,
+                    net_quantity=Decimal("3"),
+                    avg_entry_price_dollars=Decimal("0.500"),
+                )
+            ]
+
+        gw.get_positions.side_effect = _racing_get_positions
+
+        cycle_task = asyncio.create_task(bot.execute_quote_cycle())
+        await asyncio.to_thread(entered_first.wait, 2.0)
+
+        # Deliver a live private WS fill WHILE get_positions() attempt 1 is in flight!
+        bot.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-race-1",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.500"},
+                    "order": {
+                        "id": "ord-race-1",
+                        "marketSlug": slug,
+                        "intent": "ORDER_INTENT_BUY_LONG",
+                        "state": "ORDER_STATE_FILLED",
+                    },
+                }
+            }
+        })
+        assert bot.net_position == Decimal("3")
+        release_first.set()
+
+        mode = await asyncio.wait_for(cycle_task, timeout=3.0)
+        assert mode == "normal"
+        # Attempt 1's stale 0 snapshot MUST NOT overwrite the 3-contract fill; retry ran cleanly
+        assert call_count["n"] == 2
+        assert bot.net_position == Decimal("3")
+        assert bot._last_synced_private_epoch == 1

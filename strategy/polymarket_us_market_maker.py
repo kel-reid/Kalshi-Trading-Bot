@@ -207,6 +207,7 @@ class PolymarketUSMarketMaker:
         self._session_stop_triggered: bool = False
         self._last_synced_private_epoch: int = 0
         self._last_reconcile_mono: float = 0.0
+        self._private_state_version: int = 0
         self._inflight_submissions: set[asyncio.Task] = set()
 
     @property
@@ -341,7 +342,8 @@ class PolymarketUSMarketMaker:
                 asks=asks,
                 timestamp_ms=int(time.time() * 1000),
             )
-            self._record_mid_from_book(self.orderbook)
+            if not self.is_book_stale(now_mono=now_mono):
+                self._record_mid_from_book(self.orderbook, now_mono=now_mono)
             return
 
         # Handle lightweight BBO tick
@@ -376,7 +378,8 @@ class PolymarketUSMarketMaker:
                 asks=asks,
                 timestamp_ms=int(time.time() * 1000),
             )
-            self._record_mid_from_book(self.orderbook)
+            if not self.is_book_stale(now_mono=now_mono):
+                self._record_mid_from_book(self.orderbook, now_mono=now_mono)
 
     @staticmethod
     def _parse_ws_levels(raw_levels: Any) -> list[NormalizedBookLevel]:
@@ -489,6 +492,7 @@ class PolymarketUSMarketMaker:
                             )
                             delta = fill_qty if yes_action == "buy" else -fill_qty
                             self.net_position += delta
+                            self._private_state_version += 1
                             self._publish_metrics()
 
                 # Clear resting order tracking if order reached terminal state
@@ -588,6 +592,7 @@ class PolymarketUSMarketMaker:
         net_qty = _first_valid_decimal(pos_entry, ("netPosition", "net_position", "quantity"))
         if net_qty is None:
             return
+        self._private_state_version += 1
         if net_qty != self.net_position:
             self.net_position = net_qty
             self.pnl_tracker.reconcile_inventory(self.market_slug, float(net_qty))
@@ -597,8 +602,14 @@ class PolymarketUSMarketMaker:
     # Avellaneda-Stoikov Math & Risk Guardrails
     # ------------------------------------------------------------------
 
-    def _record_mid_from_book(self, book: Optional[NormalizedOrderbook]) -> Optional[float]:
+    def _record_mid_from_book(
+        self,
+        book: Optional[NormalizedOrderbook],
+        now_mono: Optional[float] = None,
+    ) -> Optional[float]:
         if book is None or book.best_bid is None or book.best_ask is None:
+            return None
+        if self.is_book_stale(now_mono=now_mono):
             return None
         mid_cents = float((book.best_bid + book.best_ask) * Decimal("50"))
         self._mid_history.append((time.time(), mid_cents))
@@ -638,14 +649,24 @@ class PolymarketUSMarketMaker:
             return "tighten"
         return "normal"
 
-    def _get_pooled_session_pnl_cents(self) -> float:
-        """Returns aggregate Total PnL across all markets tracked by self.pnl_tracker."""
+    def _get_pooled_session_pnl_cents(self, now_mono: Optional[float] = None) -> float:
+        """
+        Returns aggregate session PnL across all markets tracked by self.pnl_tracker.
+        When this market's orderbook is stale, excludes stale mark-to-market unrealized PnL
+        for self.market_slug (using realized_pnl_cents instead) so stale midpoints cannot
+        trigger a false session stop while realized-loss protection remains active.
+        """
         if not self.pnl_tracker.markets:
             return 0.0
-        return sum(
-            float(self.pnl_tracker.get_market_summary(slug).get("total_pnl_cents", 0.0))
-            for slug in list(self.pnl_tracker.markets.keys())
-        )
+        book_stale = self.is_book_stale(now_mono=now_mono)
+        total = 0.0
+        for slug in list(self.pnl_tracker.markets.keys()):
+            summary = self.pnl_tracker.get_market_summary(slug)
+            if slug == self.market_slug and book_stale:
+                total += float(summary.get("realized_pnl_cents", 0.0))
+            else:
+                total += float(summary.get("total_pnl_cents", 0.0))
+        return total
 
     def is_book_stale(self, now_mono: Optional[float] = None) -> bool:
         """
@@ -674,7 +695,7 @@ class PolymarketUSMarketMaker:
         if not self.is_hydrated:
             return None, None, Decimal("0"), Decimal("0"), "not_hydrated"
 
-        if self._get_pooled_session_pnl_cents() <= -float(self.cfg.max_session_loss_cents):
+        if self._get_pooled_session_pnl_cents(now_mono=now_mono) <= -float(self.cfg.max_session_loss_cents):
             self._session_stop_triggered = True
             return None, None, Decimal("0"), Decimal("0"), "session_stop"
 
@@ -841,60 +862,92 @@ class PolymarketUSMarketMaker:
             return cur_epoch == expected_epoch
         return cur_epoch == self._last_synced_private_epoch
 
-    async def _reconcile_portfolio_state(self) -> bool:
+    async def _reconcile_portfolio_state(self, max_attempts: int = 3) -> bool:
         """
         Periodically (or after a private WS reconnect) reconciles REST positions, balance,
-        and open orders against local state. If unexpected exchange open orders are found,
-        cancels them and verifies zero remaining before releasing.
+        and open orders against local state. Coordinates with `_private_state_version` so
+        a REST snapshot taken before a concurrent private WS fill/position update can never
+        overwrite fresher local inventory; retries up to `max_attempts` on race detection.
         """
         try:
-            positions = await asyncio.to_thread(self.gateway.get_positions)
-            matched_pos = Decimal("0")
-            for pos in positions:
-                if pos.market_id == self.market_slug:
-                    matched_pos = pos.net_quantity
-                    break
-            if matched_pos != self.net_position:
-                logger.warning(
-                    "REST reconciliation drift on %s: local=%s vs exchange=%s; syncing.",
-                    self.market_slug,
-                    self.net_position,
-                    matched_pos,
-                )
-                self.net_position = matched_pos
-                self.pnl_tracker.reconcile_inventory(self.market_slug, float(matched_pos))
+            for attempt in range(max(1, int(max_attempts))):
+                version_before = self._private_state_version
+                positions = await asyncio.to_thread(self.gateway.get_positions)
+                if self._private_state_version != version_before:
+                    logger.info(
+                        "Private WS fill/position raced REST snapshot on %s (attempt %d/%d); retrying reconciliation.",
+                        self.market_slug,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    continue
 
-            bal = await asyncio.to_thread(self.gateway.get_balance)
-            self.available_dollars = bal.available_dollars
-            self.total_equity_dollars = bal.total_equity_dollars
+                matched_pos = Decimal("0")
+                for pos in positions:
+                    if pos.market_id == self.market_slug:
+                        matched_pos = pos.net_quantity
+                        break
 
-            if not self.cfg.dry_run:
-                open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
-                tracked_ids = {oid for oid in (self.active_bid_id, self.active_ask_id) if oid}
-                exchange_ids = {o.order_id for o in open_orders}
-                if exchange_ids != tracked_ids:
-                    if exchange_ids - tracked_ids:
-                        logger.warning(
-                            "Reconciliation found untracked Polymarket US orders on %s: %s; sweeping.",
-                            self.market_slug,
-                            sorted(exchange_ids - tracked_ids),
-                        )
-                        await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
-                        remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
-                        if remaining:
-                            self._ambiguous_order_latch = True
-                            return False
-                        self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
-                        self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
-                    else:
-                        if self.active_bid_id and self.active_bid_id not in exchange_ids:
+                bal = await asyncio.to_thread(self.gateway.get_balance)
+
+                if not self.cfg.dry_run:
+                    open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                    tracked_ids = {oid for oid in (self.active_bid_id, self.active_ask_id) if oid}
+                    exchange_ids = {o.order_id for o in open_orders}
+                    if exchange_ids != tracked_ids:
+                        if exchange_ids - tracked_ids:
+                            logger.warning(
+                                "Reconciliation found untracked Polymarket US orders on %s: %s; sweeping.",
+                                self.market_slug,
+                                sorted(exchange_ids - tracked_ids),
+                            )
+                            await asyncio.to_thread(self.gateway.cancel_all_orders, self.market_slug)
+                            remaining = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+                            if remaining:
+                                self._ambiguous_order_latch = True
+                                return False
                             self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
-                        if self.active_ask_id and self.active_ask_id not in exchange_ids:
                             self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+                            # Sweeping untracked orders may have raced a partial fill; re-snapshot cleanly
+                            continue
+                        else:
+                            if self.active_bid_id and self.active_bid_id not in exchange_ids:
+                                self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+                            if self.active_ask_id and self.active_ask_id not in exchange_ids:
+                                self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
 
-            self._last_reconcile_mono = time.monotonic()
-            self._publish_metrics()
-            return True
+                # Final version check before mutating local position/PnL state
+                if self._private_state_version != version_before:
+                    logger.info(
+                        "Private WS state advanced during reconciliation on %s (attempt %d/%d); retrying.",
+                        self.market_slug,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    continue
+
+                if matched_pos != self.net_position:
+                    logger.warning(
+                        "REST reconciliation drift on %s: local=%s vs exchange=%s; syncing.",
+                        self.market_slug,
+                        self.net_position,
+                        matched_pos,
+                    )
+                    self.net_position = matched_pos
+                    self.pnl_tracker.reconcile_inventory(self.market_slug, float(matched_pos))
+
+                self.available_dollars = bal.available_dollars
+                self.total_equity_dollars = bal.total_equity_dollars
+                self._last_reconcile_mono = time.monotonic()
+                self._publish_metrics()
+                return True
+
+            logger.warning(
+                "Portfolio reconciliation on %s raced concurrent private WS updates for %d attempts; failing closed.",
+                self.market_slug,
+                max_attempts,
+            )
+            return False
         except Exception as exc:
             logger.error("Portfolio reconciliation failed for %s: %s", self.market_slug, exc)
             return False
@@ -1096,7 +1149,7 @@ class PolymarketUSMarketMaker:
                 self.active_ask_price = target_px
                 self.active_ask_qty = res.remaining_quantity
 
-    async def _reconcile_ambiguous_orders(self) -> bool:
+    async def _reconcile_ambiguous_orders(self, max_attempts: int = 3) -> bool:
         try:
             open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
             if open_orders:
@@ -1109,19 +1162,30 @@ class PolymarketUSMarketMaker:
                         len(remaining),
                     )
                     return False
-            positions = await asyncio.to_thread(self.gateway.get_positions)
-            matched_pos = Decimal("0")
-            for pos in positions:
-                if pos.market_id == self.market_slug:
-                    matched_pos = pos.net_quantity
-                    break
-            self.net_position = matched_pos
-            self.pnl_tracker.reconcile_inventory(self.market_slug, float(matched_pos))
-            self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
-            self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
-            self._ambiguous_order_latch = False
-            self._publish_metrics()
-            return True
+            for attempt in range(max(1, int(max_attempts))):
+                version_before = self._private_state_version
+                positions = await asyncio.to_thread(self.gateway.get_positions)
+                if self._private_state_version != version_before:
+                    logger.info(
+                        "Private WS fill/position raced ambiguous-order position snapshot on %s (attempt %d/%d); retrying.",
+                        self.market_slug,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    continue
+                matched_pos = Decimal("0")
+                for pos in positions:
+                    if pos.market_id == self.market_slug:
+                        matched_pos = pos.net_quantity
+                        break
+                self.net_position = matched_pos
+                self.pnl_tracker.reconcile_inventory(self.market_slug, float(matched_pos))
+                self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
+                self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
+                self._ambiguous_order_latch = False
+                self._publish_metrics()
+                return True
+            return False
         except Exception as exc:
             logger.error("Ambiguous order reconciliation failed for %s: %s", self.market_slug, exc)
             return False
