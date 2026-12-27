@@ -38,13 +38,18 @@ from execution.exchange_gateway import (
     NormalizedOrderbook,
 )
 from execution.polymarket_us_client import _first_valid_decimal, _to_decimal, parse_intent
+from strategy.fair_value import compute_orderbook_microprice
+from strategy.markout_tracker import FillMarkoutTracker
 from utils.alerting import send_alert
 from utils.metrics import (
     BOT_INVENTORY_NET_POSITION,
+    KALSHI_FILL_MARKOUT_CENTS,
+    KALSHI_MARKOUT_SPREAD_PADDING_CENTS,
     KALSHI_MID_PRICE_CENTS,
     KALSHI_PORTFOLIO_VALUE_CENTS,
     KALSHI_REALIZED_PNL_CENTS,
     KALSHI_UNREALIZED_PNL_CENTS,
+    SAFEGUARD_EVENTS_TOTAL,
 )
 
 logger = logging.getLogger("PolymarketUSMarketMaker")
@@ -74,6 +79,19 @@ class PolymarketUSBotConfig:
     drain_timeout_seconds: float = 10.0
     cancel_verify_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5)
     replace_tolerance_dollars: Decimal = Decimal("0.005")
+    # Adverse-selection shields (Step 2 / PR #116)
+    post_fill_pause_seconds: float = 12.0
+    price_velocity_threshold_cents: float = 4.0
+    price_velocity_window_seconds: float = 20.0
+    price_velocity_quiesce_seconds: float = 30.0
+    microprice_enabled: bool = True
+    microprice_max_shift_cents: float = 1.5
+    l2_imbalance_levels: int = 5
+    l2_imbalance_max_shift_cents: float = 1.0
+    markout_adaptive_spread_enabled: bool = True
+    markout_adverse_threshold_cents: float = -1.0
+    markout_max_padding_cents: int = 4
+    markout_min_samples: int = 3
     dry_run: bool = True
     end_time: Optional[datetime.datetime] = None
 
@@ -244,6 +262,10 @@ class PolymarketUSMarketMaker:
         self.active_ask_qty: Optional[Decimal] = None
 
         self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=120)
+        self._velocity_history: Deque[Tuple[float, float]] = deque(maxlen=240)
+        self._velocity_quiesce_until_mono: float = 0.0
+        self._last_fill_mono: Optional[float] = None
+        self.markout_tracker = FillMarkoutTracker(min_samples=cfg.markout_min_samples)
         self._seen_fill_ids: set[str] = set()
         self._terminal_order_ids: Deque[str] = deque(maxlen=500)
         self._terminal_order_id_set: set[str] = set()
@@ -549,16 +571,26 @@ class PolymarketUSMarketMaker:
                             # Polymarket US wire fill price is YES-perspective; convert to YES action & cents
                             yes_action = action if side == "yes" else ("sell" if action == "buy" else "buy")
                             fee_dollars = _first_valid_decimal(fill_src, ("fee", "feeDollars")) or Decimal("0")
+                            fill_price_cents = float(fill_px * Decimal("100"))
                             self.pnl_tracker.record_fill(
                                 ticker=self.market_slug,
                                 action=yes_action,
                                 side="yes",
                                 count=float(fill_qty),
-                                price_cents=float(fill_px * Decimal("100")),
+                                price_cents=fill_price_cents,
                                 fee_cents=float(fee_dollars * Decimal("100")),
+                            )
+                            self.markout_tracker.record_fill(
+                                ticker=self.market_slug,
+                                action=yes_action,
+                                side="yes",
+                                fill_price_cents=fill_price_cents,
+                                count=float(fill_qty),
+                                fill_identity=fill_id or None,
                             )
                             delta = fill_qty if yes_action == "buy" else -fill_qty
                             self.net_position += delta
+                            self._last_fill_mono = time.monotonic()
                             self._private_state_version += 1
                             logger.info(
                                 "Fill on %s: %s %s YES @ $%s (fee=$%s) | net_pos=%s",
@@ -683,15 +715,124 @@ class PolymarketUSMarketMaker:
         self,
         book: Optional[NormalizedOrderbook],
         now_mono: Optional[float] = None,
+        now_wall: Optional[float] = None,
     ) -> Optional[float]:
         if book is None or book.best_bid is None or book.best_ask is None:
             return None
         if self.is_book_stale(now_mono=now_mono):
             return None
         mid_cents = float((book.best_bid + book.best_ask) * Decimal("50"))
-        self._mid_history.append((time.time(), mid_cents))
+        ref_wall = time.time() if now_wall is None else float(now_wall)
+        ref_mono = time.monotonic() if now_mono is None else float(now_mono)
+        self._mid_history.append((ref_wall, mid_cents))
         self.pnl_tracker.update_mid_price(self.market_slug, mid_cents)
+
+        # Evaluate 5s / 15s / 30s fill markouts against live arithmetic midpoint (non-crossed books only)
+        if book.best_bid < book.best_ask:
+            self._evaluate_markouts(mid_cents, now_wall=ref_wall)
+            self._update_velocity_breaker(mid_cents, ref_mono)
         return mid_cents
+
+    def _evaluate_markouts(self, mid_cents: float, now_wall: Optional[float] = None) -> None:
+        """Evaluates due 5s/15s/30s markout horizons against a fresh non-crossed midpoint."""
+        ref_wall = time.time() if now_wall is None else float(now_wall)
+        settled = self.markout_tracker.on_mid_price(self.market_slug, mid_cents, now=ref_wall)
+        for sample in settled:
+            logger.info(
+                "[MARKOUT] %s %.0fs: %+.2fc (fill=%.2fc -> mid=%.2fc, qty=%.2f)",
+                self.market_slug,
+                sample.horizon_seconds,
+                sample.markout_cents,
+                sample.fill_price_cents,
+                sample.eval_mid_cents,
+                sample.count,
+            )
+        if settled:
+            self._publish_markout_metrics(now_wall=ref_wall)
+
+    def _update_velocity_breaker(self, mid_cents: float, now_mono: float) -> None:
+        """Trips the velocity circuit breaker when midpoint range exceeds threshold in rolling window."""
+        threshold = float(self.cfg.price_velocity_threshold_cents)
+        window = float(self.cfg.price_velocity_window_seconds)
+        quiesce = float(self.cfg.price_velocity_quiesce_seconds)
+        if threshold <= 0.0 or window <= 0.0 or quiesce <= 0.0:
+            return
+        if now_mono < self._velocity_quiesce_until_mono:
+            return
+        self._velocity_history.append((now_mono, mid_cents))
+        cutoff = now_mono - window
+        while self._velocity_history and self._velocity_history[0][0] < cutoff:
+            self._velocity_history.popleft()
+        if len(self._velocity_history) < 2:
+            return
+        mids = [m for _, m in self._velocity_history]
+        span = max(mids) - min(mids)
+        if span >= threshold:
+            logger.warning(
+                "[VELOCITY BREAKER] %s moved %.2fc (>= %.2fc) in %.1fs; pausing accumulating quotes for %.1fs.",
+                self.market_slug,
+                span,
+                threshold,
+                window,
+                quiesce,
+            )
+            try:
+                SAFEGUARD_EVENTS_TOTAL.labels(safeguard="price_velocity", ticker=self.market_slug).inc()
+            except Exception:
+                pass
+            self._velocity_quiesce_until_mono = now_mono + quiesce
+            self._velocity_history.clear()
+
+    def _compute_fair_price_cents(self, book: NormalizedOrderbook, raw_mid_cents: float) -> float:
+        """
+        Computes L1 volume-imbalance microprice plus top-K L2 orderbook depth imbalance skew.
+        Falls back cleanly to raw arithmetic midpoint when disabled or levels lack depth.
+        """
+        fair = raw_mid_cents
+        if self.cfg.microprice_enabled and book.bids and book.asks:
+            top_bid = max(book.bids, key=lambda lvl: lvl.price_dollars)
+            top_ask = min(book.asks, key=lambda lvl: lvl.price_dollars)
+            micro = compute_orderbook_microprice(
+                (float(top_bid.price_dollars * Decimal("100")), float(top_bid.quantity)),
+                (float(top_ask.price_dollars * Decimal("100")), float(top_ask.quantity)),
+                max_shift_cents=self.cfg.microprice_max_shift_cents,
+            )
+            if micro is not None:
+                fair = micro
+
+        levels_k = int(self.cfg.l2_imbalance_levels)
+        max_l2_shift = float(self.cfg.l2_imbalance_max_shift_cents)
+        if levels_k > 0 and max_l2_shift > 0.0 and book.bids and book.asks:
+            top_bids = sorted(book.bids, key=lambda lvl: lvl.price_dollars, reverse=True)[:levels_k]
+            top_asks = sorted(book.asks, key=lambda lvl: lvl.price_dollars)[:levels_k]
+            bid_depth = sum(float(lvl.quantity) for lvl in top_bids)
+            ask_depth = sum(float(lvl.quantity) for lvl in top_asks)
+            total_depth = bid_depth + ask_depth
+            if total_depth > 0.0:
+                imbalance = (bid_depth - ask_depth) / total_depth  # [-1.0, +1.0]
+                fair += imbalance * max_l2_shift
+
+        return max(1.0, min(99.0, fair))
+
+    def _publish_markout_metrics(self, now_wall: Optional[float] = None) -> None:
+        try:
+            for h in self.markout_tracker.horizons:
+                val = self.markout_tracker.get_rolling_markout(horizon_seconds=h, now=now_wall)
+                if val is not None:
+                    KALSHI_FILL_MARKOUT_CENTS.labels(ticker=self.market_slug, horizon=f"{int(h)}s").set(val)
+            pad = (
+                self.markout_tracker.get_adaptive_spread_padding_cents(
+                    horizon_seconds=15.0,
+                    adverse_threshold_cents=self.cfg.markout_adverse_threshold_cents,
+                    max_padding_cents=self.cfg.markout_max_padding_cents,
+                    now=now_wall,
+                )
+                if self.cfg.markout_adaptive_spread_enabled
+                else 0
+            )
+            KALSHI_MARKOUT_SPREAD_PADDING_CENTS.labels(ticker=self.market_slug).set(pad)
+        except Exception:
+            pass
 
     def _estimate_volatility_cents(self) -> float:
         if len(self._mid_history) < 3:
@@ -766,8 +907,8 @@ class PolymarketUSMarketMaker:
     ) -> Tuple[Optional[Decimal], Optional[Decimal], Decimal, Decimal, str]:
         """
         Computes (bid_price, ask_price, bid_qty, ask_qty, mode).
-        mode is one of: 'normal', 'tighten', 'stop_loss', 'danger_band', 'expiring',
-        'no_book', 'stale_book', 'not_hydrated', 'session_stop'.
+        mode is one of: 'normal', 'post_fill_pause', 'velocity_pause', 'tighten', 'stop_loss',
+        'danger_band', 'expiring', 'no_book', 'stale_book', 'not_hydrated', 'session_stop'.
         """
         if not self.is_hydrated:
             return None, None, Decimal("0"), Decimal("0"), "not_hydrated"
@@ -816,11 +957,38 @@ class PolymarketUSMarketMaker:
                 return None, best_ask, Decimal("0"), abs_pos, "tighten"
             return best_bid, None, abs_pos, Decimal("0"), "tighten"
 
-        # Standard Avellaneda-Stoikov reservation price & spread
+        # Adverse-selection pause flags (underwater stop_loss & tighten above intentionally bypass these).
+        # When flat, withdraw both sides. When holding inventory, suppress ONLY the accumulating side
+        # and keep the passive inventory-reducing exit side active (strictly capped to abs(net_position)).
+        ref_mono = time.monotonic() if now_mono is None else float(now_mono)
+        pause_mode: Optional[str] = None
+        if (
+            self.cfg.post_fill_pause_seconds > 0.0
+            and self._last_fill_mono is not None
+            and (ref_mono - self._last_fill_mono) < float(self.cfg.post_fill_pause_seconds)
+        ):
+            pause_mode = "post_fill_pause"
+        elif ref_mono < self._velocity_quiesce_until_mono:
+            pause_mode = "velocity_pause"
+
+        if pause_mode is not None and self.net_position == Decimal("0"):
+            return None, None, Decimal("0"), Decimal("0"), pause_mode
+
+        # Avellaneda-Stoikov reservation price anchored on L1/L2 microprice + adaptive markout spread padding
+        fair_cents = self._compute_fair_price_cents(self.orderbook, mid_cents)
         sigma = self._estimate_volatility_cents()
         q = float(self.net_position)
-        reservation_cents = mid_cents - (q * self.cfg.gamma * (sigma ** 2))
-        spread_cents = max(self.cfg.min_spread_cents, self.cfg.gamma * (sigma ** 2) + 2.0)
+        reservation_cents = fair_cents - (q * self.cfg.gamma * (sigma ** 2))
+        markout_pad = (
+            self.markout_tracker.get_adaptive_spread_padding_cents(
+                horizon_seconds=15.0,
+                adverse_threshold_cents=self.cfg.markout_adverse_threshold_cents,
+                max_padding_cents=self.cfg.markout_max_padding_cents,
+            )
+            if self.cfg.markout_adaptive_spread_enabled
+            else 0
+        )
+        spread_cents = max(self.cfg.min_spread_cents, self.cfg.gamma * (sigma ** 2) + 2.0) + float(markout_pad)
 
         res_dollars = Decimal(str(round(reservation_cents / 100.0, 4)))
         half_spread_dollars = Decimal(str(round((spread_cents / 2.0) / 100.0, 4)))
@@ -840,6 +1008,17 @@ class PolymarketUSMarketMaker:
                 Decimal(str(math.floor(float(self.cfg.max_position_contracts) * self.cfg.max_quote_position_ratio))),
             )
             max_single_quote = min(max_single_quote, ratio_cap)
+
+        if pause_mode is not None:
+            abs_pos = abs(self.net_position)
+            exit_qty = min(max_single_quote, abs_pos)
+            if self.net_position > 0:
+                if ask_px is None or exit_qty <= Decimal("0"):
+                    return None, None, Decimal("0"), Decimal("0"), pause_mode
+                return None, ask_px, Decimal("0"), exit_qty, pause_mode
+            if bid_px is None or exit_qty <= Decimal("0"):
+                return None, None, Decimal("0"), Decimal("0"), pause_mode
+            return bid_px, None, exit_qty, Decimal("0"), pause_mode
 
         bid_qty = Decimal("0")
         if bid_px is not None:
@@ -1077,6 +1256,17 @@ class PolymarketUSMarketMaker:
                 await self._sync_side("buy", None, Decimal("0"))
                 await self._sync_side("sell", None, Decimal("0"))
                 return "private_ws_gap"
+
+        # Evaluate due 5s/15s/30s fill markouts even when the orderbook has been quiet between WS ticks
+        if (
+            self.orderbook is not None
+            and self.orderbook.best_bid is not None
+            and self.orderbook.best_ask is not None
+            and self.orderbook.best_bid < self.orderbook.best_ask
+            and not self.is_book_stale()
+        ):
+            live_mid_cents = float((self.orderbook.best_bid + self.orderbook.best_ask) * Decimal("50"))
+            self._evaluate_markouts(live_mid_cents)
 
         bid_px, ask_px, bid_qty, ask_qty, mode = self.compute_target_quotes()
 
