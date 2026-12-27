@@ -164,11 +164,9 @@ def _compact_market_raw(mkt: Dict[str, Any]) -> Dict[str, Any]:
     if "feeCoefficient" in mkt:
         compact["feeCoefficient"] = mkt["feeCoefficient"]
     raw_sides = mkt.get("marketSides")
-    if isinstance(raw_sides, list):
+    if isinstance(raw_sides, list) and all(isinstance(side, dict) for side in raw_sides):
         compact_sides: List[Dict[str, Any]] = []
         for side in raw_sides:
-            if not isinstance(side, dict):
-                continue
             entry: Dict[str, Any] = {
                 "description": side.get("description"),
                 "long": side.get("long"),

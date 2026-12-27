@@ -619,5 +619,21 @@ class TestLiveEmpiricalDiscoveryQuirks:
         assert "logo" not in raw["marketSides"][0]["team"]
         assert raw["marketSides"][0]["team"]["displayAbbreviation"] == "ATL"
 
+        # Malformed 3-element marketSides with a non-dict item MUST NOT be laundered into a 2-side match
+        from utils.polymarket_us_discovery import match_kalshi_to_polymarket_us
+
+        corrupt_mkt = dict(bloated_mkt)
+        corrupt_mkt["slug"] = "aec-nba-atl-sa-2026-12-27-corrupt"
+        corrupt_mkt["marketSides"] = [*bloated_mkt["marketSides"], "unexpected-non-dict"]
+        corrupt_candidates = extract_markets_from_events(
+            [{"slug": "ev-bad", "title": "NBA Hawks vs Spurs", "markets": [corrupt_mkt]}],
+            leagues=("nba",),
+            moneyline_only=True,
+            now=now,
+        )
+        assert len(corrupt_candidates) == 1
+        assert "marketSides" not in corrupt_candidates[0].raw
+        assert match_kalshi_to_polymarket_us("KXNBAGAME-26DEC27ATLSAS-ATL", corrupt_candidates) is None
+
         compose_text = (pathlib.Path(__file__).resolve().parents[3] / "docker-compose.yml").read_text()
         assert compose_text.count("mem_limit:") == 4
