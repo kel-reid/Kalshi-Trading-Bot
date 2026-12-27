@@ -7,7 +7,7 @@ variable "region" {
 variable "droplet_size" {
   type        = string
   description = "Droplet size slug"
-  default     = "s-1vcpu-1gb" # Minimal/cheapest plan, perfectly sized for a single trading bot
+  default     = "s-1vcpu-2gb" # 2 GB RAM for kalshi-bot, polymarket-bot, kalshi-recorder, and postgres
 }
 
 variable "ssh_key_name" {

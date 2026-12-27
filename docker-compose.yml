@@ -3,6 +3,7 @@ services:
     image: postgres:16-alpine
     container_name: kalshi-bot-db
     restart: always
+    mem_limit: 256m
     environment:
       POSTGRES_DB: ${DB_NAME:-kalshi_bot}
       POSTGRES_USER: ${DB_USER:-postgres}
@@ -21,6 +22,7 @@ services:
     image: ghcr.io/kel-reid/kalshi-trading-bot:latest
     container_name: kalshi-bot
     restart: always
+    mem_limit: 512m
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -125,6 +127,7 @@ services:
     image: ghcr.io/kel-reid/kalshi-trading-bot:latest
     container_name: polymarket-bot
     restart: on-failure
+    mem_limit: 384m
     ports:
       - "127.0.0.1:8001:8000"
     environment:
@@ -173,6 +176,7 @@ services:
     image: ghcr.io/kel-reid/kalshi-trading-bot:latest
     container_name: kalshi-recorder
     restart: unless-stopped
+    mem_limit: 384m
     entrypoint:
       - "python"
       - "scripts/record_market_data.py"
