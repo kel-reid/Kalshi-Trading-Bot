@@ -497,7 +497,6 @@ async def main():
         ENVIRONMENT,
         TARGET_TICKER,
         RISK_GAMMA,
-        MIN_SPREAD,
         ORDER_SIZE,
         ORDER_DOLLARS,
         MAX_CONCURRENT_MARKETS,
@@ -601,7 +600,6 @@ async def main():
         bot = AvellanedaStoikovBot(
             ticker=ticker,
             gamma=RISK_GAMMA,
-            min_spread=MIN_SPREAD,
             order_size=ORDER_SIZE,
             order_dollars=ORDER_DOLLARS,
             max_hedge_inventory=MAX_HEDGE_INVENTORY,
@@ -711,7 +709,6 @@ async def main():
         AvellanedaStoikovBot(
             ticker=t,
             gamma=RISK_GAMMA,
-            min_spread=MIN_SPREAD,
             order_size=per_market_order_size,
             order_dollars=per_market_order_dollars,
             max_hedge_inventory=per_market_max_hedge,
@@ -1005,7 +1002,6 @@ async def main():
                     new_bot = AvellanedaStoikovBot(
                         ticker=replacement,
                         gamma=RISK_GAMMA,
-                        min_spread=MIN_SPREAD,
                         order_size=per_market_order_size,
                         order_dollars=per_market_order_dollars,
                         max_hedge_inventory=per_market_max_hedge,
