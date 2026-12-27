@@ -116,6 +116,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Also discover and record synchronized Polymarket CLOB top-of-book ticks.",
     )
     parser.add_argument(
+        "--include-polymarket-us",
+        action="store_true",
+        help="Also pair Kalshi markets with Polymarket US and shadow-log cross-venue spreads/arb edges.",
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -153,6 +158,7 @@ async def run_cli(args: argparse.Namespace) -> int:
         flush_rows=args.flush_rows,
         flush_interval_seconds=args.flush_interval,
         include_polymarket=args.include_polymarket,
+        include_polymarket_us=args.include_polymarket_us,
     )
 
     loop = asyncio.get_running_loop()

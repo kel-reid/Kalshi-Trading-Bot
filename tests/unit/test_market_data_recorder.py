@@ -250,7 +250,7 @@ async def test_recorder_captures_ordered_book_deltas_trades_and_polymarket(tmp_p
     assert len(written) == 3
     assert recorder.stats.dropped_malformed["book"] == 1
     assert recorder.stats.dropped_malformed["trades"] == 1
-    assert recorder.stats.rows_flushed == {"book": 2, "trades": 1, "polymarket": 1}
+    assert recorder.stats.rows_flushed == {"book": 2, "trades": 1, "polymarket": 1, "cross_venue": 0}
 
     by_stream = {p.parent.name.split("=", 1)[1]: p for p in written}
 
