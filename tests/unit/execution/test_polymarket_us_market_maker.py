@@ -12,6 +12,7 @@ import asyncio
 import datetime
 from decimal import Decimal
 import logging
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1032,7 +1033,12 @@ class TestPR112ReviewHardening:
         priv_ws = _FlakyPrivWS()
         bot = PolymarketUSMarketMaker(
             gw,
-            PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False),
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                post_fill_pause_seconds=0.0,
+                dry_run=False,
+            ),
             private_ws=priv_ws,
         )
         assert await bot.hydrate_state() is True
@@ -1143,7 +1149,12 @@ class TestPR112ReviewHardening:
         priv_ws = _StubPrivWS()
         bot = PolymarketUSMarketMaker(
             gw,
-            PolymarketUSBotConfig(market_slug=slug, tick_size=Decimal("0.001"), dry_run=False),
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                post_fill_pause_seconds=0.0,
+                dry_run=False,
+            ),
             private_ws=priv_ws,
         )
         assert await bot.hydrate_state() is True
@@ -1424,3 +1435,661 @@ class TestPR112ReviewHardening:
         assert sl_order[0] == "place_ioc"
         assert sl_order[1][0] == "alert"
         assert "underwater stop-loss" in sl_order[1][1]
+
+
+class TestPolymarketUSAdverseSelectionShields:
+    """Step 2 / PR #116: Post-fill pause, price velocity breaker, L1/L2 microprice, and markout padding."""
+
+    @pytest.mark.asyncio
+    async def test_post_fill_pause_inventory_aware_and_underwater_bypass(self):
+        slug = "aec-nba-lal-bos-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.495", best_ask="0.505")
+        cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            order_size=Decimal("5"),
+            max_position_contracts=Decimal("10"),
+            post_fill_pause_seconds=12.0,
+            position_tighten_cents=5.0,
+            position_stop_loss_cents=8.0,
+            price_velocity_threshold_cents=0.0,  # isolate post-fill pause
+            dry_run=False,
+        )
+        bot = PolymarketUSMarketMaker(gw, cfg)
+        assert await bot.hydrate_state() is True
+
+        # Place initial two-sided resting quotes
+        assert await bot.execute_quote_cycle() == "normal"
+        assert bot.active_bid_id is not None
+        assert bot.active_ask_id is not None
+
+        # 1. Opening BUY fill (+3 YES @ 50c) triggers post_fill_pause:
+        #    accumulating BID must be cancelled/suppressed while strictly reducing ASK stays active
+        bot.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-pfp-1",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.500"},
+                    "order": {"id": "ord-pfp-1", "marketSlug": slug, "intent": "ORDER_INTENT_BUY_LONG"},
+                }
+            }
+        })
+        assert bot.net_position == Decimal("3")
+        bid_px, ask_px, bid_qty, ask_qty, mode = bot.compute_target_quotes()
+        assert mode == "post_fill_pause"
+        assert bid_px is None and bid_qty == Decimal("0")
+        assert ask_px is not None and ask_qty == Decimal("3")
+
+        # Live execute_quote_cycle cancels the resting bid while keeping reducing ask
+        gw.cancel_order.reset_mock()
+        old_bid_id = bot.active_bid_id
+        assert await bot.execute_quote_cycle() == "post_fill_pause"
+        assert bot.active_bid_id is None
+        gw.cancel_order.assert_any_call(old_bid_id, slug)
+
+        # 2. Underwater tighten (>=5c) and stop_loss (>=8c) MUST bypass post_fill_pause
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.440"}, "qty": "20"}],
+                "offers": [{"px": {"value": "0.450"}, "qty": "20"}],
+            }
+        })  # mid = 44.5c -> 5.5c underwater
+        _, t_ask, _, t_qty, t_mode = bot.compute_target_quotes()
+        assert t_mode == "tighten"
+        assert t_ask == Decimal("0.450") and t_qty == Decimal("3")
+
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.410"}, "qty": "20"}],
+                "offers": [{"px": {"value": "0.420"}, "qty": "20"}],
+            }
+        })  # mid = 41.5c -> 8.5c underwater
+        _, sl_ask, _, sl_qty, sl_mode = bot.compute_target_quotes()
+        assert sl_mode == "stop_loss"
+        assert sl_ask == Decimal("0.410") and sl_qty == Decimal("3")
+
+        # 3. Closing SELL fill flattens inventory to 0 -> post_fill_pause withdraws BOTH sides
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.495"}, "qty": "20"}],
+                "offers": [{"px": {"value": "0.505"}, "qty": "20"}],
+            }
+        })
+        bot.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-pfp-2",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.500"},
+                    "order": {"id": "ord-pfp-2", "marketSlug": slug, "intent": "ORDER_INTENT_SELL_LONG"},
+                }
+            }
+        })
+        assert bot.net_position == Decimal("0")
+        b_flat, a_flat, bq_flat, aq_flat, m_flat = bot.compute_target_quotes()
+        assert m_flat == "post_fill_pause"
+        assert b_flat is None and a_flat is None
+        assert bq_flat == Decimal("0") and aq_flat == Decimal("0")
+
+        # 4. Once post_fill_pause_seconds elapses, normal two-sided quoting resumes
+        now_after = bot._last_fill_mono + 12.5
+        bot._last_bid_update_mono = now_after
+        bot._last_ask_update_mono = now_after
+        b_res, a_res, bq_res, aq_res, m_res = bot.compute_target_quotes(now_mono=now_after)
+        assert m_res == "normal"
+        assert b_res is not None and a_res is not None
+        assert bq_res > Decimal("0") and aq_res > Decimal("0")
+
+    @pytest.mark.asyncio
+    async def test_price_velocity_circuit_breaker_quiesce_and_no_retrigger_extension(self):
+        from utils.metrics import SAFEGUARD_EVENTS_TOTAL
+
+        slug = "aec-nba-den-phx-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.495", best_ask="0.505")
+        cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            order_size=Decimal("5"),
+            max_position_contracts=Decimal("10"),
+            post_fill_pause_seconds=0.0,
+            price_velocity_threshold_cents=4.0,
+            price_velocity_window_seconds=20.0,
+            price_velocity_quiesce_seconds=30.0,
+            dry_run=True,
+        )
+        bot = PolymarketUSMarketMaker(gw, cfg)
+        assert await bot.hydrate_state() is True
+
+        before_count = SAFEGUARD_EVENTS_TOTAL.labels(safeguard="price_velocity", ticker=slug)._value.get()
+
+        # Controlled monotonic clock: start at t=1000.0 with mid=50.0c, jump to mid=54.5c at t=1005.0 (+4.5c >= 4.0c)
+        t0 = 1000.0
+        bot._velocity_min_dq.clear()
+        bot._velocity_max_dq.clear()
+        bot._velocity_quiesce_until_mono = 0.0
+        bot._last_bid_update_mono = t0
+        bot._last_ask_update_mono = t0
+        bot._record_mid_from_book(bot.orderbook, now_mono=t0, now_wall=1700000000.0)
+        assert bot.compute_target_quotes(now_mono=t0)[4] == "normal"
+
+        # Jump +4.5c in 5s -> triggers 30s quiesce ending at t=1035.0
+        t1 = t0 + 5.0
+        bot.orderbook = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=slug,
+            bids=[NormalizedBookLevel(price_dollars=Decimal("0.540"), quantity=Decimal("20"))],
+            asks=[NormalizedBookLevel(price_dollars=Decimal("0.550"), quantity=Decimal("20"))],
+        )
+        bot._last_bid_update_mono = t1
+        bot._last_ask_update_mono = t1
+        bot._record_mid_from_book(bot.orderbook, now_mono=t1, now_wall=1700000005.0)
+        assert bot._velocity_quiesce_until_mono == pytest.approx(t1 + 30.0, abs=1e-6)
+        assert len(bot._velocity_min_dq) == 0 and len(bot._velocity_max_dq) == 0  # cleared on breach
+        after_count = SAFEGUARD_EVENTS_TOTAL.labels(safeguard="price_velocity", ticker=slug)._value.get()
+        assert after_count == before_count + 1
+
+        # While flat during quiesce -> both sides withdrawn
+        b, a, bq, aq, mode = bot.compute_target_quotes(now_mono=t1 + 1.0)
+        assert mode == "velocity_pause"
+        assert b is None and a is None and bq == Decimal("0") and aq == Decimal("0")
+
+        # Subsequent flat ticks during quiesce MUST NOT extend quiesce_until past t1 + 30.0
+        t_mid = t1 + 10.0
+        bot._last_bid_update_mono = t_mid
+        bot._last_ask_update_mono = t_mid
+        bot._record_mid_from_book(bot.orderbook, now_mono=t_mid, now_wall=1700000015.0)
+        assert bot._velocity_quiesce_until_mono == pytest.approx(t1 + 30.0, abs=1e-6)
+
+        # If holding long inventory during velocity_pause -> suppress bid, keep strictly reducing ask
+        bot.net_position = Decimal("3")
+        bot.pnl_tracker.record_fill(slug, "buy", "yes", 3, 54.0)
+        b_inv, a_inv, bq_inv, aq_inv, m_inv = bot.compute_target_quotes(now_mono=t_mid)
+        assert m_inv == "velocity_pause"
+        assert b_inv is None and bq_inv == Decimal("0")
+        assert a_inv is not None and aq_inv == Decimal("3")
+
+        # After quiesce expires at t1 + 30.5 -> normal two-sided quoting resumes
+        t_done = t1 + 30.5
+        bot._last_bid_update_mono = t_done
+        bot._last_ask_update_mono = t_done
+        b_ok, a_ok, bq_ok, aq_ok, m_ok = bot.compute_target_quotes(now_mono=t_done)
+        assert m_ok == "normal"
+        assert b_ok is not None and a_ok is not None
+
+    @pytest.mark.asyncio
+    async def test_l1_microprice_and_top_k_l2_depth_imbalance_skew_with_raw_mid_pnl_invariant(self):
+        slug = "aec-nba-gsw-lac-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+
+        cfg_skew = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            min_spread_cents=4.0,
+            microprice_enabled=True,
+            microprice_max_shift_cents=1.5,
+            l2_imbalance_levels=5,
+            l2_imbalance_max_shift_cents=1.0,
+            price_velocity_threshold_cents=0.0,
+            dry_run=True,
+        )
+        cfg_plain = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            min_spread_cents=4.0,
+            microprice_enabled=False,
+            l2_imbalance_levels=0,
+            price_velocity_threshold_cents=0.0,
+            dry_run=True,
+        )
+        bot_skew = PolymarketUSMarketMaker(gw, cfg_skew)
+        bot_plain = PolymarketUSMarketMaker(gw, cfg_plain)
+        assert await bot_skew.hydrate_state() is True
+        assert await bot_plain.hydrate_state() is True
+
+        # Unsorted WS book with heavy top-5 bid depth vs thin ask depth (arithmetic mid = 50.0c)
+        bid_heavy_msg = {
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [
+                    {"px": {"value": "0.486"}, "qty": "100"},
+                    {"px": {"value": "0.490"}, "qty": "200"},  # top bid out of order
+                    {"px": {"value": "0.488"}, "qty": "150"},
+                    {"px": {"value": "0.487"}, "qty": "100"},
+                    {"px": {"value": "0.489"}, "qty": "150"},
+                    {"px": {"value": "0.400"}, "qty": "9999"},  # 6th level ignored by top-5
+                ],
+                "offers": [
+                    {"px": {"value": "0.514"}, "qty": "5"},
+                    {"px": {"value": "0.510"}, "qty": "5"},  # top ask out of order
+                    {"px": {"value": "0.512"}, "qty": "5"},
+                    {"px": {"value": "0.511"}, "qty": "5"},
+                    {"px": {"value": "0.513"}, "qty": "5"},
+                ],
+            }
+        }
+        bot_skew.handle_public_ws_message(bid_heavy_msg)
+        bot_plain.handle_public_ws_message(bid_heavy_msg)
+
+        # Arithmetic midpoint invariant preserved in PnLTracker (must remain 50.0c, NOT skewed fair price!)
+        assert bot_skew.pnl_tracker.get_or_create_market(slug).last_mid_price == pytest.approx(50.0, abs=1e-4)
+
+        b_plain, a_plain, _, _, _ = bot_plain.compute_target_quotes()
+        b_bid_heavy, a_bid_heavy, _, _, _ = bot_skew.compute_target_quotes()
+        assert b_bid_heavy is not None and b_plain is not None
+        assert a_bid_heavy is not None and a_plain is not None
+        # Bid-heavy book shifts reservation UP -> higher bid AND higher ask than plain midpoint
+        assert b_bid_heavy > b_plain
+        assert a_bid_heavy > a_plain
+
+        # Flip to heavy ask depth -> shifts reservation DOWN -> lower bid AND lower ask
+        ask_heavy_msg = {
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [
+                    {"px": {"value": "0.490"}, "qty": "5"},
+                    {"px": {"value": "0.489"}, "qty": "5"},
+                ],
+                "offers": [
+                    {"px": {"value": "0.510"}, "qty": "250"},
+                    {"px": {"value": "0.511"}, "qty": "250"},
+                ],
+            }
+        }
+        bot_skew.handle_public_ws_message(ask_heavy_msg)
+        b_ask_heavy, a_ask_heavy, _, _, _ = bot_skew.compute_target_quotes()
+        assert b_ask_heavy is not None and a_ask_heavy is not None
+        assert b_ask_heavy < b_plain
+        assert a_ask_heavy < a_plain
+
+    @pytest.mark.asyncio
+    async def test_markout_tracker_settles_and_widens_spread_on_adverse_fills(self, caplog):
+        slug = "aec-nba-nyk-mia-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.495", best_ask="0.505")
+        cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            min_spread_cents=4.0,
+            post_fill_pause_seconds=0.0,
+            price_velocity_threshold_cents=0.0,
+            microprice_enabled=False,
+            l2_imbalance_levels=0,
+            markout_adaptive_spread_enabled=True,
+            markout_adverse_threshold_cents=-1.0,
+            markout_max_padding_cents=4,
+            markout_min_samples=3,
+            dry_run=True,
+        )
+        bot = PolymarketUSMarketMaker(gw, cfg)
+        assert await bot.hydrate_state() is True
+
+        # Baseline spread before any markout samples
+        b_base, a_base, _, _, m_base = bot.compute_target_quotes()
+        assert m_base == "normal"
+        assert b_base is not None and a_base is not None
+        base_width = a_base - b_base
+
+        # Record 3 toxic BUY fills @ 54.0c backdated 20s ago so 5s & 15s horizons are immediately due
+        t_fill = time.time() - 20.0
+        for idx in range(3):
+            assert bot.markout_tracker.record_fill(
+                ticker=slug,
+                action="buy",
+                side="yes",
+                fill_price_cents=54.0,
+                count=2.0,
+                timestamp=t_fill,
+                fill_identity=f"toxic-fill-{idx}",
+            ) is True
+
+        # Quiet book: execute_quote_cycle() evaluates due markouts against live mid (50.0c -> -4.0c markout!)
+        # Excess adverse = |-4.0 - (-1.0)| = 3.0c -> adaptive spread padding = +3c!
+        with caplog.at_level("INFO", logger="PolymarketUSMarketMaker"):
+            mode = await bot.execute_quote_cycle()
+        assert mode == "normal"
+        assert any("[MARKOUT]" in rec.message for rec in caplog.records)
+        assert bot.markout_tracker.get_rolling_markout(horizon_seconds=15.0) == pytest.approx(-4.0, abs=1e-4)
+
+        b_padded, a_padded, _, _, _ = bot.compute_target_quotes()
+        assert b_padded is not None and a_padded is not None
+        padded_width = a_padded - b_padded
+        assert padded_width > base_width
+        # +3c spread padding widens ask-bid by ~$0.030
+        assert padded_width - base_width >= Decimal("0.025")
+
+        # Disabling markout_adaptive_spread_enabled removes padding immediately
+        bot.cfg = PolymarketUSBotConfig(
+            market_slug=slug,
+            tick_size=Decimal("0.001"),
+            min_spread_cents=4.0,
+            post_fill_pause_seconds=0.0,
+            price_velocity_threshold_cents=0.0,
+            microprice_enabled=False,
+            l2_imbalance_levels=0,
+            markout_adaptive_spread_enabled=False,
+            dry_run=True,
+        )
+        b_off, a_off, _, _, _ = bot.compute_target_quotes()
+        assert b_off is not None and a_off is not None
+        assert (a_off - b_off) == base_width
+
+    def test_shield_env_vars_wired_in_config_and_docker_compose(self):
+        import pathlib
+        import config
+
+        expected_vars = (
+            "POLYMARKET_POST_FILL_PAUSE_SECONDS",
+            "POLYMARKET_PRICE_VELOCITY_THRESHOLD_CENTS",
+            "POLYMARKET_PRICE_VELOCITY_WINDOW_SECONDS",
+            "POLYMARKET_PRICE_VELOCITY_QUIESCE_SECONDS",
+            "POLYMARKET_MICROPRICE_ENABLED",
+            "POLYMARKET_MICROPRICE_MAX_SHIFT_CENTS",
+            "POLYMARKET_L2_IMBALANCE_LEVELS",
+            "POLYMARKET_L2_IMBALANCE_MAX_SHIFT_CENTS",
+            "POLYMARKET_MARKOUT_ADAPTIVE_SPREAD_ENABLED",
+            "POLYMARKET_MARKOUT_ADVERSE_THRESHOLD_CENTS",
+            "POLYMARKET_MARKOUT_MAX_PADDING_CENTS",
+            "POLYMARKET_MARKOUT_MIN_SAMPLES",
+        )
+        compose_text = (pathlib.Path(__file__).resolve().parents[3] / "docker-compose.yml").read_text()
+        for var in expected_vars:
+            assert hasattr(config, var), f"Missing {var} in config.py"
+            assert var in compose_text, f"Missing {var} in docker-compose.yml"
+
+    @pytest.mark.asyncio
+    async def test_velocity_breaker_retains_extrema_across_high_frequency_ticks(self):
+        slug = "aec-nba-dal-sas-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.495", best_ask="0.505")
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                post_fill_pause_seconds=0.0,
+                price_velocity_threshold_cents=4.0,
+                price_velocity_window_seconds=20.0,
+                price_velocity_quiesce_seconds=30.0,
+                dry_run=True,
+            ),
+        )
+        assert await bot.hydrate_state() is True
+        bot._velocity_min_dq.clear()
+        bot._velocity_max_dq.clear()
+        bot._velocity_quiesce_until_mono = 0.0
+
+        # t=0: 50.0c, t=1: 52.0c, then 300 identical 52.0c updates across t=2..14, then t=15: 54.0c
+        t0 = 2000.0
+        bot._update_velocity_breaker(50.0, t0)
+        bot._update_velocity_breaker(52.0, t0 + 1.0)
+        for i in range(300):
+            bot._update_velocity_breaker(52.0, t0 + 2.0 + (i * 12.0 / 300.0))
+        # Coalescing keeps deque memory tiny while preserving the 50.0c extremum from t0
+        assert len(bot._velocity_min_dq) <= 2
+        assert bot._velocity_min_dq[0][1] == pytest.approx(50.0)
+        assert bot._velocity_quiesce_until_mono == 0.0
+
+        # At t=15s (still within 20s window), 54.0c completes the 4.0c move and MUST trigger!
+        bot._update_velocity_breaker(54.0, t0 + 15.0)
+        assert bot._velocity_quiesce_until_mono == pytest.approx(t0 + 45.0, abs=1e-6)
+
+    @pytest.mark.asyncio
+    async def test_markout_metrics_clear_and_reset_padding_gauge_when_samples_expire(self):
+        from utils.metrics import KALSHI_FILL_MARKOUT_CENTS, KALSHI_MARKOUT_SPREAD_PADDING_CENTS
+
+        slug = "aec-nba-mil-atl-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.495", best_ask="0.505")
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                markout_adaptive_spread_enabled=True,
+                markout_adverse_threshold_cents=-1.0,
+                markout_max_padding_cents=4,
+                markout_min_samples=3,
+                dry_run=True,
+            ),
+        )
+        assert await bot.hydrate_state() is True
+
+        t_fill = 1700000000.0
+        for idx in range(3):
+            bot.markout_tracker.record_fill(
+                ticker=slug,
+                action="buy",
+                side="yes",
+                fill_price_cents=54.0,
+                count=2.0,
+                timestamp=t_fill,
+                fill_identity=f"exp-fill-{idx}",
+            )
+
+        # At t_fill + 20s, 5s & 15s horizons settle at -4.0c -> padding = 3c published to Prometheus
+        bot._evaluate_markouts(50.0, now_wall=t_fill + 20.0)
+        assert KALSHI_MARKOUT_SPREAD_PADDING_CENTS.labels(ticker=slug)._value.get() == 3.0
+        assert (slug, "15s") in KALSHI_FILL_MARKOUT_CENTS._metrics
+        assert KALSHI_FILL_MARKOUT_CENTS.labels(ticker=slug, horizon="15s")._value.get() == pytest.approx(-4.0)
+
+        # Advance past max_age_seconds (1800s) with NO new fills -> settled=[] MUST still refresh gauges!
+        bot._evaluate_markouts(50.0, now_wall=t_fill + 2000.0)
+        assert KALSHI_MARKOUT_SPREAD_PADDING_CENTS.labels(ticker=slug)._value.get() == 0.0
+        assert (slug, "5s") not in KALSHI_FILL_MARKOUT_CENTS._metrics
+        assert (slug, "15s") not in KALSHI_FILL_MARKOUT_CENTS._metrics
+
+    @pytest.mark.asyncio
+    async def test_synthetic_bbo_placeholder_excluded_from_microprice_and_l2_skew(self):
+        slug = "aec-nba-chi-ind-2026-12-26-v2"
+        gw = _make_gateway(best_bid="0.490", best_ask="0.510")
+        bot = PolymarketUSMarketMaker(
+            gw,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                microprice_enabled=True,
+                microprice_max_shift_cents=1.5,
+                l2_imbalance_levels=5,
+                l2_imbalance_max_shift_cents=1.0,
+                price_velocity_threshold_cents=0.0,
+                dry_run=True,
+            ),
+        )
+        assert await bot.hydrate_state() is True
+
+        # Populate balanced real L2 depth: 50 on bid, 50 on ask -> fair = 50.0c
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.490"}, "qty": "50"}],
+                "offers": [{"px": {"value": "0.510"}, "qty": "50"}],
+            }
+        })
+        assert bot._bid_depth_real is True and bot._ask_depth_real is True
+        assert bot._compute_fair_price_cents(bot.orderbook, 50.0) == pytest.approx(50.0, abs=1e-6)
+
+        # Bid-only lightweight BBO tick inserts synthetic qty=1 on bids while retaining qty=50 on asks:
+        # fair price MUST remain raw arithmetic midpoint 50.0c (NOT skewed to ~48.08c!)
+        bot.handle_public_ws_message({
+            "marketDataLite": {
+                "marketSlug": slug,
+                "bestBid": "0.490",
+            }
+        })
+        assert bot._bid_depth_real is False and bot._ask_depth_real is True
+        assert bot._compute_fair_price_cents(bot.orderbook, 50.0) == pytest.approx(50.0, abs=1e-6)
+
+        # Once a full L2 bid snapshot arrives again, real depth skew resumes cleanly
+        bot.handle_public_ws_message({
+            "marketData": {
+                "marketSlug": slug,
+                "bids": [{"px": {"value": "0.490"}, "qty": "200"}],
+            }
+        })
+        assert bot._bid_depth_real is True and bot._ask_depth_real is True
+        assert bot._compute_fair_price_cents(bot.orderbook, 50.0) > 50.5
+
+    @pytest.mark.asyncio
+    async def test_pause_exit_rechecks_inventory_after_cancel_long_and_short(self):
+        slug = "aec-nba-okc-min-2026-12-26-v2"
+
+        # --- Long case 1: old resting ask fills completely during replace-cancel -> suppress new sell ---
+        gw_long_flat = _make_gateway(best_bid="0.495", best_ask="0.505")
+        bot_lf = PolymarketUSMarketMaker(
+            gw_long_flat,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                order_size=Decimal("5"),
+                max_position_contracts=Decimal("10"),
+                post_fill_pause_seconds=12.0,
+                price_velocity_threshold_cents=0.0,
+                dry_run=False,
+            ),
+        )
+        assert await bot_lf.hydrate_state() is True
+        # Open +3 long via WS fill (arms post_fill_pause) while a 5-contract ask is resting
+        bot_lf.active_ask_id = "old-ask-5"
+        bot_lf.active_ask_price = Decimal("0.520")
+        bot_lf.active_ask_qty = Decimal("5")
+        bot_lf.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-long-open-1",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.500"},
+                    "order": {"id": "ord-lo-1", "marketSlug": slug, "intent": "ORDER_INTENT_BUY_LONG"},
+                }
+            }
+        })
+        assert bot_lf.net_position == Decimal("3")
+
+        def _cancel_flattens_long(oid, mkt):
+            bot_lf.handle_private_ws_message({
+                "orderSubscriptionUpdate": {
+                    "execution": {
+                        "id": "exec-long-flat-1",
+                        "lastShares": "3",
+                        "lastPx": {"value": "0.520"},
+                        "order": {"id": oid, "marketSlug": slug, "intent": "ORDER_INTENT_SELL_LONG"},
+                    }
+                }
+            })
+            return True
+
+        gw_long_flat.cancel_order.side_effect = _cancel_flattens_long
+        mode = await bot_lf.execute_quote_cycle()
+        assert mode == "post_fill_pause"
+        assert bot_lf.net_position == Decimal("0")
+        gw_long_flat.place_order.assert_not_called()
+
+        # --- Long case 2: partial fill (1 of 3) during replace-cancel -> clamp new sell to 2 ---
+        gw_long_part = _make_gateway(best_bid="0.495", best_ask="0.505")
+        bot_lp = PolymarketUSMarketMaker(
+            gw_long_part,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                order_size=Decimal("5"),
+                max_position_contracts=Decimal("10"),
+                post_fill_pause_seconds=12.0,
+                price_velocity_threshold_cents=0.0,
+                dry_run=False,
+            ),
+        )
+        assert await bot_lp.hydrate_state() is True
+        bot_lp.active_ask_id = "old-ask-part"
+        bot_lp.active_ask_price = Decimal("0.520")
+        bot_lp.active_ask_qty = Decimal("5")
+        bot_lp.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-long-open-2",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.500"},
+                    "order": {"id": "ord-lo-2", "marketSlug": slug, "intent": "ORDER_INTENT_BUY_LONG"},
+                }
+            }
+        })
+
+        def _cancel_partial_long(oid, mkt):
+            bot_lp.handle_private_ws_message({
+                "orderSubscriptionUpdate": {
+                    "execution": {
+                        "id": "exec-long-part-1",
+                        "lastShares": "1",
+                        "lastPx": {"value": "0.520"},
+                        "order": {"id": oid, "marketSlug": slug, "intent": "ORDER_INTENT_SELL_LONG"},
+                    }
+                }
+            })
+            return True
+
+        gw_long_part.cancel_order.side_effect = _cancel_partial_long
+        mode_lp = await bot_lp.execute_quote_cycle()
+        assert mode_lp == "post_fill_pause"
+        gw_long_part.place_order.assert_called_once()
+        req_lp = gw_long_part.place_order.call_args.args[0]
+        assert req_lp.action == "sell"
+        assert req_lp.quantity == Decimal("2")
+
+        # --- Short case: symmetric partial fill (2 of 3) during replace-cancel -> clamp new buy to 1 ---
+        gw_short = _make_gateway(best_bid="0.495", best_ask="0.505")
+        bot_sp = PolymarketUSMarketMaker(
+            gw_short,
+            PolymarketUSBotConfig(
+                market_slug=slug,
+                tick_size=Decimal("0.001"),
+                order_size=Decimal("5"),
+                max_position_contracts=Decimal("10"),
+                post_fill_pause_seconds=12.0,
+                price_velocity_threshold_cents=0.0,
+                dry_run=False,
+            ),
+        )
+        assert await bot_sp.hydrate_state() is True
+        bot_sp.active_bid_id = "old-bid-5"
+        bot_sp.active_bid_price = Decimal("0.480")
+        bot_sp.active_bid_qty = Decimal("5")
+        bot_sp.active_ask_id = "old-ask-accum"
+        bot_sp.active_ask_price = Decimal("0.510")
+        bot_sp.active_ask_qty = Decimal("5")
+        bot_sp.handle_private_ws_message({
+            "orderSubscriptionUpdate": {
+                "execution": {
+                    "id": "exec-short-open-1",
+                    "lastShares": "3",
+                    "lastPx": {"value": "0.500"},
+                    "order": {"id": "ord-so-1", "marketSlug": slug, "intent": "ORDER_INTENT_SELL_LONG"},
+                }
+            }
+        })
+        assert bot_sp.net_position == Decimal("-3")
+
+        cancel_order_seq = []
+
+        def _cancel_partial_short(oid, mkt):
+            cancel_order_seq.append(oid)
+            if oid == "old-bid-5":
+                bot_sp.handle_private_ws_message({
+                    "orderSubscriptionUpdate": {
+                        "execution": {
+                            "id": "exec-short-part-1",
+                            "lastShares": "2",
+                            "lastPx": {"value": "0.480"},
+                            "order": {"id": oid, "marketSlug": slug, "intent": "ORDER_INTENT_BUY_LONG"},
+                        }
+                    }
+                })
+            return True
+
+        gw_short.cancel_order.side_effect = _cancel_partial_short
+        mode_sp = await bot_sp.execute_quote_cycle()
+        assert mode_sp == "post_fill_pause"
+        # Accumulating ask MUST be cancelled before the reducing bid replace-cancel runs
+        assert cancel_order_seq == ["old-ask-accum", "old-bid-5"]
+        gw_short.place_order.assert_called_once()
+        req_sp = gw_short.place_order.call_args.args[0]
+        assert req_sp.action == "buy"
+        assert req_sp.quantity == Decimal("1")
