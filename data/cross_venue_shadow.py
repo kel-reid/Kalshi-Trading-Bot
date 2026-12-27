@@ -17,6 +17,7 @@ Strict Read-Only Guarantee:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import datetime
 from decimal import Decimal, InvalidOperation
 import math
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -26,7 +27,22 @@ from strategy.dynamic_spread import (
     DEFAULT_KALSHI_MAKER_FEE_RATE,
     calculate_fee_cents,
 )
-from utils.polymarket_us_discovery import PolymarketUSMatch
+
+
+@dataclass(frozen=True)
+class PolymarketUSMatch:
+    """Resolved 1-to-1 pairing between a Kalshi sports ticker and a Polymarket US market."""
+
+    kalshi_ticker: str
+    pm_slug: str
+    league: str
+    target_is_long: bool
+    long_team: str
+    short_team: str
+    tick_size: Decimal
+    fee_coefficient: float
+    game_start_time: Optional[datetime.datetime]
+    end_time: Optional[datetime.datetime]
 
 
 def _to_decimal(raw: Any) -> Optional[Decimal]:
@@ -247,10 +263,30 @@ def parse_polymarket_us_ws_bbo(
     return None
 
 
-def _fee_cents_or_zero(price_cents: float, fee_rate: float) -> float:
+def _kalshi_fee_cents(price_cents: float, fee_rate: float) -> float:
+    """Kalshi quadratic fee in cents (clamped to Kalshi's [1, 99]c domain via calculate_fee_cents)."""
     if not math.isfinite(fee_rate) or fee_rate <= 0.0:
         return 0.0
     return calculate_fee_cents(price_cents, fee_rate=fee_rate)
+
+
+def _pm_us_fee_cents(price_cents: float, fee_rate: float) -> float:
+    """
+    Polymarket US quadratic fee in cents over its full sub-cent price domain (0, 100):
+        fee_cents = fee_rate * p * (100 - p) / 100
+    Does not clamp sub-cent prices (<1c or >99c) to [1, 99].
+    """
+    if (
+        not isinstance(price_cents, (int, float))
+        or isinstance(price_cents, bool)
+        or not math.isfinite(price_cents)
+        or price_cents <= 0.0
+        or price_cents >= 100.0
+    ):
+        return 0.0
+    if not math.isfinite(fee_rate) or fee_rate <= 0.0:
+        return 0.0
+    return max(0.0, round(fee_rate * float(price_cents) * (100.0 - float(price_cents)) / 100.0, 4))
 
 
 def compute_cross_venue_snapshot(
@@ -298,16 +334,16 @@ def compute_cross_venue_snapshot(
     arb_buy_k_gross = round(pm_bid - k_ask, 4)
     arb_buy_k_net = round(
         arb_buy_k_gross
-        - _fee_cents_or_zero(k_ask, kalshi_taker_fee_rate)
-        - _fee_cents_or_zero(pm_bid, pm_taker_fee_rate),
+        - _kalshi_fee_cents(k_ask, kalshi_taker_fee_rate)
+        - _pm_us_fee_cents(pm_bid, pm_taker_fee_rate),
         4,
     )
     # Direction B: Buy PM-US YES @ pm_ask + Sell Kalshi YES @ k_bid (equiv. Buy Kalshi NO @ 100 - k_bid)
     arb_buy_pm_gross = round(k_bid - pm_ask, 4)
     arb_buy_pm_net = round(
         arb_buy_pm_gross
-        - _fee_cents_or_zero(100.0 - k_bid, kalshi_taker_fee_rate)
-        - _fee_cents_or_zero(pm_ask, pm_taker_fee_rate),
+        - _kalshi_fee_cents(100.0 - k_bid, kalshi_taker_fee_rate)
+        - _pm_us_fee_cents(pm_ask, pm_taker_fee_rate),
         4,
     )
     best_taker_arb_net = round(max(arb_buy_k_net, arb_buy_pm_net), 4)
@@ -315,14 +351,14 @@ def compute_cross_venue_snapshot(
     # 2. Hedged Market Making: Make on Kalshi (maker fee) -> Hedge Taker on Polymarket US (API taker fee)
     mm_k_buy_hedge_pm = round(
         (pm_bid - k_bid)
-        - _fee_cents_or_zero(k_bid, kalshi_maker_fee_rate)
-        - _fee_cents_or_zero(pm_bid, pm_taker_fee_rate),
+        - _kalshi_fee_cents(k_bid, kalshi_maker_fee_rate)
+        - _pm_us_fee_cents(pm_bid, pm_taker_fee_rate),
         4,
     )
     mm_k_sell_hedge_pm = round(
         (k_ask - pm_ask)
-        - _fee_cents_or_zero(100.0 - k_ask, kalshi_maker_fee_rate)
-        - _fee_cents_or_zero(pm_ask, pm_taker_fee_rate),
+        - _kalshi_fee_cents(100.0 - k_ask, kalshi_maker_fee_rate)
+        - _pm_us_fee_cents(pm_ask, pm_taker_fee_rate),
         4,
     )
     best_make_k_hedge_pm = round(max(mm_k_buy_hedge_pm, mm_k_sell_hedge_pm), 4)
@@ -330,14 +366,14 @@ def compute_cross_venue_snapshot(
     # 3. Hedged Market Making: Make on Polymarket US (0c maker fee) -> Hedge Taker on Kalshi (taker fee)
     mm_pm_buy_hedge_k = round(
         (k_bid - pm_bid)
-        - _fee_cents_or_zero(pm_bid, pm_maker_fee_rate)
-        - _fee_cents_or_zero(100.0 - k_bid, kalshi_taker_fee_rate),
+        - _pm_us_fee_cents(pm_bid, pm_maker_fee_rate)
+        - _kalshi_fee_cents(100.0 - k_bid, kalshi_taker_fee_rate),
         4,
     )
     mm_pm_sell_hedge_k = round(
         (pm_ask - k_ask)
-        - _fee_cents_or_zero(pm_ask, pm_maker_fee_rate)
-        - _fee_cents_or_zero(k_ask, kalshi_taker_fee_rate),
+        - _pm_us_fee_cents(pm_ask, pm_maker_fee_rate)
+        - _kalshi_fee_cents(k_ask, kalshi_taker_fee_rate),
         4,
     )
     best_make_pm_hedge_k = round(max(mm_pm_buy_hedge_k, mm_pm_sell_hedge_k), 4)
@@ -355,14 +391,14 @@ def compute_cross_venue_snapshot(
         "k_ask_size": kalshi_book.ask_size,
         "k_mid": k_mid,
         "k_spread": k_spread,
-        "k_age_ms": int(round(k_age_s * 1000.0)),
+        "k_age_ms": round(k_age_s * 1000.0),
         "pm_bid": pm_bid,
         "pm_bid_size": pm_book.bid_size,
         "pm_ask": pm_ask,
         "pm_ask_size": pm_book.ask_size,
         "pm_mid": pm_mid,
         "pm_spread": pm_spread,
-        "pm_age_ms": int(round(pm_age_s * 1000.0)),
+        "pm_age_ms": round(pm_age_s * 1000.0),
         "mid_diff_cents": mid_diff,
         "arb_buy_k_sell_pm_gross": arb_buy_k_gross,
         "arb_buy_k_sell_pm_net": arb_buy_k_net,

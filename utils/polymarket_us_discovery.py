@@ -16,6 +16,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from data.cross_venue_shadow import PolymarketUSMatch
 from execution.polymarket_us_client import PolymarketUSClient
 from utils.polymarket_discovery import _outcome_matches_team, parse_kalshi_sports_ticker
 
@@ -391,22 +392,6 @@ def discover_polymarket_us_markets(
     )
 
 
-@dataclass(frozen=True)
-class PolymarketUSMatch:
-    """Resolved 1-to-1 pairing between a Kalshi sports ticker and a Polymarket US market."""
-
-    kalshi_ticker: str
-    pm_slug: str
-    league: str
-    target_is_long: bool
-    long_team: str
-    short_team: str
-    tick_size: Decimal
-    fee_coefficient: float
-    game_start_time: Optional[datetime.datetime]
-    end_time: Optional[datetime.datetime]
-
-
 def _extract_pm_us_side_text(side: Dict[str, Any]) -> Tuple[str, str]:
     """
     Returns (display_label, matching_haystack) for a Polymarket US `marketSides` entry.
@@ -596,8 +581,8 @@ def fetch_polymarket_us_top_of_book(
         or book.best_bid >= book.best_ask
     ):
         return None
-    top_b = max(book.bids, key=lambda l: l.price_dollars) if book.bids else None
-    top_a = min(book.asks, key=lambda l: l.price_dollars) if book.asks else None
+    top_b = max(book.bids, key=lambda lvl: lvl.price_dollars) if book.bids else None
+    top_a = min(book.asks, key=lambda lvl: lvl.price_dollars) if book.asks else None
     return (
         round(float(book.best_bid * Decimal("100")), 4),
         round(float(book.best_ask * Decimal("100")), 4),

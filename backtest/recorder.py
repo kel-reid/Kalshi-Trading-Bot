@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from data.cross_venue_shadow import (
     CROSS_VENUE_FIELDS,
     DEFAULT_PM_US_API_TAKER_FEE_RATE,
+    PolymarketUSMatch,
     VenueTopOfBook,
     align_polymarket_us_book,
     compute_cross_venue_snapshot,
@@ -39,7 +40,6 @@ from data.orderbook_manager import (
     _normalize_qty,
 )
 from data.polymarket_feed import PolymarketFeed, PolymarketTopOfBook
-from utils.polymarket_us_discovery import PolymarketUSMatch
 
 logger = logging.getLogger("MarketDataRecorder")
 
@@ -1018,10 +1018,12 @@ class MarketDataRecorder:
                 else None
             )
 
+            discovery_now = datetime.fromtimestamp(float(self._clock_ms()) / 1000.0, tz=timezone.utc)
             matches = await discover_polymarket_us_matches_async(
                 self._pm_us_client,
                 self.tickers,
                 gateway_base_url=POLYMARKET_US_GATEWAY_BASE_URL,
+                now=discovery_now,
             )
             if self._stop_event.is_set():
                 return

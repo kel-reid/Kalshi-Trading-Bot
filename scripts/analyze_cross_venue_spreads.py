@@ -34,7 +34,7 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     if len(sorted_vals) == 1:
         return float(sorted_vals[0])
     rank = (pct / 100.0) * (len(sorted_vals) - 1)
-    lo = int(math.floor(rank))
+    lo = math.floor(rank)
     hi = min(len(sorted_vals) - 1, lo + 1)
     frac = rank - lo
     return round(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]), 4)
@@ -57,25 +57,35 @@ def load_cross_venue_rows(
             if not path.is_file() or path.name.startswith("."):
                 continue
             if path.suffix == ".jsonl":
-                with path.open("r", encoding="utf-8") as fh:
-                    for line in fh:
-                        text = line.strip()
-                        if not text:
-                            continue
-                        try:
-                            rec = json.loads(text)
+                try:
+                    with path.open("r", encoding="utf-8") as fh:
+                        for line_no, line in enumerate(fh, start=1):
+                            text = line.strip()
+                            if not text:
+                                continue
+                            try:
+                                rec = json.loads(text)
+                            except json.JSONDecodeError as exc:
+                                raise RuntimeError(
+                                    f"Corrupt JSONL in {path} at line {line_no}: {exc}"
+                                ) from exc
                             if isinstance(rec, dict):
                                 rows.append(rec)
-                        except json.JSONDecodeError:
-                            continue
+                except OSError as exc:
+                    raise RuntimeError(f"Failed to read JSONL partition {path}: {exc}") from exc
             elif path.suffix == ".parquet":
                 try:
                     import pyarrow.parquet as pq  # type: ignore[import-untyped]
-
+                except ImportError as exc:
+                    raise RuntimeError(
+                        f"Cannot read Parquet partition {path}: pyarrow is not installed. "
+                        "Install backtest extras with `pip install -e '.[backtest]'`."
+                    ) from exc
+                try:
                     table = pq.read_table(path)
                     rows.extend(table.to_pylist())
-                except Exception:
-                    continue
+                except Exception as exc:
+                    raise RuntimeError(f"Failed to read Parquet partition {path}: {exc}") from exc
     rows.sort(key=lambda r: int(r.get("ts_ms") or 0))
     return rows
 
@@ -192,7 +202,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary instead of text.")
     args = parser.parse_args(argv)
 
-    rows = load_cross_venue_rows(args.data_dir, date_filter=args.date)
+    try:
+        rows = load_cross_venue_rows(args.data_dir, date_filter=args.date)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     summary = summarize_rows(rows)
     if args.as_json:
         print(json.dumps(summary, indent=2))

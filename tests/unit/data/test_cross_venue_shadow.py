@@ -362,9 +362,29 @@ class TestRecorderCrossVenueAndAnalyzer:
         assert recorder.stats.rows_recorded["cross_venue"] == 2
         assert any("[CROSS-VENUE EDGE]" in rec.message for rec in caplog.records)
 
-        # Per-side freshness guard: advance 15s and send ONLY bids on PM-US -> ask is stale so NO row emitted!
+        # Per-side freshness guard: advance 15s and refresh BOTH Kalshi books so ONLY PM-US ask is stale!
         clock_val["ts_ms"] += 15000
         clock_val["mono"] += 15.0
+        await recorder.handle_kalshi_message(
+            {
+                "type": "orderbook_snapshot",
+                "msg": {
+                    "market_ticker": "KXNBAGAME-26DEC27ATLSAS-ATL",
+                    "yes": [[31, 10]],
+                    "no": [[67, 12]],
+                },
+            }
+        )
+        await recorder.handle_kalshi_message(
+            {
+                "type": "orderbook_snapshot",
+                "msg": {
+                    "market_ticker": "KXNBAGAME-26DEC27ATLSAS-SAS",
+                    "yes": [[66, 15]],
+                    "no": [[32, 14]],
+                },
+            }
+        )
         recorder.handle_polymarket_us_ws_message(
             {
                 "marketData": {
@@ -373,14 +393,25 @@ class TestRecorderCrossVenueAndAnalyzer:
                 }
             }
         )
-        assert recorder.stats.rows_recorded["cross_venue"] == 2  # stale opposite side blocked!
+        assert recorder.stats.rows_recorded["cross_venue"] == 2  # stale PM-US ask still blocks even with fresh Kalshi!
+
+        # Once the PM-US ask refreshes too, recording resumes for both paired tickers
+        recorder.handle_polymarket_us_ws_message(
+            {
+                "marketData": {
+                    "marketSlug": "aec-nba-atl-sa-2026-12-27-v2",
+                    "offers": [{"px": {"value": "0.387"}, "qty": "25"}],
+                }
+            }
+        )
+        assert recorder.stats.rows_recorded["cross_venue"] == 4
 
         recorder.writer.flush_all(raise_on_error=True)
 
         # Verify offline analyzer reads and summarizes the flushed JSONL partition cleanly
         rows = load_cross_venue_rows(tmp_path)
-        assert len(rows) == 2
-        by_ticker = {r["kalshi_ticker"]: r for r in rows}
+        assert len(rows) == 4
+        by_ticker = {r["kalshi_ticker"]: r for r in rows[:2]}
         assert by_ticker["KXNBAGAME-26DEC27ATLSAS-ATL"]["target_is_long"] is True
         assert by_ticker["KXNBAGAME-26DEC27ATLSAS-ATL"]["pm_bid"] == pytest.approx(38.0)
         assert by_ticker["KXNBAGAME-26DEC27ATLSAS-ATL"]["best_taker_arb_net"] > 1.0
@@ -390,8 +421,8 @@ class TestRecorderCrossVenueAndAnalyzer:
         assert by_ticker["KXNBAGAME-26DEC27ATLSAS-SAS"]["best_taker_arb_net"] > 0.5
 
         summary = summarize_rows(rows)
-        assert summary["total_snapshots"] == 2
-        assert summary["overall"]["pure_taker_arb"]["pos_count"] == 2
+        assert summary["total_snapshots"] == 4
+        assert summary["overall"]["pure_taker_arb"]["pos_count"] == 4
         report = format_report(summary)
         assert "Kalshi <-> Polymarket US Cross-Venue Shadow Report" in report
         assert "KXNBAGAME-26DEC27ATLSAS-ATL" in report
@@ -411,7 +442,9 @@ class TestRecorderCrossVenueAndAnalyzer:
 
         slug = "aec-nba-atl-sa-2026-12-27-v2"
         ticker = "KXNBAGAME-26DEC27ATLSAS-ATL"
-        clock_val = {"ts_ms": 1798387200000, "mono": 500.0}
+        # Freeze both recorder & discovery time inside the fixture's valid window (2026-12-27 15:00 UTC)
+        frozen_ts_ms = int(datetime.datetime(2026, 12, 27, 15, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        clock_val = {"ts_ms": frozen_ts_ms, "mono": 500.0}
 
         pm_client = MagicMock()
         pm_client.list_events.return_value = [
@@ -514,3 +547,66 @@ class TestRecorderCrossVenueAndAnalyzer:
         assert len(flushed) >= 1
         assert flushed[0]["kalshi_ticker"] == ticker
         assert flushed[0]["pm_slug"] == slug
+
+    def test_pm_us_subcent_fee_is_not_clamped_to_kalshi_domain(self):
+        from data.cross_venue_shadow import _kalshi_fee_cents, _pm_us_fee_cents
+
+        # Sub-cent Polymarket US prices (0.1c and 99.9c) use exact quadratic formula: 0.0695 * 0.1 * 99.9 / 100 = 0.0069c
+        assert _pm_us_fee_cents(0.1, DEFAULT_PM_US_API_TAKER_FEE_RATE) == pytest.approx(0.0069, abs=1e-4)
+        assert _pm_us_fee_cents(99.9, DEFAULT_PM_US_API_TAKER_FEE_RATE) == pytest.approx(0.0069, abs=1e-4)
+        # Kalshi fee helper preserves [1, 99] clamping separately
+        assert _kalshi_fee_cents(0.1, DEFAULT_KALSHI_FEE_RATE) == pytest.approx(0.0693, abs=1e-4)
+
+    def test_analyzer_reports_missing_pyarrow_and_corrupt_files_instead_of_silently_skipping(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        import builtins
+        from scripts.analyze_cross_venue_spreads import main as analyzer_main
+
+        part_dir = tmp_path / "date=2026-12-27" / "stream=cross_venue"
+        part_dir.mkdir(parents=True)
+        bad_parquet = part_dir / "part-1.parquet"
+        bad_parquet.write_bytes(b"not-a-valid-parquet-file")
+
+        # 1. Simulate missing pyarrow -> must raise RuntimeError naming the file and exit 1
+        real_import = builtins.__import__
+
+        def _block_pyarrow(name, *args, **kwargs):
+            if name == "pyarrow" or name.startswith("pyarrow."):
+                raise ImportError("No module named 'pyarrow'")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _block_pyarrow)
+        with pytest.raises(RuntimeError, match="pyarrow is not installed"):
+            load_cross_venue_rows(tmp_path)
+
+        exit_code = analyzer_main(["--data-dir", str(tmp_path)])
+        assert exit_code == 1
+        err_out = capsys.readouterr().err
+        assert str(bad_parquet) in err_out
+        assert "pyarrow" in err_out
+
+        # 2. Restore real import; corrupt JSONL partition also fails explicitly with file path
+        monkeypatch.setattr(builtins, "__import__", real_import)
+        bad_parquet.unlink()
+        bad_jsonl = part_dir / "part-2.jsonl"
+        bad_jsonl.write_text("{corrupt json\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Corrupt JSONL"):
+            load_cross_venue_rows(tmp_path)
+        assert analyzer_main(["--data-dir", str(tmp_path)]) == 1
+
+    def test_importing_recorder_does_not_transitively_load_polymarket_us_client(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, backtest.recorder; print('execution.polymarket_us_client' in sys.modules)",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout.strip() == "False"
