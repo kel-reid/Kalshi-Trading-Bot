@@ -214,6 +214,9 @@ async def run_polymarket_us_orchestrator() -> None:
         POLYMARKET_TARGET_SLUG,
         POLYMARKET_US_GATEWAY_BASE_URL,
         POLYMARKET_US_TRADING_BASE_URL,
+        get_polymarket_min_spread_cents,
+        get_polymarket_position_stop_loss_cents,
+        get_polymarket_position_tighten_cents,
     )
     from execution.polymarket_us_client import PolymarketUSClient
     from strategy.polymarket_us_market_maker import (
@@ -349,20 +352,25 @@ async def run_polymarket_us_orchestrator() -> None:
             continue
 
         bots: list[PolymarketUSMarketMaker] = []
+        slot_summaries: list[str] = []
         for cand in candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]:
+            league_key = cand.slug if cand.league == "custom" else (cand.league or cand.slug)
+            slot_min_spread = get_polymarket_min_spread_cents(league_key)
+            slot_tighten = get_polymarket_position_tighten_cents(league_key)
+            slot_stop_loss = get_polymarket_position_stop_loss_cents(league_key)
             cfg = PolymarketUSBotConfig(
                 market_slug=cand.slug,
                 tick_size=cand.tick_size,
                 gamma=POLYMARKET_RISK_GAMMA,
-                min_spread_cents=POLYMARKET_MIN_SPREAD_CENTS,
+                min_spread_cents=slot_min_spread,
                 order_size=Decimal(str(POLYMARKET_ORDER_SIZE)),
                 order_dollars=Decimal(str(POLYMARKET_ORDER_DOLLARS)),
                 max_position_contracts=Decimal(str(POLYMARKET_MAX_POSITION_CONTRACTS)),
                 max_quote_position_ratio=POLYMARKET_MAX_QUOTE_POSITION_RATIO,
                 danger_price_low_cents=POLYMARKET_DANGER_PRICE_LOW,
                 danger_price_high_cents=POLYMARKET_DANGER_PRICE_HIGH,
-                position_tighten_cents=POLYMARKET_POSITION_TIGHTEN_CENTS,
-                position_stop_loss_cents=POLYMARKET_POSITION_STOP_LOSS_CENTS,
+                position_tighten_cents=slot_tighten,
+                position_stop_loss_cents=slot_stop_loss,
                 max_session_loss_cents=POLYMARKET_MAX_SESSION_LOSS_CENTS,
                 expiration_buffer_minutes=POLYMARKET_EXPIRATION_BUFFER_MINUTES,
                 post_fill_pause_seconds=POLYMARKET_POST_FILL_PAUSE_SECONDS,
@@ -388,9 +396,12 @@ async def run_polymarket_us_orchestrator() -> None:
                     heartbeat_path="/tmp/bot_heartbeat",
                 )
             )
+            slot_summaries.append(
+                f"{cand.slug} (spread={slot_min_spread:.1f}c, tighten={slot_tighten:.1f}c, stop={slot_stop_loss:.1f}c)"
+            )
 
         slot_slugs = [b.market_slug for b in bots]
-        print(f"Launching {len(bots)} Polymarket US slot(s): {slot_slugs}")
+        print(f"Launching {len(bots)} Polymarket US slot(s): {', '.join(slot_summaries)}")
         await send_alert(
             f"Polymarket US Bot started ({mode_label}) on {len(bots)} slot(s): {', '.join(slot_slugs)} "
             f"| order_dollars=${POLYMARKET_ORDER_DOLLARS:.2f} | session_stop=-${POLYMARKET_MAX_SESSION_LOSS_CENTS / 100.0:.2f}",
@@ -486,7 +497,6 @@ async def main():
         ENVIRONMENT,
         TARGET_TICKER,
         RISK_GAMMA,
-        MIN_SPREAD,
         ORDER_SIZE,
         ORDER_DOLLARS,
         MAX_CONCURRENT_MARKETS,
@@ -590,7 +600,6 @@ async def main():
         bot = AvellanedaStoikovBot(
             ticker=ticker,
             gamma=RISK_GAMMA,
-            min_spread=MIN_SPREAD,
             order_size=ORDER_SIZE,
             order_dollars=ORDER_DOLLARS,
             max_hedge_inventory=MAX_HEDGE_INVENTORY,
@@ -700,7 +709,6 @@ async def main():
         AvellanedaStoikovBot(
             ticker=t,
             gamma=RISK_GAMMA,
-            min_spread=MIN_SPREAD,
             order_size=per_market_order_size,
             order_dollars=per_market_order_dollars,
             max_hedge_inventory=per_market_max_hedge,
@@ -994,7 +1002,6 @@ async def main():
                     new_bot = AvellanedaStoikovBot(
                         ticker=replacement,
                         gamma=RISK_GAMMA,
-                        min_spread=MIN_SPREAD,
                         order_size=per_market_order_size,
                         order_dollars=per_market_order_dollars,
                         max_hedge_inventory=per_market_max_hedge,

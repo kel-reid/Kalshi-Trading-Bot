@@ -896,9 +896,9 @@ class PolymarketUSMarketMaker:
 
     def _check_underwater_state(self, mid_cents: float) -> str:
         """
-        Evaluates per-position underwater thresholds:
-        - Returns 'stop_loss' when adverse excursion >= position_stop_loss_cents
-        - Returns 'tighten' when adverse excursion >= position_tighten_cents
+        Evaluates per-position underwater thresholds (0 disables the corresponding guard):
+        - Returns 'stop_loss' when position_stop_loss_cents > 0 and adverse excursion >= position_stop_loss_cents
+        - Returns 'tighten' when position_tighten_cents > 0 and adverse excursion >= position_tighten_cents
         - Returns 'normal' otherwise
         """
         if self.net_position == Decimal("0"):
@@ -910,9 +910,9 @@ class PolymarketUSMarketMaker:
         total_cnt = sum(l.count for l in costed_lots)
         avg_entry = sum(l.price_cents * l.count for l in costed_lots) / total_cnt
         adverse = (avg_entry - mid_cents) if self.net_position > 0 else (mid_cents - avg_entry)
-        if adverse >= self.cfg.position_stop_loss_cents:
+        if self.cfg.position_stop_loss_cents > 0.0 and adverse >= self.cfg.position_stop_loss_cents:
             return "stop_loss"
-        if adverse >= self.cfg.position_tighten_cents:
+        if self.cfg.position_tighten_cents > 0.0 and adverse >= self.cfg.position_tighten_cents:
             return "tighten"
         return "normal"
 

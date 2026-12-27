@@ -68,6 +68,10 @@ from config import (
     MAX_SESSION_LOSS_CENTS,
     POSITION_TIGHTEN_CENTS_PER_CONTRACT,
     POSITION_STOP_LOSS_CENTS_PER_CONTRACT,
+    get_min_spread_for_ticker,
+    get_min_dynamic_spread_for_ticker,
+    get_position_tighten_cents_for_ticker,
+    get_position_stop_loss_cents_for_ticker,
     POST_FILL_PAUSE_SECONDS,
     PRICE_VELOCITY_THRESHOLD_CENTS,
     PRICE_VELOCITY_WINDOW_SECONDS,
@@ -223,8 +227,17 @@ class AvellanedaStoikovBot:
         active_tickers_provider: Optional[Any] = None,
     ):
         self.ticker = ticker
+        self._explicit_min_spread = min_spread is not None
+        self._explicit_min_dynamic_spread = min_dynamic_spread_cents is not None
+        self._explicit_position_tighten = position_tighten_cents_per_contract is not None
+        self._explicit_position_stop_loss = position_stop_loss_cents_per_contract is not None
+
         self.gamma = gamma if gamma is not None else RISK_GAMMA
-        self.min_spread = min_spread if min_spread is not None else MIN_SPREAD
+        self.min_spread = (
+            min_spread
+            if min_spread is not None
+            else get_min_spread_for_ticker(ticker, default=MIN_SPREAD)
+        )
         self.order_size = order_size if order_size is not None else ORDER_SIZE
         self.max_order_contracts = max(1, int(max_order_contracts)) if max_order_contracts is not None else MAX_ORDER_CONTRACTS
         self.max_hedge_inventory = max(5, int(max_hedge_inventory)) if max_hedge_inventory is not None else MAX_HEDGE_INVENTORY
@@ -244,12 +257,12 @@ class AvellanedaStoikovBot:
         self.position_tighten_cents_per_contract = (
             max(0.0, float(position_tighten_cents_per_contract))
             if position_tighten_cents_per_contract is not None
-            else POSITION_TIGHTEN_CENTS_PER_CONTRACT
+            else get_position_tighten_cents_for_ticker(ticker, default=POSITION_TIGHTEN_CENTS_PER_CONTRACT)
         )
         self.position_stop_loss_cents_per_contract = (
             max(0.0, float(position_stop_loss_cents_per_contract))
             if position_stop_loss_cents_per_contract is not None
-            else POSITION_STOP_LOSS_CENTS_PER_CONTRACT
+            else get_position_stop_loss_cents_for_ticker(ticker, default=POSITION_STOP_LOSS_CENTS_PER_CONTRACT)
         )
         self.allow_off_slate_exit = bool(allow_off_slate_exit)
         self.slate_preference = slate_preference if slate_preference is not None else self.target_preference
@@ -293,7 +306,7 @@ class AvellanedaStoikovBot:
         self.min_dynamic_spread_cents = (
             int(min_dynamic_spread_cents)
             if min_dynamic_spread_cents is not None
-            else MIN_DYNAMIC_SPREAD_CENTS
+            else get_min_dynamic_spread_for_ticker(ticker, default=MIN_DYNAMIC_SPREAD_CENTS)
         )
         self.max_dynamic_spread_cents = (
             int(max_dynamic_spread_cents)
@@ -3805,6 +3818,7 @@ class AvellanedaStoikovBot:
             logger.error(f"Aborting rotation: fill or unconfirmed position during anchor teardown for {old_ticker}.")
             return False
         self.ticker = new_ticker
+        self._apply_league_parameters(new_ticker)
         set_owned_ticker = getattr(self.inv_manager, "set_prometheus_owned_ticker", None)
         if callable(set_owned_ticker):
             set_owned_ticker(new_ticker)
@@ -3850,6 +3864,46 @@ class AvellanedaStoikovBot:
         logger.info(f"Market rotation complete. Now trading {new_ticker} on Shard {self.exchange_index}.")
         await send_alert(f"Market Rotated: Switched target from {old_ticker} to active market {new_ticker}.")
         return True
+
+    def _apply_league_parameters(self, ticker: str) -> None:
+        """
+        Refreshes sport-specific spread and underwater exit thresholds for `ticker`
+        whenever those fields were not explicitly pinned by the caller (e.g., on
+        in-place rotation from an NFL market to an NBA market).
+        """
+        prev = (
+            self.min_spread,
+            self.min_dynamic_spread_cents,
+            self.position_tighten_cents_per_contract,
+            self.position_stop_loss_cents_per_contract,
+        )
+        if not self._explicit_min_spread:
+            self.min_spread = get_min_spread_for_ticker(ticker, default=MIN_SPREAD)
+        if not self._explicit_min_dynamic_spread:
+            self.min_dynamic_spread_cents = get_min_dynamic_spread_for_ticker(
+                ticker, default=MIN_DYNAMIC_SPREAD_CENTS
+            )
+        if not self._explicit_position_tighten:
+            self.position_tighten_cents_per_contract = get_position_tighten_cents_for_ticker(
+                ticker, default=POSITION_TIGHTEN_CENTS_PER_CONTRACT
+            )
+        if not self._explicit_position_stop_loss:
+            self.position_stop_loss_cents_per_contract = get_position_stop_loss_cents_for_ticker(
+                ticker, default=POSITION_STOP_LOSS_CENTS_PER_CONTRACT
+            )
+        curr = (
+            self.min_spread,
+            self.min_dynamic_spread_cents,
+            self.position_tighten_cents_per_contract,
+            self.position_stop_loss_cents_per_contract,
+        )
+        if curr != prev:
+            logger.info(
+                f"Applied league overrides for {ticker}: min_spread={self.min_spread}c, "
+                f"min_dynamic_spread={self.min_dynamic_spread_cents}c, "
+                f"tighten={self.position_tighten_cents_per_contract:.1f}c, "
+                f"stop_loss={self.position_stop_loss_cents_per_contract:.1f}c"
+            )
 
     async def _maybe_recheck_slate(self, now: float) -> bool:
         """

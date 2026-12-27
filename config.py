@@ -1,6 +1,7 @@
 import math
 import os
 from pathlib import Path
+import re
 from typing import Optional
 from dotenv import load_dotenv
 
@@ -202,20 +203,43 @@ SPORT_EXPIRATION_BUFFERS_MINUTES = {
 }
 
 
+# Precompiled bounded league matchers (hardcoded literals avoid dynamic regex construction
+# and reject non-sports substring collisions such as "KXSTOCK_NFLX-26DEC27" or "FOOKXNFL").
+_SPORT_LEAGUE_PATTERNS = (
+    # Check NCAAF/CFB before NFL so NCAAF tickers never match NFL
+    ("NCAAF", re.compile(r"(?<![A-Z0-9])(?:KX(?:NCAAF|CFB)|(?:NCAAF|CFB)(?![A-Z0-9]))")),
+    ("NBA", re.compile(r"(?<![A-Z0-9])(?:KXNBA|NBA(?![A-Z0-9]))")),
+    ("MLB", re.compile(r"(?<![A-Z0-9])(?:KXMLB|MLB(?![A-Z0-9]))")),
+    ("NFL", re.compile(r"(?<![A-Z0-9])(?:KXNFL|NFL(?![A-Z0-9]))")),
+)
+
+
+def _resolve_sport_league(identifier: Optional[str]) -> Optional[str]:
+    """
+    Resolves a Kalshi ticker (e.g. KXNBAGAME-..., KXNFLGAME-...), Polymarket US slug
+    (e.g. aec-nba-..., aec-nfl-...), or league name ('nba', 'nfl') to a canonical
+    uppercase league code ('NBA', 'NFL', 'MLB', 'NCAAF'), or None if unrecognized.
+    """
+    if not identifier:
+        return None
+    upper = str(identifier).strip().upper()
+    if not upper:
+        return None
+    for league, pattern in _SPORT_LEAGUE_PATTERNS:
+        if pattern.search(upper):
+            return league
+    return None
+
+
 def get_expiration_buffer_seconds(ticker: Optional[str] = None) -> int:
     """
     Returns the appropriate expiration cutoff buffer in seconds based on market ticker.
-    Matches sport prefixes (e.g. KXNBA -> 15m, KXMLB -> 30m, KXNFL -> 40m, KXNCAAF/KXCFB -> 45m),
+    Matches sport prefixes (e.g. KXNBA -> 25m, KXMLB -> 30m, KXNFL -> 40m, KXNCAAF/KXCFB -> 45m),
     falling back to MIN_TIME_TO_CLOSE_SECONDS for non-sports or unspecified tickers.
     """
-    if ticker:
-        ticker_upper = str(ticker).upper()
-        # Check NCAAF/CFB first before NFL since KXNCAAF contains NCAAF
-        if any(p in ticker_upper for p in ("KXNCAAF", "KXCFB", "_NCAAF", "_CFB")):
-            return SPORT_EXPIRATION_BUFFERS_MINUTES["NCAAF"] * 60
-        for league in ("NBA", "MLB", "NFL"):
-            if f"KX{league}" in ticker_upper or f"_{league}" in ticker_upper:
-                return SPORT_EXPIRATION_BUFFERS_MINUTES[league] * 60
+    league = _resolve_sport_league(ticker)
+    if league and league in SPORT_EXPIRATION_BUFFERS_MINUTES:
+        return SPORT_EXPIRATION_BUFFERS_MINUTES[league] * 60
     return MIN_TIME_TO_CLOSE_SECONDS
 
 MAX_EXPIRATION_DAYS = _get_float_env("MAX_EXPIRATION_DAYS", 8.0) # Rolling window (days) for automated sports discovery
@@ -244,6 +268,73 @@ MAX_SESSION_LOSS_CENTS = _get_int_env("MAX_SESSION_LOSS_CENTS", 900)
 # - Stop-loss threshold: crosses spread via reduce-only IOC to cut the losing position cleanly.
 POSITION_TIGHTEN_CENTS_PER_CONTRACT = _get_float_env("POSITION_TIGHTEN_CENTS_PER_CONTRACT", 5.0, allow_zero=True)
 POSITION_STOP_LOSS_CENTS_PER_CONTRACT = _get_float_env("POSITION_STOP_LOSS_CENTS_PER_CONTRACT", 8.0, allow_zero=True)
+
+# Sport-Specific Spread & Underwater Exit Overrides (Issue #120)
+# NBA has continuous 24s possessions with routine 5-10c 60s runs that frequently mean-revert,
+# whereas NFL has discrete scoring plays where 5c/8c thresholds protect cleanly without whipsaw.
+MIN_SPREAD_NBA = _get_int_env("MIN_SPREAD_NBA", max(7, MIN_SPREAD))
+MIN_SPREAD_NFL = _get_int_env("MIN_SPREAD_NFL", MIN_SPREAD)
+MIN_DYNAMIC_SPREAD_CENTS_NBA = _get_int_env("MIN_DYNAMIC_SPREAD_CENTS_NBA", max(MIN_SPREAD_NBA, MIN_DYNAMIC_SPREAD_CENTS))
+MIN_DYNAMIC_SPREAD_CENTS_NFL = _get_int_env("MIN_DYNAMIC_SPREAD_CENTS_NFL", MIN_DYNAMIC_SPREAD_CENTS)
+_default_position_tighten_nba = (
+    max(8.0, POSITION_TIGHTEN_CENTS_PER_CONTRACT)
+    if POSITION_TIGHTEN_CENTS_PER_CONTRACT > 0.0
+    else 0.0
+)
+_default_position_stop_loss_nba = (
+    max(12.0, POSITION_STOP_LOSS_CENTS_PER_CONTRACT)
+    if POSITION_STOP_LOSS_CENTS_PER_CONTRACT > 0.0
+    else 0.0
+)
+POSITION_TIGHTEN_CENTS_NBA = _get_float_env("POSITION_TIGHTEN_CENTS_NBA", _default_position_tighten_nba, allow_zero=True)
+POSITION_TIGHTEN_CENTS_NFL = _get_float_env("POSITION_TIGHTEN_CENTS_NFL", POSITION_TIGHTEN_CENTS_PER_CONTRACT, allow_zero=True)
+POSITION_STOP_LOSS_CENTS_NBA = _get_float_env("POSITION_STOP_LOSS_CENTS_NBA", _default_position_stop_loss_nba, allow_zero=True)
+POSITION_STOP_LOSS_CENTS_NFL = _get_float_env("POSITION_STOP_LOSS_CENTS_NFL", POSITION_STOP_LOSS_CENTS_PER_CONTRACT, allow_zero=True)
+
+SPORT_MIN_SPREADS = {
+    "NBA": MIN_SPREAD_NBA,
+    "NFL": MIN_SPREAD_NFL,
+}
+SPORT_MIN_DYNAMIC_SPREADS = {
+    "NBA": MIN_DYNAMIC_SPREAD_CENTS_NBA,
+    "NFL": MIN_DYNAMIC_SPREAD_CENTS_NFL,
+}
+SPORT_POSITION_TIGHTEN_CENTS = {
+    "NBA": POSITION_TIGHTEN_CENTS_NBA,
+    "NFL": POSITION_TIGHTEN_CENTS_NFL,
+}
+SPORT_POSITION_STOP_LOSS_CENTS = {
+    "NBA": POSITION_STOP_LOSS_CENTS_NBA,
+    "NFL": POSITION_STOP_LOSS_CENTS_NFL,
+}
+
+
+def get_min_spread_for_ticker(ticker: Optional[str] = None, default: Optional[int] = None) -> int:
+    league = _resolve_sport_league(ticker)
+    if league in SPORT_MIN_SPREADS:
+        return SPORT_MIN_SPREADS[league]
+    return MIN_SPREAD if default is None else int(default)
+
+
+def get_min_dynamic_spread_for_ticker(ticker: Optional[str] = None, default: Optional[int] = None) -> int:
+    league = _resolve_sport_league(ticker)
+    if league in SPORT_MIN_DYNAMIC_SPREADS:
+        return SPORT_MIN_DYNAMIC_SPREADS[league]
+    return MIN_DYNAMIC_SPREAD_CENTS if default is None else int(default)
+
+
+def get_position_tighten_cents_for_ticker(ticker: Optional[str] = None, default: Optional[float] = None) -> float:
+    league = _resolve_sport_league(ticker)
+    if league in SPORT_POSITION_TIGHTEN_CENTS:
+        return SPORT_POSITION_TIGHTEN_CENTS[league]
+    return POSITION_TIGHTEN_CENTS_PER_CONTRACT if default is None else max(0.0, float(default))
+
+
+def get_position_stop_loss_cents_for_ticker(ticker: Optional[str] = None, default: Optional[float] = None) -> float:
+    league = _resolve_sport_league(ticker)
+    if league in SPORT_POSITION_STOP_LOSS_CENTS:
+        return SPORT_POSITION_STOP_LOSS_CENTS[league]
+    return POSITION_STOP_LOSS_CENTS_PER_CONTRACT if default is None else max(0.0, float(default))
 
 # Post-Fill Adverse Selection Protection (Seconds)
 # Pause quoting after an execution fill to allow orderbook stabilization during rapid information jumps.
@@ -306,6 +397,57 @@ POLYMARKET_DANGER_PRICE_LOW = _get_float_env("POLYMARKET_DANGER_PRICE_LOW", 30.0
 POLYMARKET_DANGER_PRICE_HIGH = _get_float_env("POLYMARKET_DANGER_PRICE_HIGH", 70.0, allow_zero=True)
 POLYMARKET_POSITION_TIGHTEN_CENTS = _get_float_env("POLYMARKET_POSITION_TIGHTEN_CENTS", 5.0, allow_zero=True)
 POLYMARKET_POSITION_STOP_LOSS_CENTS = _get_float_env("POLYMARKET_POSITION_STOP_LOSS_CENTS", 8.0, allow_zero=True)
+# Polymarket US Per-League Spread & Underwater Exit Overrides (Issue #120; 0 disables exit guards)
+POLYMARKET_MIN_SPREAD_CENTS_NBA = _get_float_env("POLYMARKET_MIN_SPREAD_CENTS_NBA", max(4.0, POLYMARKET_MIN_SPREAD_CENTS))
+POLYMARKET_MIN_SPREAD_CENTS_NFL = _get_float_env("POLYMARKET_MIN_SPREAD_CENTS_NFL", POLYMARKET_MIN_SPREAD_CENTS)
+_default_pm_tighten_nba = (
+    max(8.0, POLYMARKET_POSITION_TIGHTEN_CENTS)
+    if POLYMARKET_POSITION_TIGHTEN_CENTS > 0.0
+    else 0.0
+)
+_default_pm_stop_loss_nba = (
+    max(12.0, POLYMARKET_POSITION_STOP_LOSS_CENTS)
+    if POLYMARKET_POSITION_STOP_LOSS_CENTS > 0.0
+    else 0.0
+)
+POLYMARKET_POSITION_TIGHTEN_CENTS_NBA = _get_float_env("POLYMARKET_POSITION_TIGHTEN_CENTS_NBA", _default_pm_tighten_nba, allow_zero=True)
+POLYMARKET_POSITION_TIGHTEN_CENTS_NFL = _get_float_env("POLYMARKET_POSITION_TIGHTEN_CENTS_NFL", POLYMARKET_POSITION_TIGHTEN_CENTS, allow_zero=True)
+POLYMARKET_POSITION_STOP_LOSS_CENTS_NBA = _get_float_env("POLYMARKET_POSITION_STOP_LOSS_CENTS_NBA", _default_pm_stop_loss_nba, allow_zero=True)
+POLYMARKET_POSITION_STOP_LOSS_CENTS_NFL = _get_float_env("POLYMARKET_POSITION_STOP_LOSS_CENTS_NFL", POLYMARKET_POSITION_STOP_LOSS_CENTS, allow_zero=True)
+
+POLYMARKET_SPORT_MIN_SPREAD_CENTS = {
+    "NBA": POLYMARKET_MIN_SPREAD_CENTS_NBA,
+    "NFL": POLYMARKET_MIN_SPREAD_CENTS_NFL,
+}
+POLYMARKET_SPORT_POSITION_TIGHTEN_CENTS = {
+    "NBA": POLYMARKET_POSITION_TIGHTEN_CENTS_NBA,
+    "NFL": POLYMARKET_POSITION_TIGHTEN_CENTS_NFL,
+}
+POLYMARKET_SPORT_POSITION_STOP_LOSS_CENTS = {
+    "NBA": POLYMARKET_POSITION_STOP_LOSS_CENTS_NBA,
+    "NFL": POLYMARKET_POSITION_STOP_LOSS_CENTS_NFL,
+}
+
+
+def get_polymarket_min_spread_cents(slug_or_league: Optional[str] = None) -> float:
+    league = _resolve_sport_league(slug_or_league)
+    if league in POLYMARKET_SPORT_MIN_SPREAD_CENTS:
+        return POLYMARKET_SPORT_MIN_SPREAD_CENTS[league]
+    return POLYMARKET_MIN_SPREAD_CENTS
+
+
+def get_polymarket_position_tighten_cents(slug_or_league: Optional[str] = None) -> float:
+    league = _resolve_sport_league(slug_or_league)
+    if league in POLYMARKET_SPORT_POSITION_TIGHTEN_CENTS:
+        return POLYMARKET_SPORT_POSITION_TIGHTEN_CENTS[league]
+    return POLYMARKET_POSITION_TIGHTEN_CENTS
+
+
+def get_polymarket_position_stop_loss_cents(slug_or_league: Optional[str] = None) -> float:
+    league = _resolve_sport_league(slug_or_league)
+    if league in POLYMARKET_SPORT_POSITION_STOP_LOSS_CENTS:
+        return POLYMARKET_SPORT_POSITION_STOP_LOSS_CENTS[league]
+    return POLYMARKET_POSITION_STOP_LOSS_CENTS
 POLYMARKET_MAX_SESSION_LOSS_CENTS = _get_float_env("POLYMARKET_MAX_SESSION_LOSS_CENTS", 2500.0)
 POLYMARKET_EXPIRATION_BUFFER_MINUTES = _get_int_env("POLYMARKET_EXPIRATION_BUFFER_MINUTES", 25, allow_zero=True)
 # Polymarket US Adverse-Selection Shields (Step 2 / PR #116)
