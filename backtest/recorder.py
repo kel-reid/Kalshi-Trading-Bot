@@ -25,6 +25,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from data.cross_venue_shadow import (
+    CROSS_VENUE_FIELDS,
+    DEFAULT_PM_US_API_TAKER_FEE_RATE,
+    PolymarketUSMatch,
+    VenueTopOfBook,
+    align_polymarket_us_book,
+    compute_cross_venue_snapshot,
+    parse_polymarket_us_ws_bbo,
+)
 from data.orderbook_manager import (
     OrderbookManager,
     _normalize_price_to_cents,
@@ -76,7 +85,7 @@ POLYMARKET_FIELDS: Tuple[str, ...] = (
     "last_trade_cents",
 )
 
-_VALID_STREAMS = ("book", "trades", "polymarket")
+_VALID_STREAMS = ("book", "trades", "polymarket", "cross_venue")
 _VALID_FORMATS = ("parquet", "jsonl")
 _MAX_INT64 = (1 << 63) - 1
 
@@ -326,6 +335,42 @@ def _build_pyarrow_schemas() -> Dict[str, Any]:
                 ("last_trade_cents", pa.float64()),
             ]
         ),
+        "cross_venue": pa.schema(
+            [
+                ("ts_ms", pa.int64()),
+                ("kalshi_ticker", pa.string()),
+                ("pm_slug", pa.string()),
+                ("league", pa.string()),
+                ("target_is_long", pa.bool_()),
+                ("trigger_venue", pa.string()),
+                ("k_bid", pa.float64()),
+                ("k_bid_size", pa.float64()),
+                ("k_ask", pa.float64()),
+                ("k_ask_size", pa.float64()),
+                ("k_mid", pa.float64()),
+                ("k_spread", pa.float64()),
+                ("k_age_ms", pa.int64()),
+                ("pm_bid", pa.float64()),
+                ("pm_bid_size", pa.float64()),
+                ("pm_ask", pa.float64()),
+                ("pm_ask_size", pa.float64()),
+                ("pm_mid", pa.float64()),
+                ("pm_spread", pa.float64()),
+                ("pm_age_ms", pa.int64()),
+                ("mid_diff_cents", pa.float64()),
+                ("arb_buy_k_sell_pm_gross", pa.float64()),
+                ("arb_buy_k_sell_pm_net", pa.float64()),
+                ("arb_buy_pm_sell_k_gross", pa.float64()),
+                ("arb_buy_pm_sell_k_net", pa.float64()),
+                ("best_taker_arb_net", pa.float64()),
+                ("mm_k_buy_hedge_pm_net", pa.float64()),
+                ("mm_k_sell_hedge_pm_net", pa.float64()),
+                ("best_make_k_hedge_pm_net", pa.float64()),
+                ("mm_pm_buy_hedge_k_net", pa.float64()),
+                ("mm_pm_sell_hedge_k_net", pa.float64()),
+                ("best_make_pm_hedge_k_net", pa.float64()),
+            ]
+        ),
     }
 
 
@@ -521,9 +566,15 @@ class MarketDataRecorder:
         flush_rows: int = 2000,
         flush_interval_seconds: float = 60.0,
         include_polymarket: bool = False,
+        include_polymarket_us: bool = False,
         ws_client: Optional[Any] = None,
         polymarket_feed: Optional[PolymarketFeed] = None,
+        pm_us_client: Optional[Any] = None,
+        pm_us_ws: Optional[Any] = None,
+        pm_us_taker_fee_rate: float = DEFAULT_PM_US_API_TAKER_FEE_RATE,
+        cross_venue_max_age_seconds: float = 10.0,
         clock_ms: Optional[Callable[[], int]] = None,
+        mono_clock: Optional[Callable[[], float]] = None,
     ):
         clean_tickers = [t.strip() for t in tickers if isinstance(t, str) and t.strip()]
         if not clean_tickers:
@@ -532,8 +583,12 @@ class MarketDataRecorder:
         self.tickers: List[str] = list(dict.fromkeys(clean_tickers))
         self.ticker_set = set(self.tickers)
         self.include_polymarket = bool(include_polymarket)
+        self.include_polymarket_us = bool(include_polymarket_us)
         self.flush_interval_seconds = max(1.0, float(flush_interval_seconds))
         self._clock_ms = clock_ms or _utc_now_ms
+        self._mono_clock = mono_clock or time.monotonic
+        self.pm_us_taker_fee_rate = max(0.0, float(pm_us_taker_fee_rate))
+        self.cross_venue_max_age_seconds = max(0.1, float(cross_venue_max_age_seconds))
 
         self.writer = PartitionedStreamWriter(
             output_dir=output_dir,
@@ -548,6 +603,17 @@ class MarketDataRecorder:
         self._ws_client = ws_client
         self._polymarket_feed = polymarket_feed
         self._poly_token_to_tickers: Dict[str, List[str]] = {}
+
+        # Polymarket US cross-venue shadow logger state
+        self._pm_us_client = pm_us_client
+        self._pm_us_ws = pm_us_ws
+        self._pm_us_matches_by_ticker: Dict[str, PolymarketUSMatch] = {}
+        self._pm_us_matches_by_slug: Dict[str, List[PolymarketUSMatch]] = {}
+        self._kalshi_top_books: Dict[str, VenueTopOfBook] = {}
+        self._pm_us_raw_books: Dict[str, Dict[str, Any]] = {}
+        self._last_cv_log_mono: Dict[str, float] = {}
+        self._last_cv_opp_log_mono: Dict[str, float] = {}
+
         self._stop_event = asyncio.Event()
 
     @property
@@ -561,6 +627,143 @@ class MarketDataRecorder:
         mapped = self._poly_token_to_tickers.setdefault(poly_token_id, [])
         if kalshi_ticker not in mapped:
             mapped.append(kalshi_ticker)
+
+    def attach_polymarket_us_match(self, match: PolymarketUSMatch) -> None:
+        """Register a paired Kalshi <-> Polymarket US market for shadow spread logging."""
+        if not match or not match.kalshi_ticker or not match.pm_slug:
+            return
+        self._pm_us_matches_by_ticker[match.kalshi_ticker] = match
+        slug_matches = self._pm_us_matches_by_slug.setdefault(match.pm_slug, [])
+        if all(m.kalshi_ticker != match.kalshi_ticker for m in slug_matches):
+            slug_matches.append(match)
+
+    def _get_aligned_pm_us_book(self, match: PolymarketUSMatch) -> Optional[VenueTopOfBook]:
+        raw = self._pm_us_raw_books.get(match.pm_slug)
+        if not raw:
+            return None
+        bid_c = raw.get("bid_cents")
+        ask_c = raw.get("ask_cents")
+        bid_mono = raw.get("bid_mono")
+        ask_mono = raw.get("ask_mono")
+        if bid_c is None or ask_c is None or bid_mono is None or ask_mono is None:
+            return None
+        return align_polymarket_us_book(
+            bid_c,
+            ask_c,
+            float(raw.get("bid_size", 0.0)),
+            float(raw.get("ask_size", 0.0)),
+            target_is_long=match.target_is_long,
+            updated_mono=min(float(bid_mono), float(ask_mono)),
+        )
+
+    def _maybe_record_cross_venue(
+        self,
+        kalshi_ticker: str,
+        *,
+        trigger_venue: str,
+        now_mono: float,
+    ) -> Optional[Dict[str, Any]]:
+        match = self._pm_us_matches_by_ticker.get(kalshi_ticker)
+        if match is None:
+            return None
+        k_book = self._kalshi_top_books.get(kalshi_ticker)
+        pm_book = self._get_aligned_pm_us_book(match)
+        row = compute_cross_venue_snapshot(
+            ts_ms=int(self._clock_ms()),
+            match=match,
+            kalshi_book=k_book,
+            pm_book=pm_book,
+            trigger_venue=trigger_venue,
+            now_mono=now_mono,
+            max_age_seconds=self.cross_venue_max_age_seconds,
+            pm_taker_fee_rate=self.pm_us_taker_fee_rate,
+        )
+        if row is None:
+            return None
+
+        self.writer.append("cross_venue", row)
+
+        has_edge = (
+            row["best_taker_arb_net"] > 0.0
+            or row["best_make_k_hedge_pm_net"] > 0.0
+            or row["best_make_pm_hedge_k_net"] > 0.0
+        )
+        last_opp = self._last_cv_opp_log_mono.get(kalshi_ticker, -1e9)
+        last_hb = self._last_cv_log_mono.get(kalshi_ticker, -1e9)
+        if has_edge and (now_mono - last_opp) >= 5.0:
+            self._last_cv_opp_log_mono[kalshi_ticker] = now_mono
+            self._last_cv_log_mono[kalshi_ticker] = now_mono
+            logger.info(
+                "[CROSS-VENUE EDGE] %s <-> %s (long=%s) | K=%.1f/%.1f PM=%.2f/%.2f "
+                "| diff=%+.2fc | taker_arb=%+.2fc | makeK_hedgePM=%+.2fc | makePM_hedgeK=%+.2fc",
+                kalshi_ticker,
+                match.pm_slug,
+                match.target_is_long,
+                row["k_bid"],
+                row["k_ask"],
+                row["pm_bid"],
+                row["pm_ask"],
+                row["mid_diff_cents"],
+                row["best_taker_arb_net"],
+                row["best_make_k_hedge_pm_net"],
+                row["best_make_pm_hedge_k_net"],
+            )
+        elif (now_mono - last_hb) >= 60.0:
+            self._last_cv_log_mono[kalshi_ticker] = now_mono
+            logger.info(
+                "[CROSS-VENUE] %s <-> %s (long=%s) | K=%.1f/%.1f PM=%.2f/%.2f "
+                "| diff=%+.2fc | taker_arb=%+.2fc | makeK_hedgePM=%+.2fc | makePM_hedgeK=%+.2fc",
+                kalshi_ticker,
+                match.pm_slug,
+                match.target_is_long,
+                row["k_bid"],
+                row["k_ask"],
+                row["pm_bid"],
+                row["pm_ask"],
+                row["mid_diff_cents"],
+                row["best_taker_arb_net"],
+                row["best_make_k_hedge_pm_net"],
+                row["best_make_pm_hedge_k_net"],
+            )
+        return row
+
+    def handle_polymarket_us_ws_message(self, msg: Dict[str, Any]) -> None:
+        """Process a Polymarket US public WS marketData/marketDataLite frame for cross-venue shadow logging."""
+        parsed = parse_polymarket_us_ws_bbo(msg)
+        if parsed is None:
+            return
+        slug, bid_c, ask_c, bid_sz, ask_sz, has_bid, has_ask = parsed
+        matches = self._pm_us_matches_by_slug.get(slug)
+        if not matches:
+            return
+
+        now_mono = float(self._mono_clock())
+        state = self._pm_us_raw_books.setdefault(
+            slug,
+            {
+                "bid_cents": None,
+                "bid_size": 0.0,
+                "bid_mono": None,
+                "ask_cents": None,
+                "ask_size": 0.0,
+                "ask_mono": None,
+            },
+        )
+        if has_bid:
+            state["bid_cents"] = bid_c
+            state["bid_size"] = bid_sz if bid_c is not None else 0.0
+            state["bid_mono"] = now_mono if bid_c is not None else None
+        if has_ask:
+            state["ask_cents"] = ask_c
+            state["ask_size"] = ask_sz if ask_c is not None else 0.0
+            state["ask_mono"] = now_mono if ask_c is not None else None
+
+        for match in matches:
+            self._maybe_record_cross_venue(
+                match.kalshi_ticker,
+                trigger_venue="polymarket_us",
+                now_mono=now_mono,
+            )
 
     def _register_polymarket_callback(self, feed: PolymarketFeed) -> None:
         """
@@ -657,6 +860,23 @@ class MarketDataRecorder:
                 },
             )
 
+            now_mono = float(self._mono_clock())
+            if bid_px is not None and ask_px is not None and 0.0 < bid_px < ask_px < 100.0:
+                self._kalshi_top_books[ticker] = VenueTopOfBook(
+                    bid_cents=bid_px,
+                    ask_cents=ask_px,
+                    bid_size=bid_sz,
+                    ask_size=ask_sz,
+                    updated_mono=now_mono,
+                )
+                self._maybe_record_cross_venue(
+                    ticker,
+                    trigger_venue="kalshi",
+                    now_mono=now_mono,
+                )
+            else:
+                self._kalshi_top_books.pop(ticker, None)
+
         elif msg_type == "trade":
             ticker = payload.get("market_ticker") or payload.get("ticker")
             if not isinstance(ticker, str) or ticker.strip() not in self.ticker_set:
@@ -715,6 +935,14 @@ class MarketDataRecorder:
                 self._polymarket_feed.stop()
             except Exception:
                 pass
+        if self._pm_us_ws is not None:
+            try:
+                if hasattr(self._pm_us_ws, "_stop_requested"):
+                    self._pm_us_ws._stop_requested = True
+                if hasattr(self._pm_us_ws, "_running"):
+                    self._pm_us_ws._running = False
+            except Exception:
+                pass
 
     async def _periodic_flush_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -765,6 +993,106 @@ class MarketDataRecorder:
 
         await self._polymarket_feed.connect()
 
+    async def _run_polymarket_us_lifecycle(self) -> None:
+        """
+        Discover paired Polymarket US moneyline markets for recorded Kalshi tickers,
+        hydrate initial BBO, and stream public WS updates for shadow cross-venue logging.
+        Strictly isolated: errors never interrupt Kalshi recording.
+        """
+        from auth.polymarket_us_auth import PolymarketUSAuth
+        from config import (
+            POLYMARKET_KEY_ID,
+            POLYMARKET_SECRET_KEY,
+            POLYMARKET_US_GATEWAY_BASE_URL,
+        )
+        from data.polymarket_us_ws import DEFAULT_MARKETS_WS_URL, PolymarketUSWebSocketClient
+        from utils.polymarket_us_discovery import (
+            discover_polymarket_us_matches_async,
+            fetch_polymarket_us_top_of_book_async,
+        )
+
+        try:
+            auth = (
+                PolymarketUSAuth(key_id=POLYMARKET_KEY_ID, secret_key=POLYMARKET_SECRET_KEY)
+                if POLYMARKET_KEY_ID and POLYMARKET_SECRET_KEY
+                else None
+            )
+
+            discovery_now = datetime.fromtimestamp(float(self._clock_ms()) / 1000.0, tz=timezone.utc)
+            matches = await discover_polymarket_us_matches_async(
+                self._pm_us_client,
+                self.tickers,
+                gateway_base_url=POLYMARKET_US_GATEWAY_BASE_URL,
+                now=discovery_now,
+            )
+            if self._stop_event.is_set():
+                return
+
+            if not matches:
+                logger.info(
+                    "[RECORDER] No Polymarket US matches found for %d ticker(s); skipping cross-venue stream.",
+                    len(self.tickers),
+                )
+                return
+
+            unique_slugs: List[str] = []
+            for ticker, match in matches.items():
+                self.attach_polymarket_us_match(match)
+                if match.pm_slug not in unique_slugs:
+                    unique_slugs.append(match.pm_slug)
+                logger.info(
+                    "[RECORDER] Cross-venue paired %s <-> %s (target_is_long=%s | long=%s vs short=%s)",
+                    ticker,
+                    match.pm_slug,
+                    match.target_is_long,
+                    match.long_team,
+                    match.short_team,
+                )
+
+            # Seed initial L2 top-of-book via read-only public gateway before WS deltas arrive
+            for slug in unique_slugs:
+                if self._stop_event.is_set():
+                    return
+                try:
+                    top = await fetch_polymarket_us_top_of_book_async(
+                        slug,
+                        client=self._pm_us_client,
+                        gateway_base_url=POLYMARKET_US_GATEWAY_BASE_URL,
+                    )
+                    now_mono = float(self._mono_clock())
+                    if top is not None:
+                        bid_c, ask_c, bid_sz, ask_sz = top
+                        self._pm_us_raw_books[slug] = {
+                            "bid_cents": bid_c,
+                            "bid_size": bid_sz,
+                            "bid_mono": now_mono,
+                            "ask_cents": ask_c,
+                            "ask_size": ask_sz,
+                            "ask_mono": now_mono,
+                        }
+                        for match in self._pm_us_matches_by_slug.get(slug, []):
+                            self._maybe_record_cross_venue(
+                                match.kalshi_ticker,
+                                trigger_venue="polymarket_us",
+                                now_mono=now_mono,
+                            )
+                except Exception as exc:
+                    logger.warning("[RECORDER] Initial Polymarket US book fetch failed for %s: %s", slug, exc)
+
+            if self._pm_us_ws is None:
+                self._pm_us_ws = PolymarketUSWebSocketClient(
+                    url=DEFAULT_MARKETS_WS_URL,
+                    auth=auth,
+                    is_private=False,
+                )
+            self._pm_us_ws.add_message_handler(self.handle_polymarket_us_ws_message)
+            self._pm_us_ws.register_subscription("SUBSCRIPTION_TYPE_MARKET_DATA", unique_slugs)
+            await self._pm_us_ws.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[RECORDER] Polymarket US cross-venue lifecycle stopped due to error: %s", exc)
+
     async def run(self, duration_seconds: Optional[float] = None) -> RecorderStats:
         """
         Connect read-only to Kalshi WS (and optional Polymarket CLOB WS), record
@@ -794,7 +1122,7 @@ class MarketDataRecorder:
         logger.info(
             f"[RECORDER] Recording {len(self.tickers)} market(s): {', '.join(self.tickers)} "
             f"-> {self.writer.output_dir} (format={self.writer.output_format}, "
-            f"polymarket={self.include_polymarket})"
+            f"polymarket={self.include_polymarket}, polymarket_us={self.include_polymarket_us})"
         )
 
         try:
@@ -807,6 +1135,10 @@ class MarketDataRecorder:
             if self.include_polymarket:
                 poly_task = asyncio.create_task(self._run_polymarket_lifecycle())
                 tasks.append(poly_task)
+
+            if self.include_polymarket_us:
+                pm_us_task = asyncio.create_task(self._run_polymarket_us_lifecycle())
+                tasks.append(pm_us_task)
 
             stop_wait_task = asyncio.create_task(self._stop_event.wait())
             tasks.append(stop_wait_task)
@@ -836,6 +1168,15 @@ class MarketDataRecorder:
                     raise exc
         finally:
             self.stop()
+            if self._pm_us_ws is not None:
+                try:
+                    stop_fn = getattr(self._pm_us_ws, "stop", None)
+                    if callable(stop_fn):
+                        res = stop_fn()
+                        if asyncio.iscoroutine(res):
+                            await res
+                except Exception:
+                    pass
             for task in tasks:
                 if not task.done():
                     task.cancel()

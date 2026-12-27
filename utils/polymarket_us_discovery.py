@@ -8,14 +8,17 @@ by expiry window, liquidity/volume, and BBO quality for Avellaneda-Stoikov quoti
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal, InvalidOperation
 import logging
 import re
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from data.cross_venue_shadow import PolymarketUSMatch
 from execution.polymarket_us_client import PolymarketUSClient
+from utils.polymarket_discovery import _outcome_matches_team, parse_kalshi_sports_ticker
 
 logger = logging.getLogger("PolymarketUSDiscovery")
 
@@ -386,4 +389,218 @@ def discover_polymarket_us_markets(
         max_results=limit,
         require_bbo=enrich_bbo,
         now=now,
+    )
+
+
+def _extract_pm_us_side_text(side: Dict[str, Any]) -> Tuple[str, str]:
+    """
+    Returns (display_label, matching_haystack) for a Polymarket US `marketSides` entry.
+    Combines description and nested `team` metadata (name, alias, safeName, abbreviations).
+    """
+    parts: List[str] = []
+    desc = str(side.get("description") or "").strip()
+    if desc:
+        parts.append(desc)
+    team = side.get("team")
+    label = desc
+    if isinstance(team, dict):
+        for key in ("name", "alias", "safeName", "displayAbbreviation", "abbreviation"):
+            val = str(team.get(key) or "").strip()
+            if val:
+                parts.append(val)
+        label = str(team.get("name") or team.get("safeName") or desc or "").strip()
+    return label, " ".join(parts)
+
+
+def match_kalshi_to_polymarket_us(
+    kalshi_ticker: str,
+    candidates: Sequence[PolymarketUSMarketCandidate],
+) -> Optional[PolymarketUSMatch]:
+    """
+    Matches a Kalshi sports moneyline ticker (e.g. KXNBAGAME-26DEC27ATLSAS-ATL) to an
+    equivalent Polymarket US moneyline candidate using explicit `marketSides` (`long: true/false`)
+    metadata, league-scoped team aliases, and ±1 day date proximity.
+
+    Fails closed (returns None) if `marketSides` lacks an unambiguous long/short pair,
+    if either team fails to match uniquely, or if multiple candidates match.
+    """
+    parsed = parse_kalshi_sports_ticker(kalshi_ticker)
+    if parsed is None or not parsed.opposing_team_code or parsed.game_date is None:
+        return None
+
+    matches: List[PolymarketUSMatch] = []
+    for cand in candidates:
+        if cand.league.lower() != parsed.league.lower():
+            continue
+
+        raw_sides = cand.raw.get("marketSides") if isinstance(cand.raw, dict) else None
+        if not isinstance(raw_sides, list) or len(raw_sides) != 2:
+            continue
+
+        long_sides = [s for s in raw_sides if isinstance(s, dict) and s.get("long") is True]
+        short_sides = [s for s in raw_sides if isinstance(s, dict) and s.get("long") is False]
+        if len(long_sides) != 1 or len(short_sides) != 1:
+            continue
+
+        long_label, long_text = _extract_pm_us_side_text(long_sides[0])
+        short_label, short_text = _extract_pm_us_side_text(short_sides[0])
+        if not long_text or not short_text:
+            continue
+
+        long_is_target = _outcome_matches_team(long_text, parsed.target_team_code, league=parsed.league)
+        short_is_target = _outcome_matches_team(short_text, parsed.target_team_code, league=parsed.league)
+        long_is_opp = _outcome_matches_team(long_text, parsed.opposing_team_code, league=parsed.league)
+        short_is_opp = _outcome_matches_team(short_text, parsed.opposing_team_code, league=parsed.league)
+
+        # Require exact opposite-side matching with zero ambiguity
+        if long_is_target and short_is_opp and not short_is_target and not long_is_opp:
+            target_is_long = True
+        elif short_is_target and long_is_opp and not long_is_target and not short_is_opp:
+            target_is_long = False
+        else:
+            continue
+
+        ref_dt = cand.game_start_time or cand.end_time
+        if ref_dt is None or abs((ref_dt.date() - parsed.game_date).days) > 1:
+            continue
+
+        raw_fee = cand.raw.get("feeCoefficient") if isinstance(cand.raw, dict) else None
+        try:
+            fee_coeff = float(raw_fee) if raw_fee is not None and not isinstance(raw_fee, bool) else 0.0695
+        except (ValueError, TypeError):
+            fee_coeff = 0.0695
+
+        matches.append(
+            PolymarketUSMatch(
+                kalshi_ticker=parsed.ticker,
+                pm_slug=cand.slug,
+                league=cand.league,
+                target_is_long=target_is_long,
+                long_team=long_label,
+                short_team=short_label,
+                tick_size=cand.tick_size,
+                fee_coefficient=fee_coeff,
+                game_start_time=cand.game_start_time,
+                end_time=cand.end_time,
+            )
+        )
+
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def discover_polymarket_us_matches(
+    client: Optional[PolymarketUSClient],
+    kalshi_tickers: Sequence[str],
+    *,
+    gateway_base_url: Optional[str] = None,
+    min_minutes_to_expiry: int = 0,
+    max_hours_to_expiry: Optional[float] = 168.0,
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, PolymarketUSMatch]:
+    """
+    Performs a single paginated Polymarket US discovery scan across the leagues present in
+    `kalshi_tickers` and returns `{kalshi_ticker: PolymarketUSMatch}` for unambiguous matches.
+    Uses a strictly read-only public gateway client when `client` is None.
+    """
+    needed_leagues = sorted(
+        {
+            parsed.league
+            for t in kalshi_tickers
+            for parsed in (parse_kalshi_sports_ticker(t),)
+            if parsed is not None
+        }
+    )
+    if not needed_leagues:
+        return {}
+
+    resolved_client = client or PolymarketUSClient(
+        auth=None,
+        gateway_base_url=gateway_base_url or "https://gateway.polymarket.us",
+    )
+
+    candidates = discover_polymarket_us_markets(
+        resolved_client,
+        leagues=needed_leagues,
+        limit=200,
+        min_minutes_to_expiry=min_minutes_to_expiry,
+        max_hours_to_expiry=max_hours_to_expiry,
+        moneyline_only=True,
+        enrich_bbo=False,
+        now=now,
+    )
+    matched: Dict[str, PolymarketUSMatch] = {}
+    for ticker in kalshi_tickers:
+        match = match_kalshi_to_polymarket_us(ticker, candidates)
+        if match is not None:
+            matched[ticker] = match
+    return matched
+
+
+async def discover_polymarket_us_matches_async(
+    client: Optional[PolymarketUSClient],
+    kalshi_tickers: Sequence[str],
+    *,
+    gateway_base_url: Optional[str] = None,
+    min_minutes_to_expiry: int = 0,
+    max_hours_to_expiry: Optional[float] = 168.0,
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, PolymarketUSMatch]:
+    """Async wrapper around discover_polymarket_us_matches."""
+    return await asyncio.to_thread(
+        discover_polymarket_us_matches,
+        client,
+        kalshi_tickers,
+        gateway_base_url=gateway_base_url,
+        min_minutes_to_expiry=min_minutes_to_expiry,
+        max_hours_to_expiry=max_hours_to_expiry,
+        now=now,
+    )
+
+
+def fetch_polymarket_us_top_of_book(
+    slug: str,
+    *,
+    client: Optional[PolymarketUSClient] = None,
+    gateway_base_url: Optional[str] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Read-only public REST top-of-book fetch returning
+    `(best_bid_cents, best_ask_cents, best_bid_size, best_ask_size)` or None.
+    """
+    resolved_client = client or PolymarketUSClient(
+        auth=None,
+        gateway_base_url=gateway_base_url or "https://gateway.polymarket.us",
+    )
+    book = resolved_client.get_orderbook(slug)
+    if (
+        book is None
+        or book.best_bid is None
+        or book.best_ask is None
+        or book.best_bid >= book.best_ask
+    ):
+        return None
+    top_b = max(book.bids, key=lambda lvl: lvl.price_dollars) if book.bids else None
+    top_a = min(book.asks, key=lambda lvl: lvl.price_dollars) if book.asks else None
+    return (
+        round(float(book.best_bid * Decimal("100")), 4),
+        round(float(book.best_ask * Decimal("100")), 4),
+        float(top_b.quantity) if top_b is not None else 0.0,
+        float(top_a.quantity) if top_a is not None else 0.0,
+    )
+
+
+async def fetch_polymarket_us_top_of_book_async(
+    slug: str,
+    *,
+    client: Optional[PolymarketUSClient] = None,
+    gateway_base_url: Optional[str] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Async wrapper around fetch_polymarket_us_top_of_book."""
+    return await asyncio.to_thread(
+        fetch_polymarket_us_top_of_book,
+        slug,
+        client=client,
+        gateway_base_url=gateway_base_url,
     )

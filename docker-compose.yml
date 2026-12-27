@@ -179,6 +179,7 @@ services:
       - "--max-markets"
       - "5"
       - "--include-polymarket"
+      - "--include-polymarket-us"
       - "--format"
       - "jsonl"
       - "--flush-interval"
@@ -195,6 +196,10 @@ services:
       - KALSHI_API_KEY
       - KALSHI_PRIVATE_KEY
       - KALSHI_PRIVATE_KEY_PATH
+      - POLYMARKET_KEY_ID
+      - POLYMARKET_SECRET_KEY
+      - POLYMARKET_US_GATEWAY_BASE_URL
+      - POLYMARKET_US_TRADING_BASE_URL
       - TARGET_PREFERENCE
       - MAX_EXPIRATION_DAYS
       - MIN_MID_PRICE
