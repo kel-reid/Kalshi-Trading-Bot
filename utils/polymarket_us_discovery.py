@@ -152,6 +152,37 @@ def _is_market_active(market: Dict[str, Any], event: Optional[Dict[str, Any]] = 
     return True
 
 
+def _compact_market_raw(mkt: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Retains only the minimal market metadata required by downstream matchers
+    (`slug`, `feeCoefficient`, and stripped `marketSides`), discarding multi-KB
+    icon URLs, RFQ configs, and provider arrays to keep discovery RAM tiny.
+    """
+    compact: Dict[str, Any] = {}
+    if "slug" in mkt:
+        compact["slug"] = mkt["slug"]
+    if "feeCoefficient" in mkt:
+        compact["feeCoefficient"] = mkt["feeCoefficient"]
+    raw_sides = mkt.get("marketSides")
+    if isinstance(raw_sides, list) and all(isinstance(side, dict) for side in raw_sides):
+        compact_sides: List[Dict[str, Any]] = []
+        for side in raw_sides:
+            entry: Dict[str, Any] = {
+                "description": side.get("description"),
+                "long": side.get("long"),
+            }
+            team = side.get("team")
+            if isinstance(team, dict):
+                entry["team"] = {
+                    k: team[k]
+                    for k in ("name", "alias", "safeName", "displayAbbreviation", "abbreviation")
+                    if k in team
+                }
+            compact_sides.append(entry)
+        compact["marketSides"] = compact_sides
+    return compact
+
+
 def extract_markets_from_events(
     events: Sequence[Dict[str, Any]],
     *,
@@ -258,7 +289,7 @@ def extract_markets_from_events(
                     volume_dollars=vol,
                     liquidity_dollars=liq,
                     active=True,
-                    raw=mkt,
+                    raw=_compact_market_raw(mkt),
                 )
             )
 
@@ -331,7 +362,8 @@ def discover_polymarket_us_markets(
     """
     resolved_page_size = max(1, int(page_size))
     resolved_max_pages = max(1, int(max_event_pages))
-    events: List[Dict[str, Any]] = []
+    candidates: List[PolymarketUSMarketCandidate] = []
+    seen_slugs = set()
     for page_idx in range(resolved_max_pages):
         page = client.list_events(
             params={
@@ -343,18 +375,20 @@ def discover_polymarket_us_markets(
         )
         if not page:
             break
-        events.extend(page)
+        # Stream-filter each page immediately so raw event JSON is never accumulated across all pages
+        for cand in extract_markets_from_events(
+            page,
+            leagues=leagues,
+            min_minutes_to_expiry=min_minutes_to_expiry,
+            max_hours_to_expiry=max_hours_to_expiry,
+            moneyline_only=moneyline_only,
+            now=now,
+        ):
+            if cand.slug not in seen_slugs:
+                seen_slugs.add(cand.slug)
+                candidates.append(cand)
         if len(page) < resolved_page_size:
             break
-
-    candidates = extract_markets_from_events(
-        events,
-        leagues=leagues,
-        min_minutes_to_expiry=min_minutes_to_expiry,
-        max_hours_to_expiry=max_hours_to_expiry,
-        moneyline_only=moneyline_only,
-        now=now,
-    )
 
     # Pre-rank by liquidity/volume/imminence before probing BBO so we bound HTTP calls
     probe_limit = min(max(limit, max_bbo_probes), max(limit * 2, 8))

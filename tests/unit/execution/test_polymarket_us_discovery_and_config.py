@@ -558,3 +558,82 @@ class TestLiveEmpiricalDiscoveryQuirks:
             mock_session.request.return_value = r
             with pytest.raises(ValueError):
                 client.get_positions()
+
+    def test_streaming_discovery_compacts_raw_payload_and_compose_defines_mem_limits(self):
+        import pathlib
+
+        now = datetime.datetime(2026, 12, 27, 15, 0, tzinfo=datetime.timezone.utc)
+        bloated_mkt = {
+            "slug": "aec-nba-atl-sa-2026-12-27-v2",
+            "question": "Hawks vs Spurs",
+            "active": True,
+            "closed": False,
+            "endDate": "2026-12-28T03:00:00Z",
+            "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_MONEYLINE",
+            "feeCoefficient": 0.11,
+            "singlesRfqConfig": {"huge": "blob"},
+            "marketSides": [
+                {
+                    "description": "Hawks",
+                    "long": True,
+                    "team": {
+                        "name": "Atlanta Hawks",
+                        "displayAbbreviation": "ATL",
+                        "logo": "https://static.polymarket.us/huge.png",
+                        "providerIds": [{"provider": "X", "providerId": "1"}],
+                    },
+                },
+                {
+                    "description": "Spurs",
+                    "long": False,
+                    "team": {
+                        "name": "San Antonio Spurs",
+                        "displayAbbreviation": "SAS",
+                        "logo": "https://static.polymarket.us/huge2.png",
+                    },
+                },
+            ],
+        }
+        client = MagicMock()
+        # Return duplicate slug across two pages to verify cross-page streaming deduplication
+        client.list_events.side_effect = [
+            [{"slug": "ev-1", "title": "NBA Hawks vs Spurs", "markets": [bloated_mkt]}],
+            [{"slug": "ev-2", "title": "NBA Hawks vs Spurs", "markets": [bloated_mkt]}],
+            [],
+        ]
+        found = discover_polymarket_us_markets(
+            client,
+            leagues=("nba",),
+            limit=10,
+            moneyline_only=True,
+            enrich_bbo=False,
+            page_size=1,
+            max_event_pages=3,
+            now=now,
+        )
+        assert len(found) == 1
+        raw = found[0].raw
+        assert raw["feeCoefficient"] == 0.11
+        assert "singlesRfqConfig" not in raw
+        assert len(raw["marketSides"]) == 2
+        assert "logo" not in raw["marketSides"][0]["team"]
+        assert raw["marketSides"][0]["team"]["displayAbbreviation"] == "ATL"
+
+        # Malformed 3-element marketSides with a non-dict item MUST NOT be laundered into a 2-side match
+        from utils.polymarket_us_discovery import match_kalshi_to_polymarket_us
+
+        corrupt_mkt = dict(bloated_mkt)
+        corrupt_mkt["slug"] = "aec-nba-atl-sa-2026-12-27-corrupt"
+        corrupt_mkt["marketSides"] = [*bloated_mkt["marketSides"], "unexpected-non-dict"]
+        corrupt_candidates = extract_markets_from_events(
+            [{"slug": "ev-bad", "title": "NBA Hawks vs Spurs", "markets": [corrupt_mkt]}],
+            leagues=("nba",),
+            moneyline_only=True,
+            now=now,
+        )
+        assert len(corrupt_candidates) == 1
+        assert "marketSides" not in corrupt_candidates[0].raw
+        assert match_kalshi_to_polymarket_us("KXNBAGAME-26DEC27ATLSAS-ATL", corrupt_candidates) is None
+
+        compose_text = (pathlib.Path(__file__).resolve().parents[3] / "docker-compose.yml").read_text()
+        assert compose_text.count("mem_limit:") == 4
