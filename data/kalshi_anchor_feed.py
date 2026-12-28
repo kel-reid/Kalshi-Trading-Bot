@@ -287,6 +287,9 @@ class KalshiAnchorFeed:
         self._desynced_sids: set[int] = set()
         self._desynced_tickers: set[str] = set()
         self._resyncing_sids: set[int] = set()
+        self._last_resync_mono_by_sid: Dict[int, float] = {}
+        self._resync_cooldown_seconds: float = 5.0
+        self._last_ws_generation: Optional[int] = None
         self._resync_tasks: set[asyncio.Task] = set()
         self._ws_task: Optional[asyncio.Task] = None
 
@@ -456,6 +459,11 @@ class KalshiAnchorFeed:
     def _schedule_resync(self, sid: int, affected_tickers: List[str]) -> None:
         if sid in self._resyncing_sids:
             return
+        now_mono = float(self._mono_clock())
+        last_resync = self._last_resync_mono_by_sid.get(sid)
+        if last_resync is not None and (now_mono - last_resync) < self._resync_cooldown_seconds:
+            return
+        self._last_resync_mono_by_sid[sid] = now_mono
         self._resyncing_sids.add(sid)
         task = asyncio.create_task(self._resync_sid(sid, affected_tickers))
         self._resync_tasks.add(task)
@@ -499,15 +507,19 @@ class KalshiAnchorFeed:
     async def _handle_ws_message(self, message: Dict[str, Any]) -> None:
         if not isinstance(message, dict):
             return
-        msg_type = message.get("type")
-        if msg_type not in ("orderbook_snapshot", "orderbook_delta"):
-            return
-        msg = message.get("msg")
-        if not isinstance(msg, dict):
-            return
-        ticker = str(msg.get("market_ticker") or "").strip()
-        if not ticker or ticker not in self._slugs_by_ticker:
-            return
+
+        # Reset per-connection sequence state whenever the underlying WS reconnects.
+        conn_gen = getattr(self.ws_client, "connection_generation", None)
+        if isinstance(conn_gen, int) and not isinstance(conn_gen, bool):
+            if self._last_ws_generation is None:
+                self._last_ws_generation = conn_gen
+            elif conn_gen != self._last_ws_generation:
+                self._last_ws_generation = conn_gen
+                self._seq_by_sid.clear()
+                self._tickers_by_sid.clear()
+                self._desynced_sids.clear()
+                for tracked_ticker in list(self._slugs_by_ticker.keys()):
+                    self._invalidate_ticker(tracked_ticker)
 
         raw_sid = message.get("sid")
         raw_seq = message.get("seq")
@@ -517,6 +529,41 @@ class KalshiAnchorFeed:
             and isinstance(raw_seq, int)
             and not isinstance(raw_seq, bool)
         )
+
+        msg_type = message.get("type")
+        if msg_type not in ("orderbook_snapshot", "orderbook_delta"):
+            # Kalshi V2 WS control frames (e.g., type="ok" when adding a market to an
+            # existing orderbook_delta sid) consume sequence numbers on that sid.
+            # Track them so subsequent snapshots/deltas remain contiguous.
+            if has_seq and raw_sid not in self._desynced_sids:
+                last_seq = self._seq_by_sid.get(raw_sid)
+                if last_seq is None or raw_seq == last_seq + 1:
+                    self._seq_by_sid[raw_sid] = raw_seq
+                else:
+                    affected_tickers = sorted(self._tickers_by_sid.get(raw_sid) or set())
+                    if affected_tickers:
+                        self._desynced_sids.add(raw_sid)
+                        self._seq_by_sid.pop(raw_sid, None)
+                        for affected in affected_tickers:
+                            self._invalidate_ticker(affected)
+                        logger.warning(
+                            "[KALSHI ANCHOR] Sequence gap on control frame (%s) sid=%s "
+                            "(expected=%s, got=%s); invalidated %s and resyncing.",
+                            msg_type,
+                            raw_sid,
+                            last_seq + 1,
+                            raw_seq,
+                            affected_tickers,
+                        )
+                        self._schedule_resync(raw_sid, affected_tickers)
+            return
+
+        msg = message.get("msg")
+        if not isinstance(msg, dict):
+            return
+        ticker = str(msg.get("market_ticker") or "").strip()
+        if not ticker or ticker not in self._slugs_by_ticker:
+            return
 
         if msg_type == "orderbook_snapshot":
             self._desynced_tickers.discard(ticker)
@@ -552,7 +599,8 @@ class KalshiAnchorFeed:
                 self._desynced_sids.discard(raw_sid)
                 self._seq_by_sid[raw_sid] = raw_seq
                 self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
-            await self.ob_manager._handle_message(message)
+            # Execute synchronously (no await) so queued WS tasks cannot overtake each other
+            self.ob_manager._handle_snapshot(msg)
             now_mono = float(self._mono_clock())
             self._last_msg_mono_by_ticker[ticker] = now_mono
             self._refresh_ticker_quotes(ticker, updated_mono=now_mono)
@@ -588,7 +636,7 @@ class KalshiAnchorFeed:
             self._invalidate_ticker(ticker)
             return
 
-        await self.ob_manager._handle_message(message)
+        self.ob_manager._handle_delta(msg)
         now_mono = float(self._mono_clock())
         self._last_msg_mono_by_ticker[ticker] = now_mono
         self._refresh_ticker_quotes(ticker, updated_mono=now_mono)

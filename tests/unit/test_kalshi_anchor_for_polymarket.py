@@ -1059,6 +1059,124 @@ class TestPR124ReviewFixes:
         assert feed.get_quote("slug-a").best_bid_cents == pytest.approx(54.0)
         await feed.stop()
 
+    @pytest.mark.asyncio
+    async def test_kalshi_v2_ok_control_frame_seq_and_ws_generation_reset_do_not_false_resync(self):
+        """
+        Regression test for empirically observed Kalshi V2 WS frames where subscribing a second
+        ticker onto sid=1 emits `type="ok", sid=1, seq=N` consuming a sequence number between
+        (or before) orderbook_snapshots, and where reconnecting increments connection_generation.
+        """
+        import asyncio
+
+        ws = _FakeKalshiWS()
+        ws.connection_generation = 1
+        clock = {"now": 300.0}
+        feed = KalshiAnchorFeed(ws_client=ws, mono_clock=lambda: clock["now"])
+
+        m_a = PolymarketUSMatch(
+            kalshi_ticker="KXNBAGAME-26DEC28NOPTOR-NOP",
+            pm_slug="slug-nop",
+            league="nba",
+            target_is_long=True,
+            long_team="NOP",
+            short_team="TOR",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        m_b = PolymarketUSMatch(
+            kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+            pm_slug="slug-nyg",
+            league="nfl",
+            target_is_long=True,
+            long_team="NYG",
+            short_team="DET",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        await feed.attach_match(m_a)
+        await feed.attach_match(m_b)
+
+        # Ordering 1 (live droplet): snapshot NOP (seq=1) -> ok (seq=2) -> snapshot NYG (seq=3) -> delta (seq=4)
+        await ws.emit({"type": "subscribed", "id": 1, "msg": {"channel": "orderbook_delta", "sid": 1}})
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 1,
+            "msg": {
+                "market_ticker": m_a.kalshi_ticker,
+                "yes_dollars_fp": [["0.3700", "100"]],
+                "no_dollars_fp": [["0.6200", "100"]],
+            },
+        })
+        await ws.emit({"type": "ok", "id": 2, "sid": 1, "seq": 2, "msg": {}})
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 3,
+            "msg": {
+                "market_ticker": m_b.kalshi_ticker,
+                "yes_dollars_fp": [["0.2600", "100"]],
+                "no_dollars_fp": [["0.7300", "100"]],
+            },
+        })
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 1,
+            "seq": 4,
+            "msg": {
+                "market_ticker": m_a.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.3750",
+                "delta_fp": "25",
+            },
+        })
+        await asyncio.sleep(0)
+
+        assert ws.unsubscribed == []
+        assert len(ws.subscribed) == 2
+        assert feed.get_quote("slug-nop") is not None
+        assert feed.get_quote("slug-nop").best_bid_cents == pytest.approx(37.5)
+        assert feed.get_quote("slug-nyg") is not None
+        assert feed.get_quote("slug-nyg").best_bid_cents == pytest.approx(26.0)
+
+        # Ordering 2 after WS reconnect (connection_generation=2): ok (seq=1) -> snap NOP (seq=2) -> snap NYG (seq=3)
+        ws.connection_generation = 2
+        clock["now"] = 310.0
+        await ws.emit({"type": "subscribed", "id": 3, "msg": {"channel": "orderbook_delta", "sid": 1}})
+        await ws.emit({"type": "ok", "id": 4, "sid": 1, "seq": 1, "msg": {}})
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 2,
+            "msg": {
+                "market_ticker": m_a.kalshi_ticker,
+                "yes_dollars_fp": [["0.3800", "100"]],
+                "no_dollars_fp": [["0.6100", "100"]],
+            },
+        })
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 3,
+            "msg": {
+                "market_ticker": m_b.kalshi_ticker,
+                "yes_dollars_fp": [["0.2700", "100"]],
+                "no_dollars_fp": [["0.7200", "100"]],
+            },
+        })
+        await asyncio.sleep(0)
+
+        assert ws.unsubscribed == []
+        assert feed.get_quote("slug-nop") is not None
+        assert feed.get_quote("slug-nop").best_bid_cents == pytest.approx(38.0)
+        assert feed.get_quote("slug-nyg") is not None
+        assert feed.get_quote("slug-nyg").best_bid_cents == pytest.approx(27.0)
+        await feed.stop()
+
     def test_decimal_shield_does_not_truncate_fractional_buffer_before_tick_rounding(self):
         # Anchor 52c, local 50c, long inventory, tick 0.001:
         # buffer 1.00001 -> raw 0.5300001 -> ceil to 0.531 (control buffer 1.0 -> 0.530)
