@@ -36,7 +36,7 @@ LEAGUE_TO_KALSHI_SERIES: Dict[str, str] = {
     "nba": "KXNBAGAME",
     "nfl": "KXNFLGAME",
     "mlb": "KXMLBGAME",
-    "ncaaf": "KXNCAAF",
+    "ncaaf": "KXNCAAFGAME",
 }
 
 
@@ -280,7 +280,14 @@ class KalshiAnchorFeed:
         self._matches_by_slug: Dict[str, PolymarketUSMatch] = {}
         self._slugs_by_ticker: Dict[str, List[str]] = {}
         self._quotes_by_slug: Dict[str, KalshiAnchorQuote] = {}
+        self._last_msg_mono_by_ticker: Dict[str, float] = {}
         self._subscribed_tickers: set[str] = set()
+        self._seq_by_sid: Dict[int, int] = {}
+        self._tickers_by_sid: Dict[int, set[str]] = {}
+        self._desynced_sids: set[int] = set()
+        self._desynced_tickers: set[str] = set()
+        self._resyncing_sids: set[int] = set()
+        self._resync_tasks: set[asyncio.Task] = set()
         self._ws_task: Optional[asyncio.Task] = None
 
     @property
@@ -303,6 +310,13 @@ class KalshiAnchorFeed:
 
     async def stop(self) -> None:
         """Stops the background Kalshi WebSocket task and closes any active socket."""
+        for task in list(self._resync_tasks):
+            task.cancel()
+        if self._resync_tasks:
+            await asyncio.gather(*list(self._resync_tasks), return_exceptions=True)
+            self._resync_tasks.clear()
+        self._resyncing_sids.clear()
+
         ws_conn = getattr(self.ws_client, "ws_connection", None)
         if ws_conn is not None:
             try:
@@ -327,26 +341,56 @@ class KalshiAnchorFeed:
                 return
             await self.detach_slug(match.pm_slug)
 
+        ticker = match.kalshi_ticker
         self._matches_by_slug[match.pm_slug] = match
-        slugs = self._slugs_by_ticker.setdefault(match.kalshi_ticker, [])
+        slugs = self._slugs_by_ticker.setdefault(ticker, [])
+        added_slug = False
         if match.pm_slug not in slugs:
             slugs.append(match.pm_slug)
+            added_slug = True
 
-        if match.kalshi_ticker not in self._subscribed_tickers:
-            self._subscribed_tickers.add(match.kalshi_ticker)
-            self.ob_manager.books.setdefault(match.kalshi_ticker, {"yes": {}, "no": {}})
-            await self.ws_client.subscribe(["orderbook_delta"], [match.kalshi_ticker])
+        if ticker not in self._subscribed_tickers:
+            created_book = ticker not in self.ob_manager.books
+            if created_book:
+                self.ob_manager.books[ticker] = {"yes": {}, "no": {}}
+            try:
+                await self.ws_client.subscribe(["orderbook_delta"], [ticker])
+            except Exception:
+                # Roll back attachment state so callers can retry cleanly
+                self._matches_by_slug.pop(match.pm_slug, None)
+                self._quotes_by_slug.pop(match.pm_slug, None)
+                if added_slug and match.pm_slug in slugs:
+                    slugs.remove(match.pm_slug)
+                if not slugs:
+                    self._slugs_by_ticker.pop(ticker, None)
+                    self._last_msg_mono_by_ticker.pop(ticker, None)
+                    if created_book:
+                        self.ob_manager.books.pop(ticker, None)
+                raise
+            self._subscribed_tickers.add(ticker)
             logger.info(
                 "[KALSHI ANCHOR] Subscribed %s -> %s (target_is_long=%s, long=%s vs short=%s)",
                 match.pm_slug,
-                match.kalshi_ticker,
+                ticker,
                 match.target_is_long,
                 match.long_team,
                 match.short_team,
             )
         else:
-            # Ticker already subscribed; immediately compute quote if book already hydrated
-            self._refresh_ticker_quotes(match.kalshi_ticker)
+            # Ticker already subscribed; build quote for the newly attached slug using the
+            # ticker's recorded last Kalshi WS message timestamp (never fabricating freshness).
+            self._refresh_ticker_quotes(ticker, target_slugs=(match.pm_slug,))
+
+    def _remove_ticker_from_sid_tracking(self, kalshi_ticker: str) -> None:
+        empty_sids: List[int] = []
+        for sid, tickers in self._tickers_by_sid.items():
+            tickers.discard(kalshi_ticker)
+            if not tickers:
+                empty_sids.append(sid)
+        for sid in empty_sids:
+            self._tickers_by_sid.pop(sid, None)
+            self._seq_by_sid.pop(sid, None)
+            self._desynced_sids.discard(sid)
 
     async def detach_slug(self, pm_slug: str) -> None:
         """Detaches a retired Polymarket US slot and unsubscribes its Kalshi ticker if unused."""
@@ -360,6 +404,9 @@ class KalshiAnchorFeed:
                 slugs.remove(pm_slug)
             if not slugs:
                 self._slugs_by_ticker.pop(match.kalshi_ticker, None)
+                self._last_msg_mono_by_ticker.pop(match.kalshi_ticker, None)
+                self._desynced_tickers.discard(match.kalshi_ticker)
+                self._remove_ticker_from_sid_tracking(match.kalshi_ticker)
                 if match.kalshi_ticker in self._subscribed_tickers:
                     self._subscribed_tickers.discard(match.kalshi_ticker)
                     self.ob_manager.books.pop(match.kalshi_ticker, None)
@@ -368,14 +415,70 @@ class KalshiAnchorFeed:
                     except Exception as exc:
                         logger.debug("Kalshi anchor unsubscribe error for %s: %s", match.kalshi_ticker, exc)
 
-    def _refresh_ticker_quotes(self, kalshi_ticker: str) -> None:
-        slugs = self._slugs_by_ticker.get(kalshi_ticker)
+    def _invalidate_ticker(self, kalshi_ticker: str) -> None:
+        """Clears cached book, timestamp, and derived quotes for a desynchronized ticker."""
+        self._last_msg_mono_by_ticker.pop(kalshi_ticker, None)
+        if kalshi_ticker in self._slugs_by_ticker:
+            self._desynced_tickers.add(kalshi_ticker)
+            self.ob_manager.books[kalshi_ticker] = {"yes": {}, "no": {}}
+            for pm_slug in list(self._slugs_by_ticker.get(kalshi_ticker, ())):
+                self._quotes_by_slug.pop(pm_slug, None)
+        else:
+            self._desynced_tickers.discard(kalshi_ticker)
+            self.ob_manager.books.pop(kalshi_ticker, None)
+
+    async def _resync_sid(self, sid: int, affected_tickers: List[str]) -> None:
+        try:
+            active_tickers = [t for t in affected_tickers if t in self._subscribed_tickers]
+            if not active_tickers:
+                return
+            ws_conn = getattr(self.ws_client, "ws_connection", None)
+            if ws_conn is not None:
+                # Closing the dedicated read-only socket forces a clean reconnect and
+                # fresh orderbook_snapshot replay for every active subscription.
+                await ws_conn.close()
+                return
+            for ticker in active_tickers:
+                try:
+                    await self.ws_client.unsubscribe(["orderbook_delta"], [ticker])
+                except Exception as unsub_exc:
+                    logger.debug("Kalshi anchor resync unsubscribe error for %s (sid=%s): %s", ticker, sid, unsub_exc)
+            for ticker in active_tickers:
+                if ticker in self._subscribed_tickers:
+                    await self.ws_client.subscribe(["orderbook_delta"], [ticker])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[KALSHI ANCHOR] Resync failed for sid=%s (%s): %s", sid, affected_tickers, exc)
+        finally:
+            self._resyncing_sids.discard(sid)
+
+    def _schedule_resync(self, sid: int, affected_tickers: List[str]) -> None:
+        if sid in self._resyncing_sids:
+            return
+        self._resyncing_sids.add(sid)
+        task = asyncio.create_task(self._resync_sid(sid, affected_tickers))
+        self._resync_tasks.add(task)
+        task.add_done_callback(self._resync_tasks.discard)
+
+    def _refresh_ticker_quotes(
+        self,
+        kalshi_ticker: str,
+        *,
+        updated_mono: Optional[float] = None,
+        target_slugs: Optional[Sequence[str]] = None,
+    ) -> None:
+        slugs = list(target_slugs) if target_slugs is not None else list(self._slugs_by_ticker.get(kalshi_ticker) or ())
         if not slugs:
+            return
+        ts = updated_mono if updated_mono is not None else self._last_msg_mono_by_ticker.get(kalshi_ticker)
+        if ts is None:
+            for pm_slug in slugs:
+                self._quotes_by_slug.pop(pm_slug, None)
             return
         best_bid = self.ob_manager.get_best_bid(kalshi_ticker)
         best_ask = self.ob_manager.get_best_ask(kalshi_ticker)
-        now_mono = float(self._mono_clock())
-        for pm_slug in list(slugs):
+        for pm_slug in slugs:
             match = self._matches_by_slug.get(pm_slug)
             if match is None:
                 continue
@@ -385,7 +488,7 @@ class KalshiAnchorFeed:
                 kalshi_ticker=kalshi_ticker,
                 pm_slug=pm_slug,
                 target_is_long=match.target_is_long,
-                updated_mono=now_mono,
+                updated_mono=ts,
                 microprice_max_shift_cents=self.microprice_max_shift_cents,
             )
             if quote is not None:
@@ -405,5 +508,69 @@ class KalshiAnchorFeed:
         ticker = str(msg.get("market_ticker") or "").strip()
         if not ticker or ticker not in self._slugs_by_ticker:
             return
+
+        raw_sid = message.get("sid")
+        raw_seq = message.get("seq")
+        has_seq = (
+            isinstance(raw_sid, int)
+            and not isinstance(raw_sid, bool)
+            and isinstance(raw_seq, int)
+            and not isinstance(raw_seq, bool)
+        )
+
+        if msg_type == "orderbook_snapshot":
+            self._desynced_tickers.discard(ticker)
+            if has_seq:
+                # Re-associate ticker cleanly with the latest subscription ID and reset sequence
+                for old_sid, old_tickers in list(self._tickers_by_sid.items()):
+                    if old_sid != raw_sid and ticker in old_tickers:
+                        old_tickers.discard(ticker)
+                        if not old_tickers:
+                            self._tickers_by_sid.pop(old_sid, None)
+                            self._seq_by_sid.pop(old_sid, None)
+                            self._desynced_sids.discard(old_sid)
+                self._desynced_sids.discard(raw_sid)
+                self._seq_by_sid[raw_sid] = raw_seq
+                self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
+            await self.ob_manager._handle_message(message)
+            now_mono = float(self._mono_clock())
+            self._last_msg_mono_by_ticker[ticker] = now_mono
+            self._refresh_ticker_quotes(ticker, updated_mono=now_mono)
+            return
+
+        # orderbook_delta
+        if ticker in self._desynced_tickers:
+            # Keep ticker invalidated until its own fresh orderbook_snapshot arrives
+            if has_seq:
+                self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
+            self._invalidate_ticker(ticker)
+            return
+
+        if has_seq:
+            self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
+            if raw_sid in self._desynced_sids:
+                # Suppress deltas until a fresh snapshot restores book integrity
+                self._invalidate_ticker(ticker)
+                return
+            last_seq = self._seq_by_sid.get(raw_sid)
+            if last_seq is None or raw_seq != last_seq + 1:
+                self._desynced_sids.add(raw_sid)
+                self._seq_by_sid.pop(raw_sid, None)
+                affected_tickers = sorted((self._tickers_by_sid.get(raw_sid) or set()) | {ticker})
+                for affected in affected_tickers:
+                    self._invalidate_ticker(affected)
+                logger.warning(
+                    "[KALSHI ANCHOR] Sequence gap on sid=%s (expected=%s, got=%s); invalidated %s and resyncing.",
+                    raw_sid,
+                    None if last_seq is None else last_seq + 1,
+                    raw_seq,
+                    affected_tickers,
+                )
+                self._schedule_resync(raw_sid, affected_tickers)
+                return
+            self._seq_by_sid[raw_sid] = raw_seq
+
         await self.ob_manager._handle_message(message)
-        self._refresh_ticker_quotes(ticker)
+        now_mono = float(self._mono_clock())
+        self._last_msg_mono_by_ticker[ticker] = now_mono
+        self._refresh_ticker_quotes(ticker, updated_mono=now_mono)

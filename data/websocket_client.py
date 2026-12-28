@@ -88,15 +88,22 @@ class KalshiWebsocketClient:
                     logger.info("Connected successfully.")
                     
                     # Re-send all registered channel/market subscriptions upon every connect/reconnect
+                    active_keys = {self._subscription_key(sub) for sub in self.active_subscriptions}
                     for sub in self.active_subscriptions:
                         logger.info(f"Restoring subscription: {sub.get('params')}")
                         await websocket.send(json.dumps(sub))
                     
-                    # Flush any one-off queued messages
+                    # Flush any one-off queued messages, skipping stale subscribes/unsubscribes
+                    # already superseded by the current active_subscriptions state.
                     while self.subscription_requests:
                         queued_msg = self.subscription_requests.pop(0)
-                        if queued_msg not in self.active_subscriptions:
-                            await websocket.send(json.dumps(queued_msg))
+                        if queued_msg in self.active_subscriptions:
+                            continue
+                        q_cmd = queued_msg.get("cmd")
+                        q_key = self._subscription_key(queued_msg)
+                        if q_key is not None and q_key in active_keys and q_cmd in ("subscribe", "unsubscribe"):
+                            continue
+                        await websocket.send(json.dumps(queued_msg))
                     
                     # Listen for incoming text messages
                     async for message in websocket:
@@ -144,6 +151,17 @@ class KalshiWebsocketClient:
             logger.warning("Not connected. Queuing message to send upon connection.")
             self.subscription_requests.append(message)
             
+    @staticmethod
+    def _subscription_key(message: dict):
+        params = message.get("params") if isinstance(message, dict) else None
+        if not isinstance(params, dict):
+            return None
+        channels = params.get("channels")
+        if channels is None:
+            return None
+        tickers = params.get("market_tickers")
+        return (tuple(channels), tuple(tickers) if tickers is not None else None)
+
     async def subscribe(self, channels: list[str], market_tickers: list[str] = None):
         """Helper method to subscribe to channels like orderbook or fill."""
         msg = {
@@ -157,9 +175,18 @@ class KalshiWebsocketClient:
             msg["params"]["market_tickers"] = market_tickers
             
         self._msg_id += 1
+        sub_key = self._subscription_key(msg)
+
+        # Drop any pending queued subscribe/unsubscribe for this exact subscription key
+        # so reconnect replay reflects the latest desired state.
+        if sub_key is not None and self.subscription_requests:
+            self.subscription_requests = [
+                q for q in self.subscription_requests
+                if not (q.get("cmd") in ("subscribe", "unsubscribe") and self._subscription_key(q) == sub_key)
+            ]
         
-        # Persist subscription so reconnects automatically restore it
-        if msg not in self.active_subscriptions:
+        # Persist subscription so reconnects automatically restore it (deduped by key)
+        if not any(self._subscription_key(s) == sub_key for s in self.active_subscriptions):
             self.active_subscriptions.append(msg)
             
         await self.send_message(msg)
@@ -177,12 +204,19 @@ class KalshiWebsocketClient:
             msg["params"]["market_tickers"] = market_tickers
             
         self._msg_id += 1
+        sub_key = self._subscription_key(msg)
+
+        # Drop any pending queued subscribe/unsubscribe for this exact subscription key
+        if sub_key is not None and self.subscription_requests:
+            self.subscription_requests = [
+                q for q in self.subscription_requests
+                if not (q.get("cmd") in ("subscribe", "unsubscribe") and self._subscription_key(q) == sub_key)
+            ]
         
         # Remove matching subscriptions from active_subscriptions
         self.active_subscriptions = [
             s for s in self.active_subscriptions
-            if not (s.get("params", {}).get("channels") == channels and 
-                    s.get("params", {}).get("market_tickers") == market_tickers)
+            if self._subscription_key(s) != sub_key
         ]
         
         await self.send_message(msg)

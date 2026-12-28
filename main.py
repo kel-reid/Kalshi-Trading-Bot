@@ -342,29 +342,56 @@ async def run_polymarket_us_orchestrator() -> None:
             if POLYMARKET_TARGET_SLUG:
                 pinned_tick = Decimal("0.01")
                 pinned_end = None
+                pinned_game_start = None
+                pinned_title = POLYMARKET_TARGET_SLUG
+                pinned_league = "custom"
+                pinned_raw: dict[str, object] = {}
                 try:
-                    from utils.polymarket_us_discovery import _parse_iso_datetime
+                    from utils.polymarket_us_discovery import (
+                        _compact_market_raw,
+                        _parse_iso_datetime,
+                        classify_sports_league,
+                    )
                     from execution.polymarket_us_client import _to_decimal
 
                     meta = await asyncio.to_thread(client.get_market_by_slug, POLYMARKET_TARGET_SLUG)
                     market_meta = meta.get("market", meta) if isinstance(meta, dict) else {}
-                    if isinstance(market_meta, dict):
+                    if isinstance(market_meta, dict) and market_meta:
                         raw_tick = _to_decimal(market_meta.get("orderPriceMinTickSize") or market_meta.get("tickSize"))
                         if raw_tick is not None and Decimal("0") < raw_tick < Decimal("1"):
                             pinned_tick = raw_tick
                         pinned_end = _parse_iso_datetime(
                             market_meta.get("endDate") or market_meta.get("end_date")
                         )
+                        pinned_game_start = _parse_iso_datetime(
+                            market_meta.get("gameStartTime") or market_meta.get("game_start_time")
+                        )
+                        raw_title = str(
+                            market_meta.get("question") or market_meta.get("title") or POLYMARKET_TARGET_SLUG
+                        ).strip()
+                        if raw_title:
+                            pinned_title = raw_title
+                        detected_league = classify_sports_league(
+                            POLYMARKET_TARGET_SLUG,
+                            title=pinned_title,
+                            category=str(market_meta.get("category") or ""),
+                            tags=market_meta.get("tags") if isinstance(market_meta.get("tags"), list) else None,
+                        )
+                        if detected_league:
+                            pinned_league = detected_league
+                        pinned_raw = _compact_market_raw(market_meta)
                 except Exception as meta_exc:
                     print(f"Warning: metadata lookup for pinned slug {POLYMARKET_TARGET_SLUG} failed ({meta_exc}); using tick_size=0.01.")
 
                 candidates = [
                     PolymarketUSMarketCandidate(
                         slug=POLYMARKET_TARGET_SLUG,
-                        title=POLYMARKET_TARGET_SLUG,
-                        league="custom",
+                        title=pinned_title,
+                        league=pinned_league,
                         end_time=pinned_end,
+                        game_start_time=pinned_game_start,
                         tick_size=pinned_tick,
+                        raw=pinned_raw,
                     )
                 ]
             else:
@@ -446,14 +473,33 @@ async def run_polymarket_us_orchestrator() -> None:
                 summary = f"{cand.slug} (spread={slot_min_spread:.1f}c, tighten={slot_tighten:.1f}c, stop={slot_stop_loss:.1f}c)"
                 return bot, summary
 
+            if shutdown_event.is_set():
+                break
+
             selected_cands = candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]
+            initial_attached_slugs: list[str] = []
             if kalshi_anchor_feed is not None and selected_cands:
                 try:
                     kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(selected_cands)
-                    for match in kalshi_matches.values():
-                        await kalshi_anchor_feed.attach_match(match)
                 except Exception as anchor_exc:
                     print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
+                    kalshi_matches = {}
+                if shutdown_event.is_set():
+                    break
+                for match in kalshi_matches.values():
+                    if shutdown_event.is_set():
+                        break
+                    try:
+                        await kalshi_anchor_feed.attach_match(match)
+                        initial_attached_slugs.append(match.pm_slug)
+                    except Exception as attach_exc:
+                        print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
+
+            if shutdown_event.is_set():
+                if kalshi_anchor_feed is not None:
+                    for slug in initial_attached_slugs:
+                        await kalshi_anchor_feed.detach_slug(slug)
+                break
 
             active_slots: dict[asyncio.Task, PolymarketUSMarketMaker] = {}
             slot_summaries: list[str] = []
@@ -570,6 +616,10 @@ async def run_polymarket_us_orchestrator() -> None:
                             except Exception as rep_exc:
                                 print(f"Warning: Polymarket US slot replacement discovery failed: {rep_exc}")
                                 replacements = []
+                            if shutdown_event.is_set():
+                                await _drain_and_cancel_active()
+                                session_halted = True
+                                break
                             spawned_cands: list[PolymarketUSMarketCandidate] = []
                             for cand in replacements:
                                 if open_capacity <= 0:
@@ -579,13 +629,29 @@ async def run_polymarket_us_orchestrator() -> None:
                                 spawned_cands.append(cand)
                                 excluded.add(cand.slug)
                                 open_capacity -= 1
+                            rep_attached_slugs: list[str] = []
                             if kalshi_anchor_feed is not None and spawned_cands:
                                 try:
                                     rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(spawned_cands)
-                                    for match in rep_matches.values():
-                                        await kalshi_anchor_feed.attach_match(match)
                                 except Exception as anchor_exc:
                                     print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
+                                    rep_matches = {}
+                                if not shutdown_event.is_set():
+                                    for match in rep_matches.values():
+                                        if shutdown_event.is_set():
+                                            break
+                                        try:
+                                            await kalshi_anchor_feed.attach_match(match)
+                                            rep_attached_slugs.append(match.pm_slug)
+                                        except Exception as attach_exc:
+                                            print(f"Warning: Kalshi anchor replacement attach failed for {match.pm_slug}: {attach_exc}")
+                            if shutdown_event.is_set():
+                                if kalshi_anchor_feed is not None:
+                                    for slug in rep_attached_slugs:
+                                        await kalshi_anchor_feed.detach_slug(slug)
+                                await _drain_and_cancel_active()
+                                session_halted = True
+                                break
                             spawned_summaries: list[str] = []
                             for cand in spawned_cands:
                                 new_bot, new_summary = _build_slot(cand)

@@ -339,23 +339,25 @@ def apply_decimal_stale_side_shield(
     min_px = tick_size
     max_px = Decimal("1") - tick_size
 
-    def _ceil_tick(cents: float) -> Decimal:
-        raw = Decimal(str(round(cents / 100.0, 6)))
+    def _ceil_tick(cents: Decimal) -> Decimal:
+        raw = cents / Decimal("100")
         q = (raw / tick_size).to_integral_value(rounding=ROUND_CEILING) * tick_size
         return max(min_px, min(max_px, q))
 
-    def _floor_tick(cents: float) -> Decimal:
-        raw = Decimal(str(round(cents / 100.0, 6)))
+    def _floor_tick(cents: Decimal) -> Decimal:
+        raw = cents / Decimal("100")
         q = (raw / tick_size).to_integral_value(rounding=ROUND_FLOOR) * tick_size
         return max(min_px, min(max_px, q))
 
     anchor = fair_value_estimate.anchor_price_cents
+    anchor_dec = Decimal(str(anchor))
+    buf_dec = Decimal(str(buf))
     divergence = round(anchor - local_ref_cents, 4)
 
     # Positive divergence: Kalshi is higher -> PM-US ASK is exposed to sniping
     if divergence > 0.0 and optimal_ask is not None:
         if pull_th > 0.0 and divergence >= pull_th:
-            min_safe_ask = _ceil_tick(anchor + buf)
+            min_safe_ask = _ceil_tick(anchor_dec + buf_dec)
             if net_position <= Decimal("0"):
                 return DecimalShieldResult(
                     bid=optimal_bid,
@@ -382,7 +384,7 @@ def apply_decimal_stale_side_shield(
             )
 
         if widen_th > 0.0 and divergence >= widen_th:
-            min_safe_ask = _ceil_tick(anchor + buf)
+            min_safe_ask = _ceil_tick(anchor_dec + buf_dec)
             safe_ask = max(optimal_ask, min_safe_ask)
             if safe_ask > optimal_ask:
                 return DecimalShieldResult(
@@ -404,7 +406,7 @@ def apply_decimal_stale_side_shield(
     elif divergence < 0.0 and optimal_bid is not None:
         abs_div = abs(divergence)
         if pull_th > 0.0 and abs_div >= pull_th:
-            max_safe_bid = _floor_tick(anchor - buf)
+            max_safe_bid = _floor_tick(anchor_dec - buf_dec)
             if net_position >= Decimal("0"):
                 return DecimalShieldResult(
                     bid=None,
@@ -431,7 +433,7 @@ def apply_decimal_stale_side_shield(
             )
 
         if widen_th > 0.0 and abs_div >= widen_th:
-            max_safe_bid = _floor_tick(anchor - buf)
+            max_safe_bid = _floor_tick(anchor_dec - buf_dec)
             safe_bid = min(optimal_bid, max_safe_bid)
             if safe_bid < optimal_bid:
                 return DecimalShieldResult(

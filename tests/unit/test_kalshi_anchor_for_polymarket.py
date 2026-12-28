@@ -524,3 +524,722 @@ class TestPolymarketUSBotKalshiAnchorIntegration:
         fake_feed.detach_slug.assert_awaited_once_with(cand.slug)
         fake_feed.stop.assert_awaited_once()
         assert received_feeds == [fake_feed]
+
+
+class _FakeKalshiWS:
+    def __init__(self):
+        self.handlers = []
+        self.subscribed = []
+        self.unsubscribed = []
+        self.ws_connection = None
+
+    def add_message_handler(self, handler):
+        self.handlers.append(handler)
+
+    async def subscribe(self, channels, tickers):
+        self.subscribed.append((list(channels), list(tickers)))
+
+    async def unsubscribe(self, channels, tickers):
+        self.unsubscribed.append((list(channels), list(tickers)))
+
+    async def emit(self, message):
+        for h in list(self.handlers):
+            await h(message)
+
+
+class TestPR124ReviewFixes:
+    """Regression coverage for all 8 CodeRabbit review findings on PR #124."""
+
+    def test_ncaaf_ticker_parser_and_discovery_matching(self):
+        from utils.polymarket_discovery import parse_kalshi_sports_ticker
+        from data.kalshi_anchor_feed import LEAGUE_TO_KALSHI_SERIES
+
+        assert LEAGUE_TO_KALSHI_SERIES["ncaaf"] == "KXNCAAFGAME"
+        parsed = parse_kalshi_sports_ticker("KXNCAAFGAME-26OCT17NDBYU-BYU")
+        assert parsed is not None
+        assert parsed.league == "ncaaf"
+        assert parsed.target_team_code == "BYU"
+        assert parsed.opposing_team_code == "ND"
+
+        cand = PolymarketUSMarketCandidate(
+            slug="aec-ncaaf-nd-byu-2026-10-17",
+            title="Notre Dame vs BYU",
+            league="ncaaf",
+            game_start_time=datetime.datetime(2026, 10, 17, 19, 30, tzinfo=datetime.timezone.utc),
+            end_time=datetime.datetime(2026, 10, 17, 23, 30, tzinfo=datetime.timezone.utc),
+            tick_size=Decimal("0.001"),
+            raw={
+                "marketSides": [
+                    {
+                        "description": "BYU Cougars",
+                        "long": True,
+                        "team": {"name": "Cougars", "abbreviation": "BYU", "displayAbbreviation": "BYU"},
+                    },
+                    {
+                        "description": "Notre Dame Fighting Irish",
+                        "long": False,
+                        "team": {"name": "Fighting Irish", "abbreviation": "ND", "displayAbbreviation": "ND"},
+                    },
+                ]
+            },
+        )
+        queried = []
+
+        def _fetcher(limit=200, series_ticker=None):
+            queried.append(series_ticker)
+            return [
+                {"ticker": "KXNCAAFGAME-26OCT17NDBYU-BYU"},
+                {"ticker": "KXNCAAFGAME-26OCT17NDBYU-ND"},
+            ]
+
+        matches = discover_kalshi_matches_for_polymarket_candidates([cand], markets_fetcher=_fetcher)
+        assert queried == ["KXNCAAFGAME"]
+        assert cand.slug in matches
+        assert matches[cand.slug].kalshi_ticker == "KXNCAAFGAME-26OCT17NDBYU-BYU"
+        assert matches[cand.slug].target_is_long is True
+
+    @pytest.mark.asyncio
+    async def test_attach_match_rolls_back_on_subscribe_error_and_allows_retry(self):
+        ws = _FakeKalshiWS()
+        attempts = {"count": 0}
+        orig_subscribe = ws.subscribe
+
+        async def _flaky_subscribe(channels, tickers):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient subscribe failure")
+            await orig_subscribe(channels, tickers)
+
+        ws.subscribe = _flaky_subscribe
+        feed = KalshiAnchorFeed(ws_client=ws, mono_clock=lambda: 100.0)
+        match = PolymarketUSMatch(
+            kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+            pm_slug="aec-nfl-nyg-det-2026-12-28",
+            league="nfl",
+            target_is_long=True,
+            long_team="NYG",
+            short_team="DET",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+
+        with pytest.raises(RuntimeError, match="transient subscribe failure"):
+            await feed.attach_match(match)
+
+        assert feed.get_match(match.pm_slug) is None
+        assert match.kalshi_ticker not in feed._subscribed_tickers
+        assert match.kalshi_ticker not in feed._slugs_by_ticker
+        assert match.kalshi_ticker not in feed.ob_manager.books
+
+        # Retry succeeds cleanly after rollback
+        await feed.attach_match(match)
+        assert feed.get_match(match.pm_slug) == match
+        assert match.kalshi_ticker in feed._subscribed_tickers
+        assert ws.subscribed == [(["orderbook_delta"], [match.kalshi_ticker])]
+
+    @pytest.mark.asyncio
+    async def test_attaching_second_slug_preserves_original_book_message_timestamp(self):
+        from strategy.fair_value import compute_blended_fair_value
+
+        ws = _FakeKalshiWS()
+        clock = {"now": 100.0}
+        feed = KalshiAnchorFeed(ws_client=ws, mono_clock=lambda: clock["now"])
+
+        m1 = PolymarketUSMatch(
+            kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+            pm_slug="slug-1",
+            league="nfl",
+            target_is_long=True,
+            long_team="NYG",
+            short_team="DET",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        m2 = PolymarketUSMatch(
+            kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+            pm_slug="slug-2",
+            league="nfl",
+            target_is_long=False,
+            long_team="DET",
+            short_team="NYG",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        await feed.attach_match(m1)
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "msg": {
+                "market_ticker": "KXNFLGAME-26DEC28NYGDET-NYG",
+                "yes_dollars_fp": [["0.5100", "100"]],
+                "no_dollars_fp": [["0.4800", "100"]],
+            },
+        })
+
+        # Advance 10s without any new Kalshi message and attach second slug
+        clock["now"] = 110.0
+        await feed.attach_match(m2)
+
+        q1 = feed.get_quote("slug-1")
+        q2 = feed.get_quote("slug-2")
+        assert q1 is not None and q2 is not None
+        assert q1.updated_mono == 100.0
+        assert q2.updated_mono == 100.0
+        assert q1.age_seconds(now=110.0) == pytest.approx(10.0)
+        assert q2.age_seconds(now=110.0) == pytest.approx(10.0)
+
+        fv1 = compute_blended_fair_value(50.0, q1, max_age_seconds=5.0, now=110.0)
+        fv2 = compute_blended_fair_value(50.0, q2, max_age_seconds=5.0, now=110.0)
+        assert fv1.reason == "stale"
+        assert fv2.reason == "stale"
+
+    @pytest.mark.asyncio
+    async def test_ws_client_reconnect_does_not_replay_stale_unsubscribe_and_preserves_modes(self):
+        import json
+        from data.websocket_client import KalshiWebsocketClient
+
+        # 1. Ordinary connected unsubscribe sends immediately
+        client_conn = KalshiWebsocketClient()
+        sent_connected = []
+
+        class _LiveSocket:
+            async def send(self, payload):
+                sent_connected.append(json.loads(payload))
+
+        client_conn.is_connected = True
+        client_conn.ws_connection = _LiveSocket()
+        await client_conn.subscribe(["orderbook_delta"], ["T1"])
+        await client_conn.unsubscribe(["orderbook_delta"], ["T1"])
+        assert [m["cmd"] for m in sent_connected] == ["subscribe", "unsubscribe"]
+        assert client_conn.active_subscriptions == []
+
+        # 2. Disconnected detach -> reattach -> reconnect sends ONLY subscribe (no stale unsubscribe)
+        client_reattach = KalshiWebsocketClient()
+        client_reattach.is_connected = False
+        await client_reattach.subscribe(["orderbook_delta"], ["T1"])
+        await client_reattach.unsubscribe(["orderbook_delta"], ["T1"])
+        await client_reattach.subscribe(["orderbook_delta"], ["T1"])
+
+        replayed_reattach = []
+
+        class _ReconnectSocket:
+            def __init__(self, sink):
+                self._sink = sink
+
+            async def send(self, payload):
+                self._sink.append(json.loads(payload))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        class _Ctx:
+            def __init__(self, sink):
+                self._sock = _ReconnectSocket(sink)
+
+            async def __aenter__(self):
+                return self._sock
+
+            async def __aexit__(self, *args):
+                return False
+
+        async def _run_single_connect(ws_cli, sink):
+            calls = {"n": 0}
+
+            def _fake_connect(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return _Ctx(sink)
+                raise asyncio.CancelledError()
+
+            with patch("data.websocket_client.get_auth_headers", return_value={}), \
+                 patch("data.websocket_client.websockets.connect", side_effect=_fake_connect):
+                with pytest.raises(asyncio.CancelledError):
+                    await ws_cli.connect()
+
+        import asyncio
+        await _run_single_connect(client_reattach, replayed_reattach)
+        assert [m["cmd"] for m in replayed_reattach] == ["subscribe"]
+        assert replayed_reattach[0]["params"]["market_tickers"] == ["T1"]
+
+        # Also verify explicit stale queued unsubscribe is skipped when active_subscriptions covers T1
+        client_stale = KalshiWebsocketClient()
+        client_stale.active_subscriptions = [
+            {"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["T1"]}}
+        ]
+        client_stale.subscription_requests = [
+            {"id": 2, "cmd": "unsubscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["T1"]}}
+        ]
+        replayed_stale = []
+        await _run_single_connect(client_stale, replayed_stale)
+        assert [m["cmd"] for m in replayed_stale] == ["subscribe"]
+
+        # 3. Disconnected detach WITHOUT reattach -> reconnect does NOT subscribe T1
+        client_detach = KalshiWebsocketClient()
+        client_detach.is_connected = False
+        await client_detach.subscribe(["orderbook_delta"], ["T1"])
+        await client_detach.unsubscribe(["orderbook_delta"], ["T1"])
+        replayed_detach = []
+        await _run_single_connect(client_detach, replayed_detach)
+        assert all(m["cmd"] != "subscribe" for m in replayed_detach)
+
+    @pytest.mark.asyncio
+    async def test_sequence_gap_invalidates_affected_tickers_resyncs_and_recovers_on_snapshot(self):
+        import asyncio
+
+        ws = _FakeKalshiWS()
+        clock = {"now": 100.0}
+        feed = KalshiAnchorFeed(ws_client=ws, mono_clock=lambda: clock["now"])
+
+        m1 = PolymarketUSMatch(
+            kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+            pm_slug="slug-nyg",
+            league="nfl",
+            target_is_long=True,
+            long_team="NYG",
+            short_team="DET",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        m2 = PolymarketUSMatch(
+            kalshi_ticker="KXNBAGAME-26DEC28ATLSAS-ATL",
+            pm_slug="slug-atl",
+            league="nba",
+            target_is_long=True,
+            long_team="ATL",
+            short_team="SAS",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        await feed.attach_match(m1)
+        await feed.attach_match(m2)
+
+        # Initial snapshots share sid=7 with seq=1,2
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 7,
+            "seq": 1,
+            "msg": {
+                "market_ticker": m1.kalshi_ticker,
+                "yes_dollars_fp": [["0.5000", "100"]],
+                "no_dollars_fp": [["0.4800", "100"]],
+            },
+        })
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 7,
+            "seq": 2,
+            "msg": {
+                "market_ticker": m2.kalshi_ticker,
+                "yes_dollars_fp": [["0.4000", "100"]],
+                "no_dollars_fp": [["0.5800", "100"]],
+            },
+        })
+        assert feed.get_quote("slug-nyg") is not None
+        assert feed.get_quote("slug-atl") is not None
+
+        # Contiguous delta seq=3 applies cleanly
+        clock["now"] = 101.0
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 7,
+            "seq": 3,
+            "msg": {
+                "market_ticker": m1.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.5100",
+                "delta_fp": "50",
+            },
+        })
+        assert feed.get_quote("slug-nyg").best_bid_cents == pytest.approx(51.0)
+
+        # Sequence gap: seq=5 (missed seq=4) invalidates BOTH tickers on sid=7 and triggers resync
+        clock["now"] = 102.0
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 7,
+            "seq": 5,
+            "msg": {
+                "market_ticker": m1.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.5500",
+                "delta_fp": "50",
+            },
+        })
+        await asyncio.sleep(0)
+        assert feed.get_quote("slug-nyg") is None
+        assert feed.get_quote("slug-atl") is None
+        assert len(ws.unsubscribed) == 2
+        assert len(ws.subscribed) == 4  # initial 2 + resync 2
+
+        # Further deltas while desynced stay suppressed
+        clock["now"] = 103.0
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 7,
+            "seq": 6,
+            "msg": {
+                "market_ticker": m1.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.5500",
+                "delta_fp": "50",
+            },
+        })
+        assert feed.get_quote("slug-nyg") is None
+
+        # Fresh snapshot restores m1 while m2 stays suppressed until m2's own snapshot arrives
+        clock["now"] = 104.0
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 8,
+            "seq": 1,
+            "msg": {
+                "market_ticker": m1.kalshi_ticker,
+                "yes_dollars_fp": [["0.5300", "100"]],
+                "no_dollars_fp": [["0.4600", "100"]],
+            },
+        })
+        assert feed.get_quote("slug-nyg") is not None
+        assert feed.get_quote("slug-nyg").best_bid_cents == pytest.approx(53.0)
+        assert feed.get_quote("slug-atl") is None
+
+        # Stray delta on m2 before m2 snapshot is still suppressed
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 8,
+            "seq": 2,
+            "msg": {
+                "market_ticker": m2.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.4100",
+                "delta_fp": "25",
+            },
+        })
+        assert feed.get_quote("slug-atl") is None
+
+        # Fresh snapshot on m2 recovers m2 cleanly
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 8,
+            "seq": 3,
+            "msg": {
+                "market_ticker": m2.kalshi_ticker,
+                "yes_dollars_fp": [["0.4100", "100"]],
+                "no_dollars_fp": [["0.5700", "100"]],
+            },
+        })
+        assert feed.get_quote("slug-atl") is not None
+        assert feed.get_quote("slug-atl").best_bid_cents == pytest.approx(41.0)
+        await feed.stop()
+
+    def test_decimal_shield_does_not_truncate_fractional_buffer_before_tick_rounding(self):
+        # Anchor 52c, local 50c, long inventory, tick 0.001:
+        # buffer 1.00001 -> raw 0.5300001 -> ceil to 0.531 (control buffer 1.0 -> 0.530)
+        fv_up = FairValueEstimate(
+            fair_value_cents=51.4,
+            kalshi_mid_cents=50.0,
+            anchor_price_cents=52.0,
+            effective_weight=0.70,
+            reason="blended",
+        )
+        res_up_frac = apply_decimal_stale_side_shield(
+            optimal_bid=Decimal("0.490"),
+            optimal_ask=Decimal("0.515"),
+            local_ref_cents=50.0,
+            fair_value_estimate=fv_up,
+            net_position=Decimal("5"),
+            tick_size=Decimal("0.001"),
+            widen_threshold_cents=1.0,
+            pull_threshold_cents=1.5,
+            buffer_cents=1.00001,
+            shadow_mode=False,
+        )
+        assert res_up_frac.ask == Decimal("0.531")
+        assert res_up_frac.min_safe_ask == Decimal("0.531")
+
+        res_up_ctrl = apply_decimal_stale_side_shield(
+            optimal_bid=Decimal("0.490"),
+            optimal_ask=Decimal("0.515"),
+            local_ref_cents=50.0,
+            fair_value_estimate=fv_up,
+            net_position=Decimal("5"),
+            tick_size=Decimal("0.001"),
+            widen_threshold_cents=1.0,
+            pull_threshold_cents=1.5,
+            buffer_cents=1.0,
+            shadow_mode=False,
+        )
+        assert res_up_ctrl.ask == Decimal("0.530")
+
+        # Anchor 48c, local 50c, short inventory, tick 0.001:
+        # buffer 1.00001 -> raw 0.4699999 -> floor to 0.469 (control buffer 1.0 -> 0.470)
+        fv_dn = FairValueEstimate(
+            fair_value_cents=48.6,
+            kalshi_mid_cents=50.0,
+            anchor_price_cents=48.0,
+            effective_weight=0.70,
+            reason="blended",
+        )
+        res_dn_frac = apply_decimal_stale_side_shield(
+            optimal_bid=Decimal("0.485"),
+            optimal_ask=Decimal("0.510"),
+            local_ref_cents=50.0,
+            fair_value_estimate=fv_dn,
+            net_position=Decimal("-5"),
+            tick_size=Decimal("0.001"),
+            widen_threshold_cents=1.0,
+            pull_threshold_cents=1.5,
+            buffer_cents=1.00001,
+            shadow_mode=False,
+        )
+        assert res_dn_frac.bid == Decimal("0.469")
+        assert res_dn_frac.max_safe_bid == Decimal("0.469")
+
+        res_dn_ctrl = apply_decimal_stale_side_shield(
+            optimal_bid=Decimal("0.485"),
+            optimal_ask=Decimal("0.510"),
+            local_ref_cents=50.0,
+            fair_value_estimate=fv_dn,
+            net_position=Decimal("-5"),
+            tick_size=Decimal("0.001"),
+            widen_threshold_cents=1.0,
+            pull_threshold_cents=1.5,
+            buffer_cents=1.0,
+            shadow_mode=False,
+        )
+        assert res_dn_ctrl.bid == Decimal("0.470")
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_populates_pinned_sports_metadata_and_isolates_attach_errors(self, monkeypatch):
+        import asyncio
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        import main as main_mod
+
+        priv = Ed25519PrivateKey.generate()
+        secret_b64 = base64.b64encode(
+            priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+        ).decode("ascii")
+
+        monkeypatch.setattr(config, "POLYMARKET_BOT_ENABLED", True)
+        monkeypatch.setattr(config, "POLYMARKET_DRY_RUN", True)
+        monkeypatch.setattr(config, "POLYMARKET_KEY_ID", "pm-test-key")
+        monkeypatch.setattr(config, "POLYMARKET_SECRET_KEY", secret_b64)
+        monkeypatch.setattr(config, "POLYMARKET_TARGET_SLUG", "aec-nfl-nyg-det-2026-12-28")
+        monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 1)
+        monkeypatch.setattr(config, "POLYMARKET_MAX_SESSION_LOSS_CENTS", 100.0)
+        monkeypatch.setattr(config, "POLYMARKET_KALSHI_ANCHOR_ENABLED", True)
+
+        captured_cands = []
+
+        async def _capture_discover(cands):
+            captured_cands.extend(cands)
+            return {}
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get_market_by_slug(self, slug):
+                return {
+                    "market": {
+                        "slug": slug,
+                        "question": "Giants vs Lions",
+                        "orderPriceMinTickSize": "0.001",
+                        "gameStartTime": "2026-12-28T18:00:00Z",
+                        "endDate": "2026-12-28T22:00:00Z",
+                        "marketSides": [
+                            {"description": "New York Giants", "long": True, "team": {"abbreviation": "NYG"}},
+                            {"description": "Detroit Lions", "long": False, "team": {"abbreviation": "DET"}},
+                        ],
+                    }
+                }
+
+        class _FakeSlot:
+            def __init__(self, client, cfg, **_kwargs):
+                self.market_slug = cfg.market_slug
+                self._session_stop_triggered = True
+
+            def request_stop(self):
+                pass
+
+            async def drain_inflight_submissions(self, timeout_seconds=None):
+                return True
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return True
+
+        fake_feed = MagicMock(
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            attach_match=AsyncMock(),
+            detach_slug=AsyncMock(),
+        )
+
+        with patch("utils.metrics.start_metrics_server"), \
+             patch("main.signal.signal"), \
+             patch("utils.alerting.send_alert", new_callable=AsyncMock), \
+             patch("execution.polymarket_us_client.PolymarketUSClient", _FakeClient), \
+             patch("data.kalshi_anchor_feed.has_kalshi_ws_credentials", return_value=True), \
+             patch("data.kalshi_anchor_feed.KalshiAnchorFeed", return_value=fake_feed), \
+             patch(
+                 "data.kalshi_anchor_feed.discover_kalshi_matches_for_polymarket_candidates_async",
+                 side_effect=_capture_discover,
+             ), \
+             patch("strategy.polymarket_us_market_maker.PolymarketUSMarketMaker", _FakeSlot):
+            await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
+
+        assert len(captured_cands) == 1
+        pinned = captured_cands[0]
+        assert pinned.league == "nfl"
+        assert pinned.game_start_time == datetime.datetime(2026, 12, 28, 18, 0, tzinfo=datetime.timezone.utc)
+        assert len(pinned.raw.get("marketSides", [])) == 2
+
+        # Also verify per-match attach error isolation: failing attach #1 still attaches #2
+        monkeypatch.setattr(config, "POLYMARKET_TARGET_SLUG", "")
+        monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 2)
+        c1 = PolymarketUSMarketCandidate(slug="slug-1", title="G1", league="nfl")
+        c2 = PolymarketUSMarketCandidate(slug="slug-2", title="G2", league="nfl")
+        m1 = PolymarketUSMatch("K1", "slug-1", "nfl", True, "A", "B", Decimal("0.001"), 0.0695, None, None)
+        m2 = PolymarketUSMatch("K2", "slug-2", "nfl", True, "C", "D", Decimal("0.001"), 0.0695, None, None)
+        attached = []
+
+        async def _flaky_attach(match):
+            if match.pm_slug == "slug-1":
+                raise RuntimeError("boom on slug-1")
+            attached.append(match.pm_slug)
+
+        fake_feed_2 = MagicMock(
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            attach_match=AsyncMock(side_effect=_flaky_attach),
+            detach_slug=AsyncMock(),
+        )
+        with patch("utils.metrics.start_metrics_server"), \
+             patch("main.signal.signal"), \
+             patch("utils.alerting.send_alert", new_callable=AsyncMock), \
+             patch("data.kalshi_anchor_feed.has_kalshi_ws_credentials", return_value=True), \
+             patch("data.kalshi_anchor_feed.KalshiAnchorFeed", return_value=fake_feed_2), \
+             patch(
+                 "data.kalshi_anchor_feed.discover_kalshi_matches_for_polymarket_candidates_async",
+                 new_callable=AsyncMock,
+                 return_value={"slug-1": m1, "slug-2": m2},
+             ), \
+             patch("utils.polymarket_us_discovery.discover_polymarket_us_markets", return_value=[c1, c2]), \
+             patch("strategy.polymarket_us_market_maker.PolymarketUSMarketMaker", _FakeSlot):
+            await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
+
+        assert attached == ["slug-2"]
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_skips_replacement_spawn_when_shutdown_fires_during_kalshi_await(self, monkeypatch):
+        import asyncio
+        import base64
+        import signal as signal_mod
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        import main as main_mod
+
+        priv = Ed25519PrivateKey.generate()
+        secret_b64 = base64.b64encode(
+            priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+        ).decode("ascii")
+
+        monkeypatch.setattr(config, "POLYMARKET_BOT_ENABLED", True)
+        monkeypatch.setattr(config, "POLYMARKET_DRY_RUN", True)
+        monkeypatch.setattr(config, "POLYMARKET_KEY_ID", "pm-test-key")
+        monkeypatch.setattr(config, "POLYMARKET_SECRET_KEY", secret_b64)
+        monkeypatch.setattr(config, "POLYMARKET_TARGET_SLUG", "")
+        monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 2)
+        monkeypatch.setattr(config, "POLYMARKET_MAX_SESSION_LOSS_CENTS", 100.0)
+        monkeypatch.setattr(config, "POLYMARKET_KALSHI_ANCHOR_ENABLED", True)
+
+        sig_handlers = {}
+
+        def _capture_signal(sig, handler):
+            sig_handlers[sig] = handler
+
+        spawned_slugs = []
+
+        class _FakeSlot:
+            def __init__(self, client, cfg, **_kwargs):
+                self.market_slug = cfg.market_slug
+                self._session_stop_triggered = False
+                self._stopped = asyncio.Event()
+                spawned_slugs.append(cfg.market_slug)
+
+            def request_stop(self):
+                self._stopped.set()
+
+            async def drain_inflight_submissions(self, timeout_seconds=None):
+                return True
+
+            async def start(self):
+                if self.market_slug == "slug-retiring":
+                    return None  # exits normally to trigger replacement discovery
+                await self._stopped.wait()
+
+            async def stop(self):
+                self._stopped.set()
+                return True
+
+        c_retire = PolymarketUSMarketCandidate(slug="slug-retiring", title="R", league="nfl")
+        c_keep = PolymarketUSMarketCandidate(slug="slug-active", title="A", league="nfl")
+        c_rep = PolymarketUSMarketCandidate(slug="slug-replacement", title="Rep", league="nfl")
+        m_rep = PolymarketUSMatch("KREP", "slug-replacement", "nfl", True, "X", "Y", Decimal("0.001"), 0.0695, None, None)
+
+        disc_calls = {"n": 0}
+
+        def _fake_discover(*args, **kwargs):
+            disc_calls["n"] += 1
+            if disc_calls["n"] == 1:
+                return [c_retire, c_keep]
+            return [c_keep, c_rep]
+
+        async def _kalshi_match_side_effect(cands):
+            slugs = [c.slug for c in cands]
+            if "slug-replacement" in slugs:
+                # Simulate SIGTERM arriving while awaiting Kalshi anchor match/attach!
+                sig_handlers[signal_mod.SIGTERM](signal_mod.SIGTERM, None)
+                return {"slug-replacement": m_rep}
+            return {}
+
+        fake_feed = MagicMock(
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            attach_match=AsyncMock(),
+            detach_slug=AsyncMock(),
+        )
+
+        with patch("utils.metrics.start_metrics_server"), \
+             patch("main.signal.signal", side_effect=_capture_signal), \
+             patch("utils.alerting.send_alert", new_callable=AsyncMock), \
+             patch("data.kalshi_anchor_feed.has_kalshi_ws_credentials", return_value=True), \
+             patch("data.kalshi_anchor_feed.KalshiAnchorFeed", return_value=fake_feed), \
+             patch(
+                 "data.kalshi_anchor_feed.discover_kalshi_matches_for_polymarket_candidates_async",
+                 side_effect=_kalshi_match_side_effect,
+             ), \
+             patch("utils.polymarket_us_discovery.discover_polymarket_us_markets", side_effect=_fake_discover), \
+             patch("strategy.polymarket_us_market_maker.PolymarketUSMarketMaker", _FakeSlot):
+            await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
+
+        assert "slug-replacement" not in spawned_slugs
+        assert spawned_slugs == ["slug-retiring", "slug-active"]
+        fake_feed.attach_match.assert_not_awaited()
+        fake_feed.stop.assert_awaited_once()
