@@ -300,7 +300,8 @@ def rank_polymarket_us_markets(
     candidates: Sequence[PolymarketUSMarketCandidate],
     *,
     max_results: int = 5,
-    imminent_hours: float = 18.0,
+    imminent_hours: float = 4.0,
+    same_day_hours: float = 18.0,
     min_midpoint: Decimal = Decimal("0.25"),
     max_midpoint: Decimal = Decimal("0.75"),
     max_spread: Decimal = Decimal("0.15"),
@@ -309,7 +310,9 @@ def rank_polymarket_us_markets(
 ) -> List[PolymarketUSMarketCandidate]:
     """
     Filters candidates by BBO health (when BBO is populated or require_bbo=True) and ranks
-    them prioritizing imminent games first, then highest liquidity and volume.
+    them prioritizing live/imminent games (<= imminent_hours based on game_start_time or
+    end_time) ahead of later same-day games (<= same_day_hours) and distant games, then
+    by highest liquidity and volume within each urgency tier.
     """
     ref_now = now or datetime.datetime.now(datetime.timezone.utc)
     if ref_now.tzinfo is None:
@@ -329,14 +332,24 @@ def rank_polymarket_us_markets(
                 continue
         filtered.append(c)
 
+    resolved_same_day = max(float(imminent_hours), float(same_day_hours))
+
     def _sort_key(c: PolymarketUSMarketCandidate):
-        if c.end_time is not None:
-            hours_away = max(0.0, (c.end_time - ref_now).total_seconds() / 3600.0)
-            is_imminent = 0 if hours_away <= imminent_hours else 1
+        ref_dt = c.game_start_time or c.end_time
+        if ref_dt is not None:
+            if ref_dt.tzinfo is None:
+                ref_dt = ref_dt.replace(tzinfo=datetime.timezone.utc)
+            hours_away = max(0.0, (ref_dt - ref_now).total_seconds() / 3600.0)
+            if hours_away <= float(imminent_hours):
+                urgency = 0
+            elif hours_away <= resolved_same_day:
+                urgency = 1
+            else:
+                urgency = 2
         else:
             hours_away = 1e9
-            is_imminent = 1
-        return (is_imminent, -float(c.liquidity_dollars), -float(c.volume_dollars), hours_away, c.slug)
+            urgency = 2
+        return (urgency, -float(c.liquidity_dollars), -float(c.volume_dollars), hours_away, c.slug)
 
     filtered.sort(key=_sort_key)
     return filtered[: max(0, int(max_results))]

@@ -727,6 +727,14 @@ class OrderManager:
                     await asyncio.to_thread(self._update_db_order_status, client_order_id, "cancelled")
                     return True
                 elif response.status_code == 404:
+                    if self._is_recently_cleared(client_order_id, order_id):
+                        logger.info(
+                            f"DELETE 404 for order {client_order_id} ({order_id}): "
+                            f"already confirmed cleared/filled within propagation window."
+                        )
+                        self.active_orders.pop(client_order_id, None)
+                        await asyncio.to_thread(self._update_db_order_status, client_order_id, "verified_cleared_404")
+                        return True
                     # Never assume 404 means the order is already cleared without empirical verification!
                     logger.warning(
                         f"DELETE 404 for order {client_order_id} ({order_id}, shard={shard_idx}); "

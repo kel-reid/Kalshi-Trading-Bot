@@ -573,6 +573,7 @@ class MarketDataRecorder:
         pm_us_ws: Optional[Any] = None,
         pm_us_taker_fee_rate: float = DEFAULT_PM_US_API_TAKER_FEE_RATE,
         cross_venue_max_age_seconds: float = 10.0,
+        cross_venue_heartbeat_seconds: float = 1.0,
         clock_ms: Optional[Callable[[], int]] = None,
         mono_clock: Optional[Callable[[], float]] = None,
     ):
@@ -589,6 +590,7 @@ class MarketDataRecorder:
         self._mono_clock = mono_clock or time.monotonic
         self.pm_us_taker_fee_rate = max(0.0, float(pm_us_taker_fee_rate))
         self.cross_venue_max_age_seconds = max(0.1, float(cross_venue_max_age_seconds))
+        self.cross_venue_heartbeat_seconds = max(0.0, float(cross_venue_heartbeat_seconds))
 
         self.writer = PartitionedStreamWriter(
             output_dir=output_dir,
@@ -613,6 +615,8 @@ class MarketDataRecorder:
         self._pm_us_raw_books: Dict[str, Dict[str, Any]] = {}
         self._last_cv_log_mono: Dict[str, float] = {}
         self._last_cv_opp_log_mono: Dict[str, float] = {}
+        self._last_cv_bbo: Dict[str, Tuple[float, float, float, float]] = {}
+        self._last_cv_write_mono: Dict[str, float] = {}
 
         self._stop_event = asyncio.Event()
 
@@ -680,6 +684,25 @@ class MarketDataRecorder:
         )
         if row is None:
             return None
+
+        # Deduplicate unchanged BBO size-only ticks within the heartbeat interval to keep disk
+        # usage bounded (~95% reduction) while capturing every BBO price change at full tick fidelity.
+        bbo_key = (
+            float(row["k_bid"]),
+            float(row["k_ask"]),
+            float(row["pm_bid"]),
+            float(row["pm_ask"]),
+        )
+        last_bbo = self._last_cv_bbo.get(kalshi_ticker)
+        last_write = self._last_cv_write_mono.get(kalshi_ticker, -1e9)
+        if (
+            self.cross_venue_heartbeat_seconds > 0.0
+            and last_bbo == bbo_key
+            and (now_mono - last_write) < self.cross_venue_heartbeat_seconds
+        ):
+            return None
+        self._last_cv_bbo[kalshi_ticker] = bbo_key
+        self._last_cv_write_mono[kalshi_ticker] = now_mono
 
         self.writer.append("cross_venue", row)
 

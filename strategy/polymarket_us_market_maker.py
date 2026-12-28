@@ -78,7 +78,11 @@ class PolymarketUSBotConfig:
     max_book_age_seconds: float = 15.0
     drain_timeout_seconds: float = 10.0
     cancel_verify_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5)
-    replace_tolerance_dollars: Decimal = Decimal("0.005")
+    replace_tolerance_dollars: Decimal = Decimal("0.01")
+    # Finished/settled zombie-slot auto-rotation (0 disables hold; rotates when flat at extreme prices)
+    settled_price_low_cents: float = 3.0
+    settled_price_high_cents: float = 97.0
+    settled_hold_seconds: float = 300.0
     # Adverse-selection shields (Step 2 / PR #116)
     post_fill_pause_seconds: float = 12.0
     price_velocity_threshold_cents: float = 4.0
@@ -268,6 +272,7 @@ class PolymarketUSMarketMaker:
         self._velocity_max_dq: Deque[Tuple[float, float]] = deque()
         self._velocity_quiesce_until_mono: float = 0.0
         self._last_fill_mono: Optional[float] = None
+        self._settled_since_mono: Optional[float] = None
         self.markout_tracker = FillMarkoutTracker(min_samples=cfg.markout_min_samples)
         self._last_published_markout_state: Optional[
             Tuple[Tuple[Tuple[float, Optional[float]], ...], int]
@@ -975,13 +980,32 @@ class PolymarketUSMarketMaker:
         if self.orderbook is None or self.orderbook.best_bid is None or self.orderbook.best_ask is None:
             return None, None, Decimal("0"), Decimal("0"), "no_book"
 
-        if self.is_book_stale(now_mono=now_mono):
-            return None, None, Decimal("0"), Decimal("0"), "stale_book"
-
         best_bid = self.orderbook.best_bid
         best_ask = self.orderbook.best_ask
         mid_dollars = (best_bid + best_ask) / Decimal("2")
         mid_cents = float(mid_dollars * Decimal("100"))
+        ref_mono = time.monotonic() if now_mono is None else float(now_mono)
+
+        # Auto-rotate out of settled/finished zombie games (Polymarket US endDate often extends
+        # hours/days past actual game completion while the book sits quietly at <=3c or >=97c).
+        # Evaluated before staleness so a completely quiet 0.15c finished book still rotates out.
+        if (
+            self.cfg.settled_hold_seconds > 0.0
+            and self.net_position == Decimal("0")
+            and (
+                (self.cfg.settled_price_low_cents > 0.0 and mid_cents <= self.cfg.settled_price_low_cents)
+                or (self.cfg.settled_price_high_cents < 100.0 and mid_cents >= self.cfg.settled_price_high_cents)
+            )
+        ):
+            if self._settled_since_mono is None:
+                self._settled_since_mono = ref_mono
+            elif (ref_mono - self._settled_since_mono) >= float(self.cfg.settled_hold_seconds):
+                return None, None, Decimal("0"), Decimal("0"), "settled"
+        else:
+            self._settled_since_mono = None
+
+        if self.is_book_stale(now_mono=now_mono):
+            return None, None, Decimal("0"), Decimal("0"), "stale_book"
 
         underwater = self._check_underwater_state(mid_cents)
         if underwater == "stop_loss":
@@ -1009,7 +1033,6 @@ class PolymarketUSMarketMaker:
         # Adverse-selection pause flags (underwater stop_loss & tighten above intentionally bypass these).
         # When flat, withdraw both sides. When holding inventory, suppress ONLY the accumulating side
         # and keep the passive inventory-reducing exit side active (strictly capped to abs(net_position)).
-        ref_mono = time.monotonic() if now_mono is None else float(now_mono)
         pause_mode: Optional[str] = None
         if (
             self.cfg.post_fill_pause_seconds > 0.0
@@ -1319,11 +1342,17 @@ class PolymarketUSMarketMaker:
 
         bid_px, ask_px, bid_qty, ask_qty, mode = self.compute_target_quotes()
 
-        if mode in ("session_stop", "expiring"):
+        if mode in ("session_stop", "expiring", "settled"):
             cleared = True
             if not self.cfg.dry_run:
                 cleared = await self._drain_and_sweep(reason=mode)
-            if mode == "session_stop":
+            if mode == "settled":
+                logger.info(
+                    "Polymarket US slot %s appears settled/finished (flat at extreme mid for >=%.0fs); rotating slot.",
+                    self.market_slug,
+                    self.cfg.settled_hold_seconds,
+                )
+            elif mode == "session_stop":
                 pooled = self._get_pooled_session_pnl_cents()
                 cancel_note = "all open orders cancelled." if cleared else "OPEN ORDER CANCELLATION UNCONFIRMED!"
                 await send_alert(
@@ -1653,7 +1682,7 @@ class PolymarketUSMarketMaker:
         try:
             while self._running and not self._stop_event.is_set():
                 mode = await self.execute_quote_cycle()
-                if mode in ("session_stop", "expiring"):
+                if mode in ("session_stop", "expiring", "settled"):
                     break
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=self.cfg.quote_interval_seconds)
