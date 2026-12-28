@@ -350,11 +350,12 @@ class TestPolymarketUSPerLeagueAndUnderwaterGating:
         monkeypatch.setattr(config, "POLYMARKET_TARGET_SLUG", "")
         monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 2)
         monkeypatch.setattr(config, "POLYMARKET_MAX_SESSION_LOSS_CENTS", 100.0)
+        monkeypatch.setattr(config, "POLYMARKET_KALSHI_ANCHOR_ENABLED", False)
 
         captured_cfgs: list[PolymarketUSBotConfig] = []
 
         class _FakeSlot:
-            def __init__(self, client, cfg, pnl_tracker=None, heartbeat_path=None):
+            def __init__(self, client, cfg, pnl_tracker=None, heartbeat_path=None, **_kwargs):
                 self.market_slug = cfg.market_slug
                 self.cfg = cfg
                 self.pnl_tracker = pnl_tracker

@@ -186,6 +186,16 @@ async def run_polymarket_us_orchestrator() -> None:
         POLYMARKET_DANGER_PRICE_LOW,
         POLYMARKET_DRY_RUN,
         POLYMARKET_EXPIRATION_BUFFER_MINUTES,
+        POLYMARKET_KALSHI_ANCHOR_ENABLED,
+        POLYMARKET_KALSHI_ANCHOR_MAX_AGE_SECONDS,
+        POLYMARKET_KALSHI_ANCHOR_MAX_DIVERGENCE_CENTS,
+        POLYMARKET_KALSHI_ANCHOR_MAX_SPREAD_CENTS,
+        POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE,
+        POLYMARKET_KALSHI_ANCHOR_WEIGHT,
+        POLYMARKET_KALSHI_SHIELD_BUFFER_CENTS,
+        POLYMARKET_KALSHI_SHIELD_ENABLED,
+        POLYMARKET_KALSHI_SHIELD_PULL_CENTS,
+        POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS,
         POLYMARKET_KEY_ID,
         POLYMARKET_L2_IMBALANCE_LEVELS,
         POLYMARKET_L2_IMBALANCE_MAX_SHIFT_CENTS,
@@ -241,6 +251,7 @@ async def run_polymarket_us_orchestrator() -> None:
         "PolymarketUSWS",
         "PolymarketUSClient",
         "PolymarketUSDiscovery",
+        "KalshiAnchorFeed",
     ):
         logging.getLogger(_logger_name).setLevel(logging.INFO)
 
@@ -282,6 +293,30 @@ async def run_polymarket_us_orchestrator() -> None:
     global_killer = PolymarketUSKillSwitch(client, market_slug=None)
     session_pnl_tracker = PnLTracker()
 
+    # Optional read-only Kalshi WS Fair-Value Anchor shared across all Polymarket US slots
+    kalshi_anchor_feed = None
+    if POLYMARKET_KALSHI_ANCHOR_ENABLED:
+        from data.kalshi_anchor_feed import (
+            KalshiAnchorFeed,
+            discover_kalshi_matches_for_polymarket_candidates_async,
+            has_kalshi_ws_credentials,
+        )
+
+        if has_kalshi_ws_credentials():
+            kalshi_anchor_feed = KalshiAnchorFeed()
+            await kalshi_anchor_feed.start()
+            print(
+                f"Kalshi Fair-Value Anchor enabled for Polymarket US "
+                f"(weight={POLYMARKET_KALSHI_ANCHOR_WEIGHT:.2f}, shadow={POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE}, "
+                f"shield={POLYMARKET_KALSHI_SHIELD_ENABLED} widen={POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS}c "
+                f"pull={POLYMARKET_KALSHI_SHIELD_PULL_CENTS}c)"
+            )
+        else:
+            print(
+                "Warning: POLYMARKET_KALSHI_ANCHOR_ENABLED=true but Kalshi WS credentials are missing; "
+                "continuing without external Kalshi anchor."
+            )
+
     def _get_pooled_session_pnl_cents() -> float:
         return sum(
             float(session_pnl_tracker.get_market_summary(slug).get("total_pnl_cents", 0.0))
@@ -295,252 +330,294 @@ async def run_polymarket_us_orchestrator() -> None:
     )
 
     retry_interval = 30
-    while not shutdown_event.is_set():
-        if _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS):
-            print(
-                f"Polymarket US pooled session stop-loss already breached "
-                f"({_get_pooled_session_pnl_cents():.1f}c <= -{POLYMARKET_MAX_SESSION_LOSS_CENTS}c); halting."
-            )
-            break
-        candidates: list[PolymarketUSMarketCandidate] = []
-        if POLYMARKET_TARGET_SLUG:
-            pinned_tick = Decimal("0.01")
-            pinned_end = None
-            try:
-                from utils.polymarket_us_discovery import _parse_iso_datetime
-                from execution.polymarket_us_client import _to_decimal
-
-                meta = await asyncio.to_thread(client.get_market_by_slug, POLYMARKET_TARGET_SLUG)
-                market_meta = meta.get("market", meta) if isinstance(meta, dict) else {}
-                if isinstance(market_meta, dict):
-                    raw_tick = _to_decimal(market_meta.get("orderPriceMinTickSize") or market_meta.get("tickSize"))
-                    if raw_tick is not None and Decimal("0") < raw_tick < Decimal("1"):
-                        pinned_tick = raw_tick
-                    pinned_end = _parse_iso_datetime(
-                        market_meta.get("endDate") or market_meta.get("end_date")
-                    )
-            except Exception as meta_exc:
-                print(f"Warning: metadata lookup for pinned slug {POLYMARKET_TARGET_SLUG} failed ({meta_exc}); using tick_size=0.01.")
-
-            candidates = [
-                PolymarketUSMarketCandidate(
-                    slug=POLYMARKET_TARGET_SLUG,
-                    title=POLYMARKET_TARGET_SLUG,
-                    league="custom",
-                    end_time=pinned_end,
-                    tick_size=pinned_tick,
+    try:
+        while not shutdown_event.is_set():
+            if _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS):
+                print(
+                    f"Polymarket US pooled session stop-loss already breached "
+                    f"({_get_pooled_session_pnl_cents():.1f}c <= -{POLYMARKET_MAX_SESSION_LOSS_CENTS}c); halting."
                 )
-            ]
-        else:
-            try:
-                candidates = await asyncio.to_thread(
-                    discover_polymarket_us_markets,
+                break
+            candidates: list[PolymarketUSMarketCandidate] = []
+            if POLYMARKET_TARGET_SLUG:
+                pinned_tick = Decimal("0.01")
+                pinned_end = None
+                try:
+                    from utils.polymarket_us_discovery import _parse_iso_datetime
+                    from execution.polymarket_us_client import _to_decimal
+
+                    meta = await asyncio.to_thread(client.get_market_by_slug, POLYMARKET_TARGET_SLUG)
+                    market_meta = meta.get("market", meta) if isinstance(meta, dict) else {}
+                    if isinstance(market_meta, dict):
+                        raw_tick = _to_decimal(market_meta.get("orderPriceMinTickSize") or market_meta.get("tickSize"))
+                        if raw_tick is not None and Decimal("0") < raw_tick < Decimal("1"):
+                            pinned_tick = raw_tick
+                        pinned_end = _parse_iso_datetime(
+                            market_meta.get("endDate") or market_meta.get("end_date")
+                        )
+                except Exception as meta_exc:
+                    print(f"Warning: metadata lookup for pinned slug {POLYMARKET_TARGET_SLUG} failed ({meta_exc}); using tick_size=0.01.")
+
+                candidates = [
+                    PolymarketUSMarketCandidate(
+                        slug=POLYMARKET_TARGET_SLUG,
+                        title=POLYMARKET_TARGET_SLUG,
+                        league="custom",
+                        end_time=pinned_end,
+                        tick_size=pinned_tick,
+                    )
+                ]
+            else:
+                try:
+                    candidates = await asyncio.to_thread(
+                        discover_polymarket_us_markets,
+                        client,
+                        leagues=POLYMARKET_LEAGUES,
+                        limit=POLYMARKET_MAX_CONCURRENT_MARKETS,
+                        moneyline_only=True,
+                    )
+                except Exception as exc:
+                    print(f"Polymarket US discovery error: {exc}; retrying in {retry_interval}s...")
+
+            if not candidates:
+                print(f"No eligible Polymarket US sports moneyline markets found. Retrying in {retry_interval}s...")
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=retry_interval)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            def _build_slot(cand: PolymarketUSMarketCandidate) -> tuple[PolymarketUSMarketMaker, str]:
+                league_key = cand.slug if cand.league == "custom" else (cand.league or cand.slug)
+                slot_min_spread = get_polymarket_min_spread_cents(league_key)
+                slot_tighten = get_polymarket_position_tighten_cents(league_key)
+                slot_stop_loss = get_polymarket_position_stop_loss_cents(league_key)
+                cfg = PolymarketUSBotConfig(
+                    market_slug=cand.slug,
+                    tick_size=cand.tick_size,
+                    gamma=POLYMARKET_RISK_GAMMA,
+                    min_spread_cents=slot_min_spread,
+                    order_size=Decimal(str(POLYMARKET_ORDER_SIZE)),
+                    order_dollars=Decimal(str(POLYMARKET_ORDER_DOLLARS)),
+                    max_position_contracts=Decimal(str(POLYMARKET_MAX_POSITION_CONTRACTS)),
+                    max_quote_position_ratio=POLYMARKET_MAX_QUOTE_POSITION_RATIO,
+                    danger_price_low_cents=POLYMARKET_DANGER_PRICE_LOW,
+                    danger_price_high_cents=POLYMARKET_DANGER_PRICE_HIGH,
+                    position_tighten_cents=slot_tighten,
+                    position_stop_loss_cents=slot_stop_loss,
+                    max_session_loss_cents=POLYMARKET_MAX_SESSION_LOSS_CENTS,
+                    expiration_buffer_minutes=POLYMARKET_EXPIRATION_BUFFER_MINUTES,
+                    post_fill_pause_seconds=POLYMARKET_POST_FILL_PAUSE_SECONDS,
+                    price_velocity_threshold_cents=POLYMARKET_PRICE_VELOCITY_THRESHOLD_CENTS,
+                    price_velocity_window_seconds=POLYMARKET_PRICE_VELOCITY_WINDOW_SECONDS,
+                    price_velocity_quiesce_seconds=POLYMARKET_PRICE_VELOCITY_QUIESCE_SECONDS,
+                    microprice_enabled=POLYMARKET_MICROPRICE_ENABLED,
+                    microprice_max_shift_cents=POLYMARKET_MICROPRICE_MAX_SHIFT_CENTS,
+                    l2_imbalance_levels=POLYMARKET_L2_IMBALANCE_LEVELS,
+                    l2_imbalance_max_shift_cents=POLYMARKET_L2_IMBALANCE_MAX_SHIFT_CENTS,
+                    markout_adaptive_spread_enabled=POLYMARKET_MARKOUT_ADAPTIVE_SPREAD_ENABLED,
+                    markout_adverse_threshold_cents=POLYMARKET_MARKOUT_ADVERSE_THRESHOLD_CENTS,
+                    markout_max_padding_cents=POLYMARKET_MARKOUT_MAX_PADDING_CENTS,
+                    markout_min_samples=POLYMARKET_MARKOUT_MIN_SAMPLES,
+                    kalshi_anchor_enabled=POLYMARKET_KALSHI_ANCHOR_ENABLED,
+                    kalshi_anchor_shadow_mode=POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE,
+                    kalshi_anchor_weight=POLYMARKET_KALSHI_ANCHOR_WEIGHT,
+                    kalshi_anchor_max_age_seconds=POLYMARKET_KALSHI_ANCHOR_MAX_AGE_SECONDS,
+                    kalshi_anchor_max_spread_cents=POLYMARKET_KALSHI_ANCHOR_MAX_SPREAD_CENTS,
+                    kalshi_anchor_max_divergence_cents=POLYMARKET_KALSHI_ANCHOR_MAX_DIVERGENCE_CENTS,
+                    kalshi_shield_enabled=POLYMARKET_KALSHI_SHIELD_ENABLED,
+                    kalshi_shield_widen_cents=POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS,
+                    kalshi_shield_pull_cents=POLYMARKET_KALSHI_SHIELD_PULL_CENTS,
+                    kalshi_shield_buffer_cents=POLYMARKET_KALSHI_SHIELD_BUFFER_CENTS,
+                    dry_run=POLYMARKET_DRY_RUN,
+                    end_time=cand.end_time,
+                )
+                slot_kwargs: dict[str, object] = {
+                    "pnl_tracker": session_pnl_tracker,
+                    "heartbeat_path": "/tmp/bot_heartbeat",
+                }
+                if kalshi_anchor_feed is not None:
+                    slot_kwargs["kalshi_anchor_feed"] = kalshi_anchor_feed
+                bot = PolymarketUSMarketMaker(
                     client,
-                    leagues=POLYMARKET_LEAGUES,
-                    limit=POLYMARKET_MAX_CONCURRENT_MARKETS,
-                    moneyline_only=True,
+                    cfg,
+                    **slot_kwargs,
                 )
-            except Exception as exc:
-                print(f"Polymarket US discovery error: {exc}; retrying in {retry_interval}s...")
+                summary = f"{cand.slug} (spread={slot_min_spread:.1f}c, tighten={slot_tighten:.1f}c, stop={slot_stop_loss:.1f}c)"
+                return bot, summary
 
-        if not candidates:
-            print(f"No eligible Polymarket US sports moneyline markets found. Retrying in {retry_interval}s...")
+            selected_cands = candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]
+            if kalshi_anchor_feed is not None and selected_cands:
+                try:
+                    kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(selected_cands)
+                    for match in kalshi_matches.values():
+                        await kalshi_anchor_feed.attach_match(match)
+                except Exception as anchor_exc:
+                    print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
+
+            active_slots: dict[asyncio.Task, PolymarketUSMarketMaker] = {}
+            slot_summaries: list[str] = []
+            for cand in selected_cands:
+                bot, summary = _build_slot(cand)
+                active_slots[asyncio.create_task(bot.start())] = bot
+                slot_summaries.append(summary)
+
+            slot_slugs = [b.market_slug for b in active_slots.values()]
+            print(f"Launching {len(active_slots)} Polymarket US slot(s): {', '.join(slot_summaries)}")
+            await send_alert(
+                f"Polymarket US Bot started ({mode_label}) on {len(active_slots)} slot(s): {', '.join(slot_slugs)} "
+                f"| order_dollars=${POLYMARKET_ORDER_DOLLARS:.2f} | session_stop=-${POLYMARKET_MAX_SESSION_LOSS_CENTS / 100.0:.2f}",
+                bypass_throttle=True,
+            )
+            stop_waiter = asyncio.create_task(shutdown_event.wait())
+            session_halted = False
+            retired_slugs: set[str] = set()
+
+            async def _drain_and_cancel_active() -> list[BaseException]:
+                remaining_tasks = list(active_slots.keys())
+                for b in active_slots.values():
+                    b.request_stop()
+                if remaining_tasks:
+                    _finished, still_running = await asyncio.wait(remaining_tasks, timeout=15.0)
+                    for t in still_running:
+                        t.cancel()
+                    results = await asyncio.gather(*remaining_tasks, return_exceptions=True)
+                    return [r for r in results if isinstance(r, BaseException) and not isinstance(r, asyncio.CancelledError)]
+                return []
+
             try:
-                await asyncio.wait_for(shutdown_event.wait(), timeout=retry_interval)
-            except asyncio.TimeoutError:
-                pass
-            continue
-
-        def _build_slot(cand: PolymarketUSMarketCandidate) -> tuple[PolymarketUSMarketMaker, str]:
-            league_key = cand.slug if cand.league == "custom" else (cand.league or cand.slug)
-            slot_min_spread = get_polymarket_min_spread_cents(league_key)
-            slot_tighten = get_polymarket_position_tighten_cents(league_key)
-            slot_stop_loss = get_polymarket_position_stop_loss_cents(league_key)
-            cfg = PolymarketUSBotConfig(
-                market_slug=cand.slug,
-                tick_size=cand.tick_size,
-                gamma=POLYMARKET_RISK_GAMMA,
-                min_spread_cents=slot_min_spread,
-                order_size=Decimal(str(POLYMARKET_ORDER_SIZE)),
-                order_dollars=Decimal(str(POLYMARKET_ORDER_DOLLARS)),
-                max_position_contracts=Decimal(str(POLYMARKET_MAX_POSITION_CONTRACTS)),
-                max_quote_position_ratio=POLYMARKET_MAX_QUOTE_POSITION_RATIO,
-                danger_price_low_cents=POLYMARKET_DANGER_PRICE_LOW,
-                danger_price_high_cents=POLYMARKET_DANGER_PRICE_HIGH,
-                position_tighten_cents=slot_tighten,
-                position_stop_loss_cents=slot_stop_loss,
-                max_session_loss_cents=POLYMARKET_MAX_SESSION_LOSS_CENTS,
-                expiration_buffer_minutes=POLYMARKET_EXPIRATION_BUFFER_MINUTES,
-                post_fill_pause_seconds=POLYMARKET_POST_FILL_PAUSE_SECONDS,
-                price_velocity_threshold_cents=POLYMARKET_PRICE_VELOCITY_THRESHOLD_CENTS,
-                price_velocity_window_seconds=POLYMARKET_PRICE_VELOCITY_WINDOW_SECONDS,
-                price_velocity_quiesce_seconds=POLYMARKET_PRICE_VELOCITY_QUIESCE_SECONDS,
-                microprice_enabled=POLYMARKET_MICROPRICE_ENABLED,
-                microprice_max_shift_cents=POLYMARKET_MICROPRICE_MAX_SHIFT_CENTS,
-                l2_imbalance_levels=POLYMARKET_L2_IMBALANCE_LEVELS,
-                l2_imbalance_max_shift_cents=POLYMARKET_L2_IMBALANCE_MAX_SHIFT_CENTS,
-                markout_adaptive_spread_enabled=POLYMARKET_MARKOUT_ADAPTIVE_SPREAD_ENABLED,
-                markout_adverse_threshold_cents=POLYMARKET_MARKOUT_ADVERSE_THRESHOLD_CENTS,
-                markout_max_padding_cents=POLYMARKET_MARKOUT_MAX_PADDING_CENTS,
-                markout_min_samples=POLYMARKET_MARKOUT_MIN_SAMPLES,
-                dry_run=POLYMARKET_DRY_RUN,
-                end_time=cand.end_time,
-            )
-            bot = PolymarketUSMarketMaker(
-                client,
-                cfg,
-                pnl_tracker=session_pnl_tracker,
-                heartbeat_path="/tmp/bot_heartbeat",
-            )
-            summary = f"{cand.slug} (spread={slot_min_spread:.1f}c, tighten={slot_tighten:.1f}c, stop={slot_stop_loss:.1f}c)"
-            return bot, summary
-
-        active_slots: dict[asyncio.Task, PolymarketUSMarketMaker] = {}
-        slot_summaries: list[str] = []
-        for cand in candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]:
-            bot, summary = _build_slot(cand)
-            active_slots[asyncio.create_task(bot.start())] = bot
-            slot_summaries.append(summary)
-
-        slot_slugs = [b.market_slug for b in active_slots.values()]
-        print(f"Launching {len(active_slots)} Polymarket US slot(s): {', '.join(slot_summaries)}")
-        await send_alert(
-            f"Polymarket US Bot started ({mode_label}) on {len(active_slots)} slot(s): {', '.join(slot_slugs)} "
-            f"| order_dollars=${POLYMARKET_ORDER_DOLLARS:.2f} | session_stop=-${POLYMARKET_MAX_SESSION_LOSS_CENTS / 100.0:.2f}",
-            bypass_throttle=True,
-        )
-        stop_waiter = asyncio.create_task(shutdown_event.wait())
-        session_halted = False
-        retired_slugs: set[str] = set()
-
-        async def _drain_and_cancel_active() -> list[BaseException]:
-            remaining_tasks = list(active_slots.keys())
-            for b in active_slots.values():
-                b.request_stop()
-            if remaining_tasks:
-                _finished, still_running = await asyncio.wait(remaining_tasks, timeout=15.0)
-                for t in still_running:
-                    t.cancel()
-                results = await asyncio.gather(*remaining_tasks, return_exceptions=True)
-                return [r for r in results if isinstance(r, BaseException) and not isinstance(r, asyncio.CancelledError)]
-            return []
-
-        try:
-            while active_slots and not shutdown_event.is_set():
-                done, _pending = await asyncio.wait(
-                    [*active_slots.keys(), stop_waiter],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                if stop_waiter in done:
-                    await _drain_and_cancel_active()
-                    session_halted = True
-                    break
-
-                finished_tasks = [t for t in done if t is not stop_waiter]
-                slot_exc: BaseException | None = None
-                for t in finished_tasks:
-                    if not t.cancelled():
-                        exc = t.exception()
-                        if exc is not None:
-                            slot_exc = exc
-
-                if slot_exc is not None:
-                    current_slugs = [b.market_slug for b in active_slots.values()]
-                    sibling_errors = await _drain_and_cancel_active()
-                    if slot_exc is None and sibling_errors:
-                        slot_exc = sibling_errors[0]
-                    print(f"Polymarket US slot exited with error: {slot_exc}")
-                    if not POLYMARKET_DRY_RUN:
-                        for b in active_slots.values():
-                            await b.drain_inflight_submissions(timeout_seconds=None)
-                        await global_killer.trigger(reason="slot_crash")
-                    await send_alert(
-                        f"CRITICAL: Polymarket US slot crashed on {current_slugs}: {slot_exc}",
-                        bypass_throttle=True,
+                while active_slots and not shutdown_event.is_set():
+                    done, _pending = await asyncio.wait(
+                        [*active_slots.keys(), stop_waiter],
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                    raise slot_exc
 
-                if any(b._session_stop_triggered for b in active_slots.values()) or (
-                    _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS)
-                ):
-                    await _drain_and_cancel_active()
-                    print("Polymarket US session stop-loss triggered; halting container without respawning.")
-                    await send_alert(
-                        f"CRITICAL: Polymarket US session stop-loss halted container "
-                        f"(pooled PnL={_get_pooled_session_pnl_cents():+.1f}c, limit=-{POLYMARKET_MAX_SESSION_LOSS_CENTS:.0f}c).",
-                        bypass_throttle=True,
-                    )
-                    session_halted = True
-                    break
+                    if stop_waiter in done:
+                        await _drain_and_cancel_active()
+                        session_halted = True
+                        break
 
-                # Normal slot exit (settled or expiring): retire ONLY the finished slot(s)
-                # so inventory-holding siblings remain running uninterrupted with active stop-losses.
-                for t in finished_tasks:
-                    finished_bot = active_slots.pop(t)
-                    finished_bot.request_stop()
-                    if not await finished_bot.stop():
+                    finished_tasks = [t for t in done if t is not stop_waiter]
+                    slot_exc: BaseException | None = None
+                    for t in finished_tasks:
+                        if not t.cancelled():
+                            exc = t.exception()
+                            if exc is not None:
+                                slot_exc = exc
+
+                    if slot_exc is not None:
+                        current_slugs = [b.market_slug for b in active_slots.values()]
+                        sibling_errors = await _drain_and_cancel_active()
+                        if slot_exc is None and sibling_errors:
+                            slot_exc = sibling_errors[0]
+                        print(f"Polymarket US slot exited with error: {slot_exc}")
                         if not POLYMARKET_DRY_RUN:
-                            await global_killer.trigger(reason="slot_retire_unconfirmed")
+                            for b in active_slots.values():
+                                await b.drain_inflight_submissions(timeout_seconds=None)
+                            await global_killer.trigger(reason="slot_crash")
                         await send_alert(
-                            f"CRITICAL: Polymarket US slot retirement failed — open orders unconfirmed for {finished_bot.market_slug}!",
+                            f"CRITICAL: Polymarket US slot crashed on {current_slugs}: {slot_exc}",
                             bypass_throttle=True,
                         )
-                        raise RuntimeError(
-                            f"Shutdown failed: active Polymarket US orders could not be confirmed cancelled for {finished_bot.market_slug}."
+                        raise slot_exc
+
+                    if any(b._session_stop_triggered for b in active_slots.values()) or (
+                        _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS)
+                    ):
+                        await _drain_and_cancel_active()
+                        print("Polymarket US session stop-loss triggered; halting container without respawning.")
+                        await send_alert(
+                            f"CRITICAL: Polymarket US session stop-loss halted container "
+                            f"(pooled PnL={_get_pooled_session_pnl_cents():+.1f}c, limit=-{POLYMARKET_MAX_SESSION_LOSS_CENTS:.0f}c).",
+                            bypass_throttle=True,
                         )
-                    retired_slugs.add(finished_bot.market_slug)
+                        session_halted = True
+                        break
 
-                # If siblings are still active, backfill open slot capacity independently
-                if active_slots and not POLYMARKET_TARGET_SLUG and not shutdown_event.is_set():
-                    open_capacity = POLYMARKET_MAX_CONCURRENT_MARKETS - len(active_slots)
-                    if open_capacity > 0:
-                        active_slugs = {b.market_slug for b in active_slots.values()}
-                        excluded = active_slugs | retired_slugs
-                        try:
-                            replacements = await asyncio.to_thread(
-                                discover_polymarket_us_markets,
-                                client,
-                                leagues=POLYMARKET_LEAGUES,
-                                limit=POLYMARKET_MAX_CONCURRENT_MARKETS + len(excluded),
-                                moneyline_only=True,
+                    # Normal slot exit (settled or expiring): retire ONLY the finished slot(s)
+                    # so inventory-holding siblings remain running uninterrupted with active stop-losses.
+                    for t in finished_tasks:
+                        finished_bot = active_slots.pop(t)
+                        finished_bot.request_stop()
+                        if not await finished_bot.stop():
+                            if not POLYMARKET_DRY_RUN:
+                                await global_killer.trigger(reason="slot_retire_unconfirmed")
+                            await send_alert(
+                                f"CRITICAL: Polymarket US slot retirement failed — open orders unconfirmed for {finished_bot.market_slug}!",
+                                bypass_throttle=True,
                             )
-                        except Exception as rep_exc:
-                            print(f"Warning: Polymarket US slot replacement discovery failed: {rep_exc}")
-                            replacements = []
-                        spawned_summaries: list[str] = []
-                        for cand in replacements:
-                            if open_capacity <= 0:
-                                break
-                            if cand.slug in excluded:
-                                continue
-                            new_bot, new_summary = _build_slot(cand)
-                            active_slots[asyncio.create_task(new_bot.start())] = new_bot
-                            excluded.add(cand.slug)
-                            spawned_summaries.append(new_summary)
-                            open_capacity -= 1
-                        if spawned_summaries:
-                            print(f"Rotated Polymarket US replacement slot(s): {', '.join(spawned_summaries)}")
-        finally:
-            stop_waiter.cancel()
-            unconfirmed_slugs: list[str] = []
-            for b in list(active_slots.values()):
-                b.request_stop()
-                if not await b.stop():
-                    unconfirmed_slugs.append(b.market_slug)
-            if unconfirmed_slugs:
-                if not POLYMARKET_DRY_RUN:
-                    await global_killer.trigger(reason="shutdown_unconfirmed")
-                await send_alert(
-                    f"CRITICAL: Polymarket US shutdown failed — open orders unconfirmed for {unconfirmed_slugs}!",
-                    bypass_throttle=True,
-                )
-                raise RuntimeError(
-                    f"Shutdown failed: active Polymarket US orders could not be confirmed cancelled for {unconfirmed_slugs}."
-                )
+                            raise RuntimeError(
+                                f"Shutdown failed: active Polymarket US orders could not be confirmed cancelled for {finished_bot.market_slug}."
+                            )
+                        retired_slugs.add(finished_bot.market_slug)
+                        if kalshi_anchor_feed is not None:
+                            await kalshi_anchor_feed.detach_slug(finished_bot.market_slug)
 
-        if session_halted or POLYMARKET_TARGET_SLUG:
-            break
+                    # If siblings are still active, backfill open slot capacity independently
+                    if active_slots and not POLYMARKET_TARGET_SLUG and not shutdown_event.is_set():
+                        open_capacity = POLYMARKET_MAX_CONCURRENT_MARKETS - len(active_slots)
+                        if open_capacity > 0:
+                            active_slugs = {b.market_slug for b in active_slots.values()}
+                            excluded = active_slugs | retired_slugs
+                            try:
+                                replacements = await asyncio.to_thread(
+                                    discover_polymarket_us_markets,
+                                    client,
+                                    leagues=POLYMARKET_LEAGUES,
+                                    limit=POLYMARKET_MAX_CONCURRENT_MARKETS + len(excluded),
+                                    moneyline_only=True,
+                                )
+                            except Exception as rep_exc:
+                                print(f"Warning: Polymarket US slot replacement discovery failed: {rep_exc}")
+                                replacements = []
+                            spawned_cands: list[PolymarketUSMarketCandidate] = []
+                            for cand in replacements:
+                                if open_capacity <= 0:
+                                    break
+                                if cand.slug in excluded:
+                                    continue
+                                spawned_cands.append(cand)
+                                excluded.add(cand.slug)
+                                open_capacity -= 1
+                            if kalshi_anchor_feed is not None and spawned_cands:
+                                try:
+                                    rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(spawned_cands)
+                                    for match in rep_matches.values():
+                                        await kalshi_anchor_feed.attach_match(match)
+                                except Exception as anchor_exc:
+                                    print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
+                            spawned_summaries: list[str] = []
+                            for cand in spawned_cands:
+                                new_bot, new_summary = _build_slot(cand)
+                                active_slots[asyncio.create_task(new_bot.start())] = new_bot
+                                spawned_summaries.append(new_summary)
+                            if spawned_summaries:
+                                print(f"Rotated Polymarket US replacement slot(s): {', '.join(spawned_summaries)}")
+            finally:
+                stop_waiter.cancel()
+                unconfirmed_slugs: list[str] = []
+                for b in list(active_slots.values()):
+                    b.request_stop()
+                    if not await b.stop():
+                        unconfirmed_slugs.append(b.market_slug)
+                    if kalshi_anchor_feed is not None:
+                        await kalshi_anchor_feed.detach_slug(b.market_slug)
+                if unconfirmed_slugs:
+                    if not POLYMARKET_DRY_RUN:
+                        await global_killer.trigger(reason="shutdown_unconfirmed")
+                    await send_alert(
+                        f"CRITICAL: Polymarket US shutdown failed — open orders unconfirmed for {unconfirmed_slugs}!",
+                        bypass_throttle=True,
+                    )
+                    raise RuntimeError(
+                        f"Shutdown failed: active Polymarket US orders could not be confirmed cancelled for {unconfirmed_slugs}."
+                    )
+
+            if session_halted or POLYMARKET_TARGET_SLUG:
+                break
+    finally:
+        if kalshi_anchor_feed is not None:
+            await kalshi_anchor_feed.stop()
 
 
 async def main():

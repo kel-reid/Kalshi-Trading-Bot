@@ -1,0 +1,409 @@
+"""
+Read-Only Kalshi WebSocket Fair-Value Anchor Feed for Polymarket US (Issue #119 Step 4A).
+
+Empirically, Kalshi leads Polymarket US on live sports repricing (+2.11c / 71.4% 5s
+convergence when |PM_US - Kalshi| >= 1.5c). This module provides:
+  1. Reverse pairing from Polymarket US moneyline candidates to their unambiguous
+     1-to-1 Kalshi sports ticker + team orientation (`target_is_long`).
+  2. A single shared read-only Kalshi WebSocket + L2 OrderbookManager streaming live
+     top-of-book & L1 microprice quotes aligned strictly to Polymarket US's LONG/YES
+     outcome perspective (inverting `(100 - ask, 100 - bid)` when `target_is_long=False`).
+  3. Graceful degradation when Kalshi credentials are absent or WS is disconnected.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import logging
+import math
+import os
+from pathlib import Path
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from data.cross_venue_shadow import PolymarketUSMatch
+from data.orderbook_manager import OrderbookManager
+from strategy.fair_value import compute_orderbook_microprice
+from utils.polymarket_us_discovery import (
+    PolymarketUSMarketCandidate,
+    match_kalshi_to_polymarket_us,
+)
+
+logger = logging.getLogger("KalshiAnchorFeed")
+
+LEAGUE_TO_KALSHI_SERIES: Dict[str, str] = {
+    "nba": "KXNBAGAME",
+    "nfl": "KXNFLGAME",
+    "mlb": "KXMLBGAME",
+    "ncaaf": "KXNCAAF",
+}
+
+
+class _NullWsClient:
+    """No-op WebSocket stub so OrderbookManager is driven synchronously by KalshiAnchorFeed."""
+
+    def add_message_handler(self, handler: Any) -> None:
+        return None
+
+
+@dataclass(frozen=True)
+class KalshiAnchorQuote:
+    """
+    Live Kalshi top-of-book quote aligned to a Polymarket US market's LONG/YES outcome.
+    Implements the exact duck-typed contract expected by `compute_blended_fair_value()`.
+    """
+
+    kalshi_ticker: str
+    pm_slug: str
+    target_is_long: bool
+    best_bid_cents: float
+    best_ask_cents: float
+    best_bid_size: float
+    best_ask_size: float
+    mid_cents: float
+    microprice_cents: float
+    spread_cents: float
+    updated_mono: float
+
+    def age_seconds(self, now: Optional[float] = None) -> float:
+        ref = time.monotonic() if now is None else float(now)
+        return max(0.0, ref - self.updated_mono)
+
+
+def has_kalshi_ws_credentials() -> bool:
+    """Returns True when Kalshi API key and RSA private key are available for read-only WS auth."""
+    api_key = (os.getenv("KALSHI_API_KEY") or "").strip()
+    if not api_key:
+        return False
+    if (os.getenv("KALSHI_PRIVATE_KEY") or "").strip():
+        return True
+    try:
+        from config import PRIVATE_KEY_PATH
+
+        return Path(PRIVATE_KEY_PATH).exists()
+    except Exception:
+        return False
+
+
+def align_kalshi_top_of_book_to_pm_us(
+    best_bid: Optional[Tuple[float, float]],
+    best_ask: Optional[Tuple[float, float]],
+    *,
+    kalshi_ticker: str,
+    pm_slug: str,
+    target_is_long: bool,
+    updated_mono: float,
+    microprice_max_shift_cents: float = 1.5,
+) -> Optional[KalshiAnchorQuote]:
+    """
+    Converts a Kalshi L1 `(best_bid, best_ask)` pair (in cents) into a `KalshiAnchorQuote`
+    aligned strictly to Polymarket US's LONG/YES perspective.
+
+    When `target_is_long` is False (Kalshi YES represents Polymarket US's SHORT team),
+    prices are inverted via `(100 - k_ask, 100 - k_bid)` and sizes are swapped so both
+    venues represent the exact same team winning.
+    """
+    if not best_bid or not best_ask or len(best_bid) < 2 or len(best_ask) < 2:
+        return None
+    try:
+        k_bid = float(best_bid[0])
+        k_bid_sz = float(best_bid[1])
+        k_ask = float(best_ask[0])
+        k_ask_sz = float(best_ask[1])
+    except (ValueError, TypeError):
+        return None
+    if not (
+        math.isfinite(k_bid)
+        and math.isfinite(k_ask)
+        and math.isfinite(k_bid_sz)
+        and math.isfinite(k_ask_sz)
+    ):
+        return None
+    if not (0.0 < k_bid < k_ask < 100.0):
+        return None
+    if k_bid_sz <= 0.0 or k_ask_sz <= 0.0:
+        return None
+
+    if target_is_long:
+        bid_c, ask_c = round(k_bid, 4), round(k_ask, 4)
+        bid_sz, ask_sz = k_bid_sz, k_ask_sz
+    else:
+        bid_c, ask_c = round(100.0 - k_ask, 4), round(100.0 - k_bid, 4)
+        bid_sz, ask_sz = k_ask_sz, k_bid_sz
+
+    if not (0.0 < bid_c < ask_c < 100.0):
+        return None
+
+    mid_c = round((bid_c + ask_c) / 2.0, 4)
+    spread_c = round(ask_c - bid_c, 4)
+    micro = compute_orderbook_microprice(
+        (bid_c, bid_sz),
+        (ask_c, ask_sz),
+        max_shift_cents=microprice_max_shift_cents,
+    )
+    micro_c = micro if micro is not None else mid_c
+
+    return KalshiAnchorQuote(
+        kalshi_ticker=kalshi_ticker,
+        pm_slug=pm_slug,
+        target_is_long=target_is_long,
+        best_bid_cents=bid_c,
+        best_ask_cents=ask_c,
+        best_bid_size=bid_sz,
+        best_ask_size=ask_sz,
+        mid_cents=mid_c,
+        microprice_cents=micro_c,
+        spread_cents=spread_c,
+        updated_mono=float(updated_mono),
+    )
+
+
+def discover_kalshi_matches_for_polymarket_candidates(
+    candidates: Sequence[PolymarketUSMarketCandidate],
+    *,
+    markets_fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+) -> Dict[str, PolymarketUSMatch]:
+    """
+    Reverse-maps Polymarket US moneyline candidates to their unambiguous Kalshi sports
+    tickers (`{pm_slug: PolymarketUSMatch}`).
+
+    Queries Kalshi's open event markets once per unique league present in `candidates`.
+    Because each Kalshi game has two opposing moneyline tickers (one per team), this
+    matcher prefers an unambiguous `target_is_long=True` ticker (direct orientation) and
+    falls back to an unambiguous `target_is_long=False` ticker (inverted orientation),
+    failing closed (omitting the slug) whenever zero or multiple same-side tickers match.
+    """
+    if not candidates:
+        return {}
+
+    if markets_fetcher is None:
+        from utils.market_api import fetch_eligible_markets
+
+        markets_fetcher = fetch_eligible_markets
+
+    tickers_by_league: Dict[str, List[str]] = {}
+    for cand in candidates:
+        league = (cand.league or "").strip().lower()
+        series = LEAGUE_TO_KALSHI_SERIES.get(league)
+        if not series or league in tickers_by_league:
+            continue
+        try:
+            raw_markets = markets_fetcher(limit=200, series_ticker=series) or []
+        except Exception as exc:
+            logger.warning("Kalshi anchor discovery failed for series %s: %s", series, exc)
+            raw_markets = []
+        seen: set[str] = set()
+        tickers: List[str] = []
+        for m in raw_markets:
+            if not isinstance(m, dict):
+                continue
+            t = str(m.get("ticker") or "").strip()
+            if t and t not in seen:
+                seen.add(t)
+                tickers.append(t)
+        tickers_by_league[league] = tickers
+
+    results: Dict[str, PolymarketUSMatch] = {}
+    for cand in candidates:
+        league = (cand.league or "").strip().lower()
+        kalshi_tickers = tickers_by_league.get(league)
+        if not kalshi_tickers:
+            continue
+
+        direct_matches: List[PolymarketUSMatch] = []
+        inverted_matches: List[PolymarketUSMatch] = []
+        for ticker in kalshi_tickers:
+            m = match_kalshi_to_polymarket_us(ticker, [cand])
+            if m is None:
+                continue
+            if m.target_is_long:
+                direct_matches.append(m)
+            else:
+                inverted_matches.append(m)
+
+        # Fail closed on ambiguity: require a unique direct match, or (if no direct match
+        # exists) a unique inverted match.
+        if len(direct_matches) == 1:
+            results[cand.slug] = direct_matches[0]
+        elif len(direct_matches) == 0 and len(inverted_matches) == 1:
+            results[cand.slug] = inverted_matches[0]
+        elif len(direct_matches) > 1 or len(inverted_matches) > 1:
+            logger.warning(
+                "Ambiguous Kalshi anchor match for %s (direct=%d, inverted=%d); skipping anchor.",
+                cand.slug,
+                len(direct_matches),
+                len(inverted_matches),
+            )
+
+    return results
+
+
+async def discover_kalshi_matches_for_polymarket_candidates_async(
+    candidates: Sequence[PolymarketUSMarketCandidate],
+    *,
+    markets_fetcher: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+) -> Dict[str, PolymarketUSMatch]:
+    """Async wrapper around discover_kalshi_matches_for_polymarket_candidates."""
+    return await asyncio.to_thread(
+        discover_kalshi_matches_for_polymarket_candidates,
+        candidates,
+        markets_fetcher=markets_fetcher,
+    )
+
+
+class KalshiAnchorFeed:
+    """
+    Shared read-only Kalshi WebSocket feed maintaining aligned L1 top-of-book & microprice
+    anchors for active Polymarket US quoting slots.
+    """
+
+    def __init__(
+        self,
+        *,
+        ws_client: Optional[Any] = None,
+        mono_clock: Optional[Callable[[], float]] = None,
+        microprice_max_shift_cents: float = 1.5,
+    ) -> None:
+        if ws_client is None:
+            from data.websocket_client import KalshiWebsocketClient
+
+            ws_client = KalshiWebsocketClient()
+        self.ws_client = ws_client
+        self._mono_clock = mono_clock or time.monotonic
+        self.microprice_max_shift_cents = max(0.0, float(microprice_max_shift_cents))
+
+        # Own an isolated OrderbookManager driven strictly in order by our single WS handler
+        self.ob_manager = OrderbookManager(_NullWsClient())
+        self.ws_client.add_message_handler(self._handle_ws_message)
+
+        self._matches_by_slug: Dict[str, PolymarketUSMatch] = {}
+        self._slugs_by_ticker: Dict[str, List[str]] = {}
+        self._quotes_by_slug: Dict[str, KalshiAnchorQuote] = {}
+        self._subscribed_tickers: set[str] = set()
+        self._ws_task: Optional[asyncio.Task] = None
+
+    @property
+    def active_matches(self) -> Dict[str, PolymarketUSMatch]:
+        return dict(self._matches_by_slug)
+
+    def get_quote(self, pm_slug: str) -> Optional[KalshiAnchorQuote]:
+        """Returns the latest aligned Kalshi anchor quote for `pm_slug`, or None."""
+        return self._quotes_by_slug.get(pm_slug)
+
+    def get_match(self, pm_slug: str) -> Optional[PolymarketUSMatch]:
+        """Returns the attached `PolymarketUSMatch` for `pm_slug`, or None."""
+        return self._matches_by_slug.get(pm_slug)
+
+    async def start(self) -> None:
+        """Starts the background Kalshi WebSocket connection loop (idempotent)."""
+        if self._ws_task is not None and not self._ws_task.done():
+            return
+        self._ws_task = asyncio.create_task(self.ws_client.connect())
+
+    async def stop(self) -> None:
+        """Stops the background Kalshi WebSocket task and closes any active socket."""
+        ws_conn = getattr(self.ws_client, "ws_connection", None)
+        if ws_conn is not None:
+            try:
+                await ws_conn.close()
+            except Exception:
+                pass
+        if self._ws_task is not None:
+            self._ws_task.cancel()
+            try:
+                await self._ws_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._ws_task = None
+
+    async def attach_match(self, match: PolymarketUSMatch) -> None:
+        """Attaches a Polymarket US slot to its paired Kalshi ticker and subscribes on WS."""
+        if not match or not match.pm_slug or not match.kalshi_ticker:
+            return
+        existing = self._matches_by_slug.get(match.pm_slug)
+        if existing is not None:
+            if existing.kalshi_ticker == match.kalshi_ticker and existing.target_is_long == match.target_is_long:
+                return
+            await self.detach_slug(match.pm_slug)
+
+        self._matches_by_slug[match.pm_slug] = match
+        slugs = self._slugs_by_ticker.setdefault(match.kalshi_ticker, [])
+        if match.pm_slug not in slugs:
+            slugs.append(match.pm_slug)
+
+        if match.kalshi_ticker not in self._subscribed_tickers:
+            self._subscribed_tickers.add(match.kalshi_ticker)
+            self.ob_manager.books.setdefault(match.kalshi_ticker, {"yes": {}, "no": {}})
+            await self.ws_client.subscribe(["orderbook_delta"], [match.kalshi_ticker])
+            logger.info(
+                "[KALSHI ANCHOR] Subscribed %s -> %s (target_is_long=%s, long=%s vs short=%s)",
+                match.pm_slug,
+                match.kalshi_ticker,
+                match.target_is_long,
+                match.long_team,
+                match.short_team,
+            )
+        else:
+            # Ticker already subscribed; immediately compute quote if book already hydrated
+            self._refresh_ticker_quotes(match.kalshi_ticker)
+
+    async def detach_slug(self, pm_slug: str) -> None:
+        """Detaches a retired Polymarket US slot and unsubscribes its Kalshi ticker if unused."""
+        match = self._matches_by_slug.pop(pm_slug, None)
+        self._quotes_by_slug.pop(pm_slug, None)
+        if match is None:
+            return
+        slugs = self._slugs_by_ticker.get(match.kalshi_ticker)
+        if slugs is not None:
+            if pm_slug in slugs:
+                slugs.remove(pm_slug)
+            if not slugs:
+                self._slugs_by_ticker.pop(match.kalshi_ticker, None)
+                if match.kalshi_ticker in self._subscribed_tickers:
+                    self._subscribed_tickers.discard(match.kalshi_ticker)
+                    self.ob_manager.books.pop(match.kalshi_ticker, None)
+                    try:
+                        await self.ws_client.unsubscribe(["orderbook_delta"], [match.kalshi_ticker])
+                    except Exception as exc:
+                        logger.debug("Kalshi anchor unsubscribe error for %s: %s", match.kalshi_ticker, exc)
+
+    def _refresh_ticker_quotes(self, kalshi_ticker: str) -> None:
+        slugs = self._slugs_by_ticker.get(kalshi_ticker)
+        if not slugs:
+            return
+        best_bid = self.ob_manager.get_best_bid(kalshi_ticker)
+        best_ask = self.ob_manager.get_best_ask(kalshi_ticker)
+        now_mono = float(self._mono_clock())
+        for pm_slug in list(slugs):
+            match = self._matches_by_slug.get(pm_slug)
+            if match is None:
+                continue
+            quote = align_kalshi_top_of_book_to_pm_us(
+                best_bid,
+                best_ask,
+                kalshi_ticker=kalshi_ticker,
+                pm_slug=pm_slug,
+                target_is_long=match.target_is_long,
+                updated_mono=now_mono,
+                microprice_max_shift_cents=self.microprice_max_shift_cents,
+            )
+            if quote is not None:
+                self._quotes_by_slug[pm_slug] = quote
+            else:
+                self._quotes_by_slug.pop(pm_slug, None)
+
+    async def _handle_ws_message(self, message: Dict[str, Any]) -> None:
+        if not isinstance(message, dict):
+            return
+        msg_type = message.get("type")
+        if msg_type not in ("orderbook_snapshot", "orderbook_delta"):
+            return
+        msg = message.get("msg")
+        if not isinstance(msg, dict):
+            return
+        ticker = str(msg.get("market_ticker") or "").strip()
+        if not ticker or ticker not in self._slugs_by_ticker:
+            return
+        await self.ob_manager._handle_message(message)
+        self._refresh_ticker_quotes(ticker)
