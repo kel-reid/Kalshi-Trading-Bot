@@ -125,6 +125,11 @@ class KalshiWebsocketClient:
                             logger.error(f"Error handling message: {e}")
                     if self._ingestion_failure is not None:
                         raise FatalIngestionError("fill ingestion failed") from self._ingestion_failure
+                # Socket exited cleanly (e.g. local close for resync); apply backoff before reconnecting
+                self.is_connected = False
+                self.ws_connection = None
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, max_reconnect_delay)
                             
             except FatalIngestionError as exc:
                 self._ingestion_failure = exc
