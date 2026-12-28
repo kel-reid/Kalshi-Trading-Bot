@@ -264,6 +264,7 @@ class KalshiAnchorFeed:
         ws_client: Optional[Any] = None,
         mono_clock: Optional[Callable[[], float]] = None,
         microprice_max_shift_cents: float = 1.5,
+        resync_cooldown_seconds: float = 5.0,
     ) -> None:
         if ws_client is None:
             from data.websocket_client import KalshiWebsocketClient
@@ -287,8 +288,9 @@ class KalshiAnchorFeed:
         self._desynced_sids: set[int] = set()
         self._desynced_tickers: set[str] = set()
         self._resyncing_sids: set[int] = set()
+        self._pending_resync_tickers_by_sid: Dict[int, set[str]] = {}
         self._last_resync_mono_by_sid: Dict[int, float] = {}
-        self._resync_cooldown_seconds: float = 5.0
+        self._resync_cooldown_seconds: float = max(0.0, float(resync_cooldown_seconds))
         self._last_ws_generation: Optional[int] = None
         self._resync_tasks: set[asyncio.Task] = set()
         self._ws_task: Optional[asyncio.Task] = None
@@ -311,14 +313,21 @@ class KalshiAnchorFeed:
             return
         self._ws_task = asyncio.create_task(self.ws_client.connect())
 
+    def _cancel_pending_resyncs(self) -> List[asyncio.Task]:
+        tasks = list(self._resync_tasks)
+        for task in tasks:
+            task.cancel()
+        self._resync_tasks.clear()
+        self._resyncing_sids.clear()
+        self._pending_resync_tickers_by_sid.clear()
+        self._last_resync_mono_by_sid.clear()
+        return tasks
+
     async def stop(self) -> None:
         """Stops the background Kalshi WebSocket task and closes any active socket."""
-        for task in list(self._resync_tasks):
-            task.cancel()
-        if self._resync_tasks:
-            await asyncio.gather(*list(self._resync_tasks), return_exceptions=True)
-            self._resync_tasks.clear()
-        self._resyncing_sids.clear()
+        cancelled_tasks = self._cancel_pending_resyncs()
+        if cancelled_tasks:
+            await asyncio.gather(*cancelled_tasks, return_exceptions=True)
 
         ws_conn = getattr(self.ws_client, "ws_connection", None)
         if ws_conn is not None:
@@ -394,6 +403,8 @@ class KalshiAnchorFeed:
             self._tickers_by_sid.pop(sid, None)
             self._seq_by_sid.pop(sid, None)
             self._desynced_sids.discard(sid)
+            self._pending_resync_tickers_by_sid.pop(sid, None)
+            self._last_resync_mono_by_sid.pop(sid, None)
 
     async def detach_slug(self, pm_slug: str) -> None:
         """Detaches a retired Polymarket US slot and unsubscribes its Kalshi ticker if unused."""
@@ -430,11 +441,27 @@ class KalshiAnchorFeed:
             self._desynced_tickers.discard(kalshi_ticker)
             self.ob_manager.books.pop(kalshi_ticker, None)
 
-    async def _resync_sid(self, sid: int, affected_tickers: List[str]) -> None:
+    async def _resync_sid(
+        self,
+        sid: int,
+        *,
+        delay: float = 0.0,
+        expected_generation: Optional[int] = None,
+    ) -> None:
         try:
-            active_tickers = [t for t in affected_tickers if t in self._subscribed_tickers]
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+            if expected_generation is not None and self._last_ws_generation != expected_generation:
+                return
+            pending_tickers = sorted(self._pending_resync_tickers_by_sid.pop(sid, set()))
+            active_tickers = [
+                t
+                for t in pending_tickers
+                if t in self._subscribed_tickers and (sid in self._desynced_sids or t in self._desynced_tickers)
+            ]
             if not active_tickers:
                 return
+            self._last_resync_mono_by_sid[sid] = float(self._mono_clock())
             ws_conn = getattr(self.ws_client, "ws_connection", None)
             if ws_conn is not None:
                 # Closing the dedicated read-only socket forces a clean reconnect and
@@ -452,20 +479,28 @@ class KalshiAnchorFeed:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("[KALSHI ANCHOR] Resync failed for sid=%s (%s): %s", sid, affected_tickers, exc)
+            logger.warning("[KALSHI ANCHOR] Resync failed for sid=%s: %s", sid, exc)
         finally:
             self._resyncing_sids.discard(sid)
+            remaining = self._pending_resync_tickers_by_sid.get(sid)
+            if remaining and (expected_generation is None or self._last_ws_generation == expected_generation):
+                self._schedule_resync(sid, sorted(remaining))
 
     def _schedule_resync(self, sid: int, affected_tickers: List[str]) -> None:
+        if not affected_tickers:
+            return
+        self._pending_resync_tickers_by_sid.setdefault(sid, set()).update(affected_tickers)
         if sid in self._resyncing_sids:
             return
         now_mono = float(self._mono_clock())
         last_resync = self._last_resync_mono_by_sid.get(sid)
-        if last_resync is not None and (now_mono - last_resync) < self._resync_cooldown_seconds:
-            return
-        self._last_resync_mono_by_sid[sid] = now_mono
+        delay = 0.0
+        if last_resync is not None:
+            delay = max(0.0, self._resync_cooldown_seconds - (now_mono - last_resync))
         self._resyncing_sids.add(sid)
-        task = asyncio.create_task(self._resync_sid(sid, affected_tickers))
+        task = asyncio.create_task(
+            self._resync_sid(sid, delay=delay, expected_generation=self._last_ws_generation)
+        )
         self._resync_tasks.add(task)
         task.add_done_callback(self._resync_tasks.discard)
 
@@ -515,6 +550,7 @@ class KalshiAnchorFeed:
                 self._last_ws_generation = conn_gen
             elif conn_gen != self._last_ws_generation:
                 self._last_ws_generation = conn_gen
+                self._cancel_pending_resyncs()
                 self._seq_by_sid.clear()
                 self._tickers_by_sid.clear()
                 self._desynced_sids.clear()
