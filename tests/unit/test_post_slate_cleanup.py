@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 from decimal import Decimal
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -140,9 +141,10 @@ class TestPolymarketUSZombieRotationAndTolerance:
         bot.private_ws = MagicMock(is_connected=True, connection_epoch=1)
         bot._last_synced_private_epoch = 1
         bot._reconcile_portfolio_state = AsyncMock(return_value=True)
-        bot._last_reconcile_mono = 10**12
-        self._set_book(bot, "0.001", "0.002", mono=1000.0)
-        bot._settled_since_mono = 0.0  # already elapsed >= 300s
+        now_mono = time.monotonic()
+        bot._last_reconcile_mono = now_mono
+        self._set_book(bot, "0.001", "0.002", mono=now_mono)
+        bot._settled_since_mono = now_mono - 400.0  # guaranteed >= 300s even on freshly booted CI VMs
 
         async def _fill_during_sweep(reason: str) -> bool:
             bot.net_position = Decimal("5")
