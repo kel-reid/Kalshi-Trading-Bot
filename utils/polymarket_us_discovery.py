@@ -300,7 +300,9 @@ def rank_polymarket_us_markets(
     candidates: Sequence[PolymarketUSMarketCandidate],
     *,
     max_results: int = 5,
-    imminent_hours: float = 18.0,
+    imminent_hours: float = 4.0,
+    same_day_hours: float = 18.0,
+    stale_start_hours: float = 8.0,
     min_midpoint: Decimal = Decimal("0.25"),
     max_midpoint: Decimal = Decimal("0.75"),
     max_spread: Decimal = Decimal("0.15"),
@@ -309,7 +311,9 @@ def rank_polymarket_us_markets(
 ) -> List[PolymarketUSMarketCandidate]:
     """
     Filters candidates by BBO health (when BBO is populated or require_bbo=True) and ranks
-    them prioritizing imminent games first, then highest liquidity and volume.
+    them prioritizing live/imminent games (started within stale_start_hours or starting
+    within imminent_hours) ahead of later same-day games (<= same_day_hours) and distant
+    or long-past games, then by highest liquidity and volume within each urgency tier.
     """
     ref_now = now or datetime.datetime.now(datetime.timezone.utc)
     if ref_now.tzinfo is None:
@@ -329,14 +333,36 @@ def rank_polymarket_us_markets(
                 continue
         filtered.append(c)
 
+    resolved_same_day = max(float(imminent_hours), float(same_day_hours))
+
     def _sort_key(c: PolymarketUSMarketCandidate):
-        if c.end_time is not None:
-            hours_away = max(0.0, (c.end_time - ref_now).total_seconds() / 3600.0)
-            is_imminent = 0 if hours_away <= imminent_hours else 1
+        if c.game_start_time is not None:
+            start_dt = c.game_start_time
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=datetime.timezone.utc)
+            start_delta = (start_dt - ref_now).total_seconds() / 3600.0
+            hours_away = max(0.0, start_delta)
+            if -float(stale_start_hours) <= start_delta <= float(imminent_hours):
+                urgency = 0
+            elif float(imminent_hours) < start_delta <= resolved_same_day:
+                urgency = 1
+            else:
+                urgency = 2
+        elif c.end_time is not None:
+            end_dt = c.end_time
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=datetime.timezone.utc)
+            hours_away = max(0.0, (end_dt - ref_now).total_seconds() / 3600.0)
+            if hours_away <= float(imminent_hours):
+                urgency = 0
+            elif hours_away <= resolved_same_day:
+                urgency = 1
+            else:
+                urgency = 2
         else:
             hours_away = 1e9
-            is_imminent = 1
-        return (is_imminent, -float(c.liquidity_dollars), -float(c.volume_dollars), hours_away, c.slug)
+            urgency = 2
+        return (urgency, -float(c.liquidity_dollars), -float(c.volume_dollars), hours_away, c.slug)
 
     filtered.sort(key=_sort_key)
     return filtered[: max(0, int(max_results))]
@@ -390,8 +416,10 @@ def discover_polymarket_us_markets(
         if len(page) < resolved_page_size:
             break
 
-    # Pre-rank by liquidity/volume/imminence before probing BBO so we bound HTTP calls
-    probe_limit = min(max(limit, max_bbo_probes), max(limit * 2, 8))
+    # Pre-rank up to the full max_bbo_probes budget so finished/extreme-mid games cannot
+    # exhaust a narrow shortlist; BBO probing still early-stops as soon as `limit` healthy
+    # candidates are confirmed, avoiding extra HTTP calls in the common case.
+    probe_limit = max(limit, max_bbo_probes)
     pre_ranked = rank_polymarket_us_markets(
         candidates,
         max_results=probe_limit,

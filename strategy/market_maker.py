@@ -14,7 +14,7 @@ import os
 import datetime
 from collections import deque
 from decimal import Decimal, InvalidOperation
-from typing import Optional, Union, List, Any, Dict
+from typing import Optional, Union, List, Any, Dict, Tuple
 
 from data.websocket_client import KalshiWebsocketClient, FatalIngestionError
 from data.orderbook_manager import OrderbookManager
@@ -1707,9 +1707,110 @@ class AvellanedaStoikovBot:
         )
         return new_generation
 
+    async def _clear_locally_filled_quotes(self) -> None:
+        """
+        Clears locally tracked resting bid/ask quote IDs once WebSocket fills confirm
+        the full order quantity has already executed, and persists terminal `executed`
+        status to PostgreSQL without issuing a redundant DELETE against Kalshi's
+        sharded 404 + stale read-replica window.
+        """
+        get_delivered = getattr(self.inv_manager, "get_delivered_fill_qty", None)
+        if not callable(get_delivered):
+            return
+        active_orders = getattr(self.om, "active_orders", None)
+        mark_cleared = getattr(self.om, "_mark_order_cleared", None)
+        update_db_status = getattr(self.om, "_update_db_order_status", None)
+
+        async def _persist_terminal_executed(cid: str, kalshi_oid: Optional[str]) -> None:
+            if not callable(update_db_status):
+                return
+            try:
+                await asyncio.to_thread(update_db_status, cid, "executed", kalshi_order_id=kalshi_oid)
+            except TypeError:
+                await asyncio.to_thread(update_db_status, cid, "executed")
+
+        def _is_fully_filled(cid: Optional[str], tracked_size: Any) -> Tuple[bool, Optional[str], Optional[Decimal]]:
+            if not cid or tracked_size is None or isinstance(tracked_size, bool):
+                return False, None, None
+            if not isinstance(tracked_size, (int, float, Decimal)):
+                return False, None, None
+            try:
+                target_qty = Decimal(str(tracked_size))
+            except (InvalidOperation, ValueError, TypeError):
+                return False, None, None
+            if target_qty <= Decimal("0"):
+                return False, None, None
+            kalshi_oid = None
+            if isinstance(active_orders, dict):
+                entry = active_orders.get(cid)
+                if isinstance(entry, dict):
+                    kalshi_oid = entry.get("kalshi_order_id")
+            try:
+                delivered = get_delivered(kalshi_order_id=kalshi_oid, client_order_id=cid)
+            except (TypeError, ValueError, AttributeError):
+                return False, kalshi_oid, None
+            if isinstance(delivered, bool) or not isinstance(delivered, (int, float, Decimal)):
+                return False, kalshi_oid, None
+            try:
+                delivered_dec = delivered if isinstance(delivered, Decimal) else Decimal(str(delivered))
+            except (InvalidOperation, ValueError, TypeError):
+                return False, kalshi_oid, None
+            return delivered_dec >= target_qty, kalshi_oid, delivered_dec
+
+        if self.current_bid_id:
+            filled, kalshi_oid, delivered = _is_fully_filled(self.current_bid_id, self.current_bid_size)
+            if filled:
+                cid = self.current_bid_id
+                logger.info(
+                    f"Cleared locally filled BID quote {cid} on {self.ticker} "
+                    f"(delivered={delivered}/{self.current_bid_size})."
+                )
+                self.current_bid_id = None
+                self.current_bid_price = None
+                self.current_bid_size = None
+                if isinstance(active_orders, dict):
+                    active_orders.pop(cid, None)
+                if callable(mark_cleared):
+                    mark_cleared(cid, kalshi_oid)
+                await _persist_terminal_executed(cid, kalshi_oid)
+
+        if self.current_ask_id:
+            filled, kalshi_oid, delivered = _is_fully_filled(self.current_ask_id, self.current_ask_size)
+            if filled:
+                cid = self.current_ask_id
+                logger.info(
+                    f"Cleared locally filled ASK quote {cid} on {self.ticker} "
+                    f"(delivered={delivered}/{self.current_ask_size})."
+                )
+                self.current_ask_id = None
+                self.current_ask_price = None
+                self.current_ask_size = None
+                if isinstance(active_orders, dict):
+                    active_orders.pop(cid, None)
+                if callable(mark_cleared):
+                    mark_cleared(cid, kalshi_oid)
+                await _persist_terminal_executed(cid, kalshi_oid)
+
+        # Also prune any other locally filled orders for this ticker from OrderManager.active_orders
+        if isinstance(active_orders, dict):
+            for cid, entry in list(active_orders.items()):
+                if not isinstance(entry, dict) or entry.get("ticker") != self.ticker:
+                    continue
+                filled, kalshi_oid, delivered = _is_fully_filled(cid, entry.get("count"))
+                if filled:
+                    logger.info(
+                        f"Cleared locally filled tracked order {cid} on {self.ticker} "
+                        f"(delivered={delivered}/{entry.get('count')})."
+                    )
+                    active_orders.pop(cid, None)
+                    if callable(mark_cleared):
+                        mark_cleared(cid, kalshi_oid)
+                    await _persist_terminal_executed(cid, kalshi_oid)
+
     async def _tick(self):
         """The core logic evaluated every cycle."""
         now = time.time()
+        await self._clear_locally_filled_quotes()
 
         # Track PnL and Inventory immediately regardless of orderbook state so metrics always show up on Grafana
         inventory = self.inv_manager.get_position(self.ticker)
@@ -2768,6 +2869,7 @@ class AvellanedaStoikovBot:
         shield_max_bid: Optional[int] = None,
     ):
         """Places or replaces quotes if the optimal prices or contract sizes have shifted."""
+        await self._clear_locally_filled_quotes()
         cancel_tasks = []
         cancel_bid = False
         cancel_ask = False
@@ -3544,6 +3646,8 @@ class AvellanedaStoikovBot:
     async def _cancel_all_quotes(self, ticker: Optional[str] = None) -> bool:
         """Withdraws all active quotes from the market."""
         target_ticker = ticker or self.ticker
+        if target_ticker == self.ticker:
+            await self._clear_locally_filled_quotes()
         tasks = []
         cancel_targets = []
         if target_ticker == self.ticker:
