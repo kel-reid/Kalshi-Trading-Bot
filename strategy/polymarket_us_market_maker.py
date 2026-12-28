@@ -615,6 +615,7 @@ class PolymarketUSMarketMaker:
                             delta = fill_qty if yes_action == "buy" else -fill_qty
                             self.net_position += delta
                             self._last_fill_mono = time.monotonic()
+                            self._settled_since_mono = None
                             self._private_state_version += 1
                             logger.info(
                                 "Fill on %s: %s %s YES @ $%s (fee=$%s) | net_pos=%s",
@@ -726,6 +727,8 @@ class PolymarketUSMarketMaker:
         if net_qty is None:
             return
         self._private_state_version += 1
+        if net_qty != Decimal("0") or net_qty != self.net_position:
+            self._settled_since_mono = None
         if net_qty != self.net_position:
             self.net_position = net_qty
             self.pnl_tracker.reconcile_inventory(self.market_slug, float(net_qty))
@@ -734,6 +737,12 @@ class PolymarketUSMarketMaker:
     # ------------------------------------------------------------------
     # Avellaneda-Stoikov Math & Risk Guardrails
     # ------------------------------------------------------------------
+
+    def _is_settled_extreme_mid(self, mid_cents: float) -> bool:
+        return (
+            (self.cfg.settled_price_low_cents > 0.0 and mid_cents <= self.cfg.settled_price_low_cents)
+            or (self.cfg.settled_price_high_cents < 100.0 and mid_cents >= self.cfg.settled_price_high_cents)
+        )
 
     def _record_mid_from_book(
         self,
@@ -746,6 +755,8 @@ class PolymarketUSMarketMaker:
         if self.is_book_stale(now_mono=now_mono):
             return None
         mid_cents = float((book.best_bid + book.best_ask) * Decimal("50"))
+        if not self._is_settled_extreme_mid(mid_cents):
+            self._settled_since_mono = None
         ref_wall = time.time() if now_wall is None else float(now_wall)
         ref_mono = time.monotonic() if now_mono is None else float(now_mono)
         self._mid_history.append((ref_wall, mid_cents))
@@ -992,10 +1003,7 @@ class PolymarketUSMarketMaker:
         if (
             self.cfg.settled_hold_seconds > 0.0
             and self.net_position == Decimal("0")
-            and (
-                (self.cfg.settled_price_low_cents > 0.0 and mid_cents <= self.cfg.settled_price_low_cents)
-                or (self.cfg.settled_price_high_cents < 100.0 and mid_cents >= self.cfg.settled_price_high_cents)
-            )
+            and self._is_settled_extreme_mid(mid_cents)
         ):
             if self._settled_since_mono is None:
                 self._settled_since_mono = ref_mono
@@ -1347,12 +1355,31 @@ class PolymarketUSMarketMaker:
             if not self.cfg.dry_run:
                 cleared = await self._drain_and_sweep(reason=mode)
             if mode == "settled":
+                # Recheck inventory after any awaited cancellation sweep; if a fill arrived in
+                # flight, abort settled exit so this slot continues managing the open position.
+                if self.net_position != Decimal("0"):
+                    self._settled_since_mono = None
+                    if not cleared:
+                        self._ambiguous_order_latch = True
+                    logger.warning(
+                        "Aborting settled rotation for %s: inventory became non-zero (%s) during sweep (cleared=%s).",
+                        self.market_slug,
+                        self.net_position,
+                        cleared,
+                    )
+                    return "settled_aborted_inventory"
+                if not cleared:
+                    self._ambiguous_order_latch = True
+                    raise RuntimeError(
+                        f"Fail-closed: could not confirm order cancellation on {mode} for {self.market_slug}."
+                    )
                 logger.info(
                     "Polymarket US slot %s appears settled/finished (flat at extreme mid for >=%.0fs); rotating slot.",
                     self.market_slug,
                     self.cfg.settled_hold_seconds,
                 )
-            elif mode == "session_stop":
+                return mode
+            if mode == "session_stop":
                 pooled = self._get_pooled_session_pnl_cents()
                 cancel_note = "all open orders cancelled." if cleared else "OPEN ORDER CANCELLATION UNCONFIRMED!"
                 await send_alert(
