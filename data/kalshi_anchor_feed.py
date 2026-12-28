@@ -521,7 +521,7 @@ class KalshiAnchorFeed:
         if msg_type == "orderbook_snapshot":
             self._desynced_tickers.discard(ticker)
             if has_seq:
-                # Re-associate ticker cleanly with the latest subscription ID and reset sequence
+                # Re-associate ticker cleanly with the latest subscription ID
                 for old_sid, old_tickers in list(self._tickers_by_sid.items()):
                     if old_sid != raw_sid and ticker in old_tickers:
                         old_tickers.discard(ticker)
@@ -529,6 +529,26 @@ class KalshiAnchorFeed:
                             self._tickers_by_sid.pop(old_sid, None)
                             self._seq_by_sid.pop(old_sid, None)
                             self._desynced_sids.discard(old_sid)
+
+                # Validate sequence continuity before advancing on a shared subscription:
+                # if a delta was missed immediately prior to this snapshot, every other
+                # ticker on raw_sid may have an incomplete book and must be invalidated.
+                last_seq = self._seq_by_sid.get(raw_sid)
+                if last_seq is not None and raw_seq != last_seq + 1:
+                    other_tickers = sorted((self._tickers_by_sid.get(raw_sid) or set()) - {ticker})
+                    for other in other_tickers:
+                        self._invalidate_ticker(other)
+                    if other_tickers and raw_seq != 1:
+                        logger.warning(
+                            "[KALSHI ANCHOR] Sequence gap before snapshot on sid=%s (expected=%s, got=%s); "
+                            "invalidated %s and resyncing.",
+                            raw_sid,
+                            last_seq + 1,
+                            raw_seq,
+                            other_tickers,
+                        )
+                        self._schedule_resync(raw_sid, other_tickers)
+
                 self._desynced_sids.discard(raw_sid)
                 self._seq_by_sid[raw_sid] = raw_seq
                 self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
@@ -539,13 +559,6 @@ class KalshiAnchorFeed:
             return
 
         # orderbook_delta
-        if ticker in self._desynced_tickers:
-            # Keep ticker invalidated until its own fresh orderbook_snapshot arrives
-            if has_seq:
-                self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
-            self._invalidate_ticker(ticker)
-            return
-
         if has_seq:
             self._tickers_by_sid.setdefault(raw_sid, set()).add(ticker)
             if raw_sid in self._desynced_sids:
@@ -569,6 +582,11 @@ class KalshiAnchorFeed:
                 self._schedule_resync(raw_sid, affected_tickers)
                 return
             self._seq_by_sid[raw_sid] = raw_seq
+
+        if ticker in self._desynced_tickers:
+            # Keep ticker invalidated until its own fresh orderbook_snapshot arrives
+            self._invalidate_ticker(ticker)
+            return
 
         await self.ob_manager._handle_message(message)
         now_mono = float(self._mono_clock())

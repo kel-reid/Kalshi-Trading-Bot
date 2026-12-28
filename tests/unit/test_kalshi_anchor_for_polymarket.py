@@ -943,6 +943,122 @@ class TestPR124ReviewFixes:
         assert feed.get_quote("slug-atl").best_bid_cents == pytest.approx(41.0)
         await feed.stop()
 
+    @pytest.mark.asyncio
+    async def test_sequence_gap_before_snapshot_invalidates_sibling_and_suppresses_stale_deltas(self):
+        import asyncio
+
+        ws = _FakeKalshiWS()
+        clock = {"now": 200.0}
+        feed = KalshiAnchorFeed(ws_client=ws, mono_clock=lambda: clock["now"])
+
+        m_a = PolymarketUSMatch(
+            kalshi_ticker="KXNFLGAME-26DEC28NYGDET-NYG",
+            pm_slug="slug-a",
+            league="nfl",
+            target_is_long=True,
+            long_team="NYG",
+            short_team="DET",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        m_b = PolymarketUSMatch(
+            kalshi_ticker="KXNBAGAME-26DEC28ATLSAS-ATL",
+            pm_slug="slug-b",
+            league="nba",
+            target_is_long=True,
+            long_team="ATL",
+            short_team="SAS",
+            tick_size=Decimal("0.001"),
+            fee_coefficient=0.0695,
+            game_start_time=None,
+            end_time=None,
+        )
+        await feed.attach_match(m_a)
+        await feed.attach_match(m_b)
+
+        # Snapshot for ticker A arrives at sid=11, seq=1
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 11,
+            "seq": 1,
+            "msg": {
+                "market_ticker": m_a.kalshi_ticker,
+                "yes_dollars_fp": [["0.5000", "100"]],
+                "no_dollars_fp": [["0.4800", "100"]],
+            },
+        })
+        assert feed.get_quote("slug-a") is not None
+
+        # Delta seq=2 for ticker A is missed; snapshot seq=3 for ticker B arrives on same sid=11
+        clock["now"] = 201.0
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 11,
+            "seq": 3,
+            "msg": {
+                "market_ticker": m_b.kalshi_ticker,
+                "yes_dollars_fp": [["0.4000", "100"]],
+                "no_dollars_fp": [["0.5800", "100"]],
+            },
+        })
+        await asyncio.sleep(0)
+
+        # Ticker A must be invalidated and scheduled for resync; ticker B's full snapshot is valid
+        assert feed.get_quote("slug-a") is None
+        assert feed.get_quote("slug-b") is not None
+        assert feed.get_quote("slug-b").best_bid_cents == pytest.approx(40.0)
+        assert (["orderbook_delta"], [m_a.kalshi_ticker]) in ws.unsubscribed
+        assert ws.subscribed.count((["orderbook_delta"], [m_a.kalshi_ticker])) == 2
+
+        # A later delta for ticker A (seq=4) must NOT refresh ticker A's stale/incomplete quote
+        clock["now"] = 202.0
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 11,
+            "seq": 4,
+            "msg": {
+                "market_ticker": m_a.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.5200",
+                "delta_fp": "50",
+            },
+        })
+        assert feed.get_quote("slug-a") is None
+
+        # Contiguous delta for ticker B (seq=5) continues working normally
+        clock["now"] = 203.0
+        await ws.emit({
+            "type": "orderbook_delta",
+            "sid": 11,
+            "seq": 5,
+            "msg": {
+                "market_ticker": m_b.kalshi_ticker,
+                "side": "yes",
+                "price_dollars": "0.4100",
+                "delta_fp": "25",
+            },
+        })
+        assert feed.get_quote("slug-b") is not None
+        assert feed.get_quote("slug-b").best_bid_cents == pytest.approx(41.0)
+
+        # Fresh snapshot for ticker A restores ticker A cleanly
+        clock["now"] = 204.0
+        await ws.emit({
+            "type": "orderbook_snapshot",
+            "sid": 12,
+            "seq": 1,
+            "msg": {
+                "market_ticker": m_a.kalshi_ticker,
+                "yes_dollars_fp": [["0.5400", "100"]],
+                "no_dollars_fp": [["0.4400", "100"]],
+            },
+        })
+        assert feed.get_quote("slug-a") is not None
+        assert feed.get_quote("slug-a").best_bid_cents == pytest.approx(54.0)
+        await feed.stop()
+
     def test_decimal_shield_does_not_truncate_fractional_buffer_before_tick_rounding(self):
         # Anchor 52c, local 50c, long inventory, tick 0.001:
         # buffer 1.00001 -> raw 0.5300001 -> ceil to 0.531 (control buffer 1.0 -> 0.530)
