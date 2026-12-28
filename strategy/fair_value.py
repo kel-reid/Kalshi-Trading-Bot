@@ -9,6 +9,7 @@ external anchor is missing, stale, wide-spread, or invalid.
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Optional, Sequence
 
 
@@ -33,6 +34,18 @@ class ShieldResult:
     divergence_cents: float
     min_safe_ask: Optional[int] = None
     max_safe_bid: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class DecimalShieldResult:
+    """Sub-cent Decimal result of applying an asymmetric stale-side shield (e.g., Kalshi -> PM-US)."""
+
+    bid: Optional[Decimal]
+    ask: Optional[Decimal]
+    action: str
+    divergence_cents: float
+    min_safe_ask: Optional[Decimal] = None
+    max_safe_bid: Optional[Decimal] = None
 
 
 def compute_orderbook_microprice(
@@ -256,6 +269,189 @@ def apply_polymarket_stale_side_shield(
             )
 
     return ShieldResult(
+        bid=optimal_bid,
+        ask=optimal_ask,
+        action="none",
+        divergence_cents=divergence,
+    )
+
+
+def apply_decimal_stale_side_shield(
+    optimal_bid: Optional[Decimal],
+    optimal_ask: Optional[Decimal],
+    local_ref_cents: float,
+    fair_value_estimate: Optional[FairValueEstimate],
+    *,
+    tick_size: Decimal = Decimal("0.001"),
+    net_position: Decimal = Decimal("0"),
+    widen_threshold_cents: float = 1.0,
+    pull_threshold_cents: float = 1.5,
+    buffer_cents: float = 1.0,
+    shadow_mode: bool = False,
+) -> DecimalShieldResult:
+    """
+    Sub-cent Decimal mirror of `apply_polymarket_stale_side_shield` for Polymarket US
+    quoting anchored to a faster external leader (Kalshi):
+
+    - Positive divergence (external anchor > local_ref_cents): our ASK is stale/exposed.
+      * >= pull_threshold_cents: pull ASK to None if flat/short (net_position <= 0);
+        if long (net_position > 0), ratchet exit ASK up to >= ceil_tick(anchor + buffer).
+      * >= widen_threshold_cents: widen ASK up to >= ceil_tick(anchor + buffer).
+    - Negative divergence (external anchor < local_ref_cents): our BID is stale/exposed.
+      * <= -pull_threshold_cents: pull BID to None if flat/long (net_position >= 0);
+        if short (net_position < 0), ratchet covering BID down to <= floor_tick(anchor - buffer).
+      * <= -widen_threshold_cents: widen BID down to <= floor_tick(anchor - buffer).
+
+    Strictly inactive in shadow mode or whenever the external anchor is missing, stale,
+    wide-spread, or carries zero effective weight. Only ever moves quotes away from crossing
+    (ask up, bid down) or pulls them to None.
+    """
+    if (
+        shadow_mode
+        or fair_value_estimate is None
+        or fair_value_estimate.reason != "blended"
+        or fair_value_estimate.effective_weight <= 0.0
+        or fair_value_estimate.anchor_price_cents is None
+        or not math.isfinite(fair_value_estimate.anchor_price_cents)
+        or not math.isfinite(local_ref_cents)
+        or tick_size <= Decimal("0")
+        or tick_size >= Decimal("1")
+    ):
+        return DecimalShieldResult(
+            bid=optimal_bid,
+            ask=optimal_ask,
+            action="none",
+            divergence_cents=0.0,
+        )
+
+    widen_th = max(0.0, float(widen_threshold_cents)) if math.isfinite(widen_threshold_cents) else 0.0
+    pull_th = max(0.0, float(pull_threshold_cents)) if math.isfinite(pull_threshold_cents) else 0.0
+    buf = max(0.0, float(buffer_cents)) if math.isfinite(buffer_cents) else 0.0
+
+    if widen_th <= 0.0 and pull_th <= 0.0:
+        return DecimalShieldResult(
+            bid=optimal_bid,
+            ask=optimal_ask,
+            action="none",
+            divergence_cents=0.0,
+        )
+
+    min_px = tick_size
+    max_px = Decimal("1") - tick_size
+
+    def _ceil_tick(cents: Decimal) -> Decimal:
+        raw = cents / Decimal("100")
+        q = (raw / tick_size).to_integral_value(rounding=ROUND_CEILING) * tick_size
+        return max(min_px, min(max_px, q))
+
+    def _floor_tick(cents: Decimal) -> Decimal:
+        raw = cents / Decimal("100")
+        q = (raw / tick_size).to_integral_value(rounding=ROUND_FLOOR) * tick_size
+        return max(min_px, min(max_px, q))
+
+    anchor = fair_value_estimate.anchor_price_cents
+    anchor_dec = Decimal(str(anchor))
+    buf_dec = Decimal(str(buf))
+    divergence = round(anchor - local_ref_cents, 4)
+
+    # Positive divergence: Kalshi is higher -> PM-US ASK is exposed to sniping
+    if divergence > 0.0 and optimal_ask is not None:
+        if pull_th > 0.0 and divergence >= pull_th:
+            min_safe_ask = _ceil_tick(anchor_dec + buf_dec)
+            if net_position <= Decimal("0"):
+                return DecimalShieldResult(
+                    bid=optimal_bid,
+                    ask=None,
+                    action="pull_ask",
+                    divergence_cents=divergence,
+                    min_safe_ask=min_safe_ask,
+                )
+            safe_ask = max(optimal_ask, min_safe_ask)
+            if safe_ask > optimal_ask:
+                return DecimalShieldResult(
+                    bid=optimal_bid,
+                    ask=safe_ask,
+                    action="ratchet_exit_ask",
+                    divergence_cents=divergence,
+                    min_safe_ask=min_safe_ask,
+                )
+            return DecimalShieldResult(
+                bid=optimal_bid,
+                ask=optimal_ask,
+                action="none",
+                divergence_cents=divergence,
+                min_safe_ask=min_safe_ask,
+            )
+
+        if widen_th > 0.0 and divergence >= widen_th:
+            min_safe_ask = _ceil_tick(anchor_dec + buf_dec)
+            safe_ask = max(optimal_ask, min_safe_ask)
+            if safe_ask > optimal_ask:
+                return DecimalShieldResult(
+                    bid=optimal_bid,
+                    ask=safe_ask,
+                    action="widen_ask",
+                    divergence_cents=divergence,
+                    min_safe_ask=min_safe_ask,
+                )
+            return DecimalShieldResult(
+                bid=optimal_bid,
+                ask=optimal_ask,
+                action="none",
+                divergence_cents=divergence,
+                min_safe_ask=min_safe_ask,
+            )
+
+    # Negative divergence: Kalshi is lower -> PM-US BID is exposed to toxic dumps
+    elif divergence < 0.0 and optimal_bid is not None:
+        abs_div = abs(divergence)
+        if pull_th > 0.0 and abs_div >= pull_th:
+            max_safe_bid = _floor_tick(anchor_dec - buf_dec)
+            if net_position >= Decimal("0"):
+                return DecimalShieldResult(
+                    bid=None,
+                    ask=optimal_ask,
+                    action="pull_bid",
+                    divergence_cents=divergence,
+                    max_safe_bid=max_safe_bid,
+                )
+            safe_bid = min(optimal_bid, max_safe_bid)
+            if safe_bid < optimal_bid:
+                return DecimalShieldResult(
+                    bid=safe_bid,
+                    ask=optimal_ask,
+                    action="ratchet_exit_bid",
+                    divergence_cents=divergence,
+                    max_safe_bid=max_safe_bid,
+                )
+            return DecimalShieldResult(
+                bid=optimal_bid,
+                ask=optimal_ask,
+                action="none",
+                divergence_cents=divergence,
+                max_safe_bid=max_safe_bid,
+            )
+
+        if widen_th > 0.0 and abs_div >= widen_th:
+            max_safe_bid = _floor_tick(anchor_dec - buf_dec)
+            safe_bid = min(optimal_bid, max_safe_bid)
+            if safe_bid < optimal_bid:
+                return DecimalShieldResult(
+                    bid=safe_bid,
+                    ask=optimal_ask,
+                    action="widen_bid",
+                    divergence_cents=divergence,
+                    max_safe_bid=max_safe_bid,
+                )
+            return DecimalShieldResult(
+                bid=optimal_bid,
+                ask=optimal_ask,
+                action="none",
+                divergence_cents=divergence,
+                max_safe_bid=max_safe_bid,
+            )
+
+    return DecimalShieldResult(
         bid=optimal_bid,
         ask=optimal_ask,
         action="none",

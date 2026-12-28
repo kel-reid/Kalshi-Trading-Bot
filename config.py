@@ -469,6 +469,19 @@ except (ValueError, TypeError):
 POLYMARKET_MARKOUT_MAX_PADDING_CENTS = _get_int_env("POLYMARKET_MARKOUT_MAX_PADDING_CENTS", 4, allow_zero=True)
 POLYMARKET_MARKOUT_MIN_SAMPLES = _get_int_env("POLYMARKET_MARKOUT_MIN_SAMPLES", 3)
 
+# Polymarket US Kalshi Fair-Value Anchor & Asymmetric Stale-Side Shield (Issue #119 Step 4A)
+# Uses read-only Kalshi WebSocket BBO as the empirical price-discovery leader for zero-fee PM-US quoting.
+POLYMARKET_KALSHI_ANCHOR_ENABLED = os.getenv("POLYMARKET_KALSHI_ANCHOR_ENABLED", "true").lower() in ("true", "1", "yes")
+POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE = os.getenv("POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE", "false").lower() in ("true", "1", "yes")
+POLYMARKET_KALSHI_ANCHOR_WEIGHT = min(1.0, _get_float_env("POLYMARKET_KALSHI_ANCHOR_WEIGHT", 0.70, allow_zero=True))
+POLYMARKET_KALSHI_ANCHOR_MAX_AGE_SECONDS = _get_float_env("POLYMARKET_KALSHI_ANCHOR_MAX_AGE_SECONDS", 5.0)
+POLYMARKET_KALSHI_ANCHOR_MAX_SPREAD_CENTS = _get_float_env("POLYMARKET_KALSHI_ANCHOR_MAX_SPREAD_CENTS", 6.0)
+POLYMARKET_KALSHI_ANCHOR_MAX_DIVERGENCE_CENTS = _get_float_env("POLYMARKET_KALSHI_ANCHOR_MAX_DIVERGENCE_CENTS", 15.0, allow_zero=True)
+POLYMARKET_KALSHI_SHIELD_ENABLED = os.getenv("POLYMARKET_KALSHI_SHIELD_ENABLED", "true").lower() in ("true", "1", "yes")
+POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS = _get_float_env("POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS", 1.0, allow_zero=True)
+POLYMARKET_KALSHI_SHIELD_PULL_CENTS = _get_float_env("POLYMARKET_KALSHI_SHIELD_PULL_CENTS", 1.5, allow_zero=True)
+POLYMARKET_KALSHI_SHIELD_BUFFER_CENTS = _get_float_env("POLYMARKET_KALSHI_SHIELD_BUFFER_CENTS", 1.0, allow_zero=True)
+
 # Database Configurations (PostgreSQL)
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = int(os.getenv("DB_PORT", "5432"))

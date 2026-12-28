@@ -140,6 +140,7 @@ _LEAGUE_PREFIXES = {
     "KXNFLGAME": "nfl",
     "KXNBAGAME": "nba",
     "KXMLBGAME": "mlb",
+    "KXNCAAFGAME": "ncaaf",
 }
 
 

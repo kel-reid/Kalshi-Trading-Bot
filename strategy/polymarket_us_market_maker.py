@@ -38,7 +38,11 @@ from execution.exchange_gateway import (
     NormalizedOrderbook,
 )
 from execution.polymarket_us_client import _first_valid_decimal, _to_decimal, parse_intent
-from strategy.fair_value import compute_orderbook_microprice
+from strategy.fair_value import (
+    apply_decimal_stale_side_shield,
+    compute_blended_fair_value,
+    compute_orderbook_microprice,
+)
 from strategy.markout_tracker import FillMarkoutTracker
 from utils.alerting import send_alert
 from utils.metrics import (
@@ -96,6 +100,17 @@ class PolymarketUSBotConfig:
     markout_adverse_threshold_cents: float = -1.0
     markout_max_padding_cents: int = 4
     markout_min_samples: int = 3
+    # Kalshi WebSocket Fair-Value Anchor & Asymmetric Stale-Side Shield (Issue #119 Step 4A)
+    kalshi_anchor_enabled: bool = True
+    kalshi_anchor_shadow_mode: bool = False
+    kalshi_anchor_weight: float = 0.70
+    kalshi_anchor_max_age_seconds: float = 5.0
+    kalshi_anchor_max_spread_cents: float = 6.0
+    kalshi_anchor_max_divergence_cents: float = 15.0
+    kalshi_shield_enabled: bool = True
+    kalshi_shield_widen_cents: float = 1.0
+    kalshi_shield_pull_cents: float = 1.5
+    kalshi_shield_buffer_cents: float = 1.0
     dry_run: bool = True
     end_time: Optional[datetime.datetime] = None
 
@@ -223,11 +238,13 @@ class PolymarketUSMarketMaker:
         private_ws: Optional[PolymarketUSWebSocketClient] = None,
         pnl_tracker: Optional[PnLTracker] = None,
         heartbeat_path: Optional[str] = None,
+        kalshi_anchor_feed: Optional[Any] = None,
     ) -> None:
         self.gateway = gateway
         self.cfg = cfg
         self.market_slug = cfg.market_slug
         self.pnl_tracker = pnl_tracker or PnLTracker()
+        self.kalshi_anchor_feed = kalshi_anchor_feed
         self.kill_switch = PolymarketUSKillSwitch(
             gateway,
             market_slug=cfg.market_slug,
@@ -273,6 +290,9 @@ class PolymarketUSMarketMaker:
         self._velocity_quiesce_until_mono: float = 0.0
         self._last_fill_mono: Optional[float] = None
         self._settled_since_mono: Optional[float] = None
+        self._last_kalshi_anchor_log_mono: float = -1e9
+        self._last_shield_min_ask: Optional[Decimal] = None
+        self._last_shield_max_bid: Optional[Decimal] = None
         self.markout_tracker = FillMarkoutTracker(min_samples=cfg.markout_min_samples)
         self._last_published_markout_state: Optional[
             Tuple[Tuple[Tuple[float, Optional[float]], ...], int]
@@ -978,6 +998,9 @@ class PolymarketUSMarketMaker:
         if not self.is_hydrated:
             return None, None, Decimal("0"), Decimal("0"), "not_hydrated"
 
+        self._last_shield_min_ask = None
+        self._last_shield_max_bid = None
+
         if self._get_pooled_session_pnl_cents(now_mono=now_mono) <= -float(self.cfg.max_session_loss_cents):
             self._session_stop_triggered = True
             return None, None, Decimal("0"), Decimal("0"), "session_stop"
@@ -1054,8 +1077,48 @@ class PolymarketUSMarketMaker:
         if pause_mode is not None and self.net_position == Decimal("0"):
             return None, None, Decimal("0"), Decimal("0"), pause_mode
 
-        # Avellaneda-Stoikov reservation price anchored on L1/L2 microprice + adaptive markout spread padding
-        fair_cents = self._compute_fair_price_cents(self.orderbook, mid_cents)
+        # Avellaneda-Stoikov reservation price anchored on local L1/L2 microprice blended with
+        # live Kalshi WS fair-value leader (Issue #119 Step 4A) + adaptive markout spread padding
+        local_fair_cents = self._compute_fair_price_cents(self.orderbook, mid_cents)
+        fair_cents = local_fair_cents
+        fv_est = None
+        if self.cfg.kalshi_anchor_enabled and self.kalshi_anchor_feed is not None:
+            anchor_quote = self.kalshi_anchor_feed.get_quote(self.market_slug)
+            fv_est = compute_blended_fair_value(
+                kalshi_mid_cents=local_fair_cents,
+                polymarket_book=anchor_quote,
+                base_weight=self.cfg.kalshi_anchor_weight,
+                max_age_seconds=self.cfg.kalshi_anchor_max_age_seconds,
+                max_spread_cents=self.cfg.kalshi_anchor_max_spread_cents,
+                max_divergence_cents=self.cfg.kalshi_anchor_max_divergence_cents,
+                use_microprice=True,
+                now=ref_mono,
+            )
+            if (
+                not self.cfg.kalshi_anchor_shadow_mode
+                and fv_est.reason == "blended"
+                and fv_est.effective_weight > 0.0
+            ):
+                fair_cents = max(1.0, min(99.0, fv_est.fair_value_cents))
+            if (
+                fv_est.anchor_price_cents is not None
+                and (
+                    (ref_mono - self._last_kalshi_anchor_log_mono) >= 10.0
+                    or abs(fv_est.anchor_price_cents - mid_cents) >= 1.0
+                )
+            ):
+                self._last_kalshi_anchor_log_mono = ref_mono
+                logger.info(
+                    "[KALSHI ANCHOR] %s | PMFair=%.2fc | KalshiAnchor=%.2fc | Blended=%.2fc | Weight=%.3f | Shadow=%s | Reason=%s",
+                    self.market_slug,
+                    local_fair_cents,
+                    fv_est.anchor_price_cents,
+                    fv_est.fair_value_cents,
+                    fv_est.effective_weight,
+                    self.cfg.kalshi_anchor_shadow_mode,
+                    fv_est.reason,
+                )
+
         sigma = self._estimate_volatility_cents()
         q = float(self.net_position)
         reservation_cents = fair_cents - (q * self.cfg.gamma * (sigma ** 2))
@@ -1079,6 +1142,43 @@ class PolymarketUSMarketMaker:
             best_bid=best_bid,
             best_ask=best_ask,
         )
+
+        # Asymmetric Kalshi stale-side shield: widens or pulls our exposed side the instant
+        # Kalshi diverges materially from Polymarket US before HFTs sweep our resting quote.
+        if self.cfg.kalshi_shield_enabled and fv_est is not None:
+            shield = apply_decimal_stale_side_shield(
+                bid_px,
+                ask_px,
+                mid_cents,
+                fv_est,
+                tick_size=self.cfg.tick_size,
+                net_position=self.net_position,
+                widen_threshold_cents=self.cfg.kalshi_shield_widen_cents,
+                pull_threshold_cents=self.cfg.kalshi_shield_pull_cents,
+                buffer_cents=self.cfg.kalshi_shield_buffer_cents,
+                shadow_mode=self.cfg.kalshi_anchor_shadow_mode,
+            )
+            self._last_shield_min_ask = shield.min_safe_ask
+            self._last_shield_max_bid = shield.max_safe_bid
+            if shield.action != "none":
+                logger.info(
+                    "[KALSHI SHIELD] %s | action=%s | div=%+.2fc | bid=%s->%s | ask=%s->%s",
+                    self.market_slug,
+                    shield.action,
+                    shield.divergence_cents,
+                    bid_px,
+                    shield.bid,
+                    ask_px,
+                    shield.ask,
+                )
+                try:
+                    SAFEGUARD_EVENTS_TOTAL.labels(
+                        safeguard="kalshi_stale_side_shield",
+                        ticker=self.market_slug,
+                    ).inc()
+                except Exception:
+                    pass
+                bid_px, ask_px = shield.bid, shield.ask
 
         # Size bounded by order_size, order_dollars, max_position_contracts, and max_quote_position_ratio
         max_single_quote = self.cfg.order_size
@@ -1461,14 +1561,16 @@ class PolymarketUSMarketMaker:
             return mode
 
         reducing_only = mode in ("post_fill_pause", "velocity_pause", "tighten", "danger_band")
+        shield_min_ask = self._last_shield_min_ask
+        shield_max_bid = self._last_shield_max_bid
         # Always cancel any suppressed side first so fills during cancellation are reflected
         # before the reducing-only exit side re-checks live inventory and submits.
         if bid_px is not None and ask_px is None:
-            await self._sync_side("sell", ask_px, ask_qty, reducing_only=reducing_only)
-            await self._sync_side("buy", bid_px, bid_qty, reducing_only=reducing_only)
+            await self._sync_side("sell", ask_px, ask_qty, reducing_only=reducing_only, shield_min_ask=shield_min_ask)
+            await self._sync_side("buy", bid_px, bid_qty, reducing_only=reducing_only, shield_max_bid=shield_max_bid)
         else:
-            await self._sync_side("buy", bid_px, bid_qty, reducing_only=reducing_only)
-            await self._sync_side("sell", ask_px, ask_qty, reducing_only=reducing_only)
+            await self._sync_side("buy", bid_px, bid_qty, reducing_only=reducing_only, shield_max_bid=shield_max_bid)
+            await self._sync_side("sell", ask_px, ask_qty, reducing_only=reducing_only, shield_min_ask=shield_min_ask)
         self._write_heartbeat()
         self._publish_metrics()
         return mode
@@ -1491,6 +1593,8 @@ class PolymarketUSMarketMaker:
         target_px: Optional[Decimal],
         target_qty: Decimal,
         reducing_only: bool = False,
+        shield_min_ask: Optional[Decimal] = None,
+        shield_max_bid: Optional[Decimal] = None,
     ) -> None:
         is_bid = action == "buy"
         cur_id = self.active_bid_id if is_bid else self.active_ask_id
@@ -1520,10 +1624,18 @@ class PolymarketUSMarketMaker:
                     self.active_ask_id = self.active_ask_price = self.active_ask_qty = None
             return
 
+        violates_shield = (
+            cur_px is not None
+            and (
+                (is_bid and shield_max_bid is not None and cur_px > shield_max_bid)
+                or (not is_bid and shield_min_ask is not None and cur_px < shield_min_ask)
+            )
+        )
         if (
             cur_id is not None
             and cur_px is not None
             and cur_qty == target_qty
+            and not violates_shield
             and abs(cur_px - target_px) < self.cfg.replace_tolerance_dollars
         ):
             return
