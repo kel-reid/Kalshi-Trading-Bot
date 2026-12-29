@@ -459,6 +459,32 @@ class TestPolymarketUSDiscoveryUrgencyRanking:
         )
         assert [c.slug for c in extracted] == ["aec-nba-chi-atl-2026-12-29-v2"]
 
+        # Isolated side-league guard: slug/title look like NBA, only marketSides[].team.league reveals wnba
+        side_only_excluded = [
+            {
+                "slug": "nba-ny-la-2026-07-01",
+                "title": "New York vs Los Angeles",
+                "endDate": end_iso,
+                "markets": [
+                    {
+                        "slug": "aec-nba-ny-la-2026-07-01",
+                        "question": "New York vs Los Angeles",
+                        "active": True,
+                        "status": "open",
+                        "sportsMarketTypeV2": "moneyline",
+                        "endDate": end_iso,
+                        "marketSides": [
+                            {"description": "New York", "long": True, "team": {"abbreviation": "ny", "league": "wnba"}},
+                            {"description": "Los Angeles", "long": False, "team": {"abbreviation": "la", "league": "wnba"}},
+                        ],
+                    }
+                ],
+            }
+        ]
+        assert extract_markets_from_events(
+            side_only_excluded, leagues=("nba", "nfl"), moneyline_only=True, now=now
+        ) == []
+
 
 class TestKalshiLocallyFilledQuoteClearing:
     @pytest.mark.asyncio

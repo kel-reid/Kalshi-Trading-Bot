@@ -222,6 +222,10 @@ _AEC_LEAGUE_MAP = {
     "CFB": "NCAAF",
 }
 
+_EXCLUDED_SPORT_PATTERN = re.compile(
+    r"(?<![A-Z0-9])(?:WCBB|WNBA|NCAAW|WBB|NWSL|PWHL)(?![A-Z0-9])|\bWOMEN'?S\b"
+)
+
 
 def _resolve_sport_league(identifier: Optional[str]) -> Optional[str]:
     """
@@ -241,6 +245,8 @@ def _resolve_sport_league(identifier: Optional[str]) -> Optional[str]:
         parts = upper.split("-")
         if len(parts) >= 2:
             return _AEC_LEAGUE_MAP.get(parts[1])
+        return None
+    if _EXCLUDED_SPORT_PATTERN.search(upper):
         return None
     for league, pattern in _SPORT_LEAGUE_PATTERNS:
         if pattern.search(upper):

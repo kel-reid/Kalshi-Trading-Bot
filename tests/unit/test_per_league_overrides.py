@@ -55,6 +55,10 @@ class TestConfigLeagueResolution:
         assert config._resolve_sport_league("KXSTOCK_NBAX-26DEC27") is None
         assert config._resolve_sport_league("FOOKXNFL-26DEC27") is None
         assert config._resolve_sport_league("FOOKXNBA-26DEC27") is None
+        # Excluded women's/non-AEC slugs with colliding team tokens (e.g. North Florida 'nfl')
+        assert config._resolve_sport_league("wcbb-tarl-nfl-2026-12-29") is None
+        assert config._resolve_sport_league("aec-wcbb-tarl-nfl-2026-12-29") is None
+        assert config._resolve_sport_league("wnba-ny-la-2026-07-01") is None
         assert config._resolve_sport_league("") is None
         assert config._resolve_sport_league(None) is None
 
