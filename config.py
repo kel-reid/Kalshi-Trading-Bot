@@ -214,6 +214,15 @@ _SPORT_LEAGUE_PATTERNS = (
 )
 
 
+_AEC_LEAGUE_MAP = {
+    "NBA": "NBA",
+    "NFL": "NFL",
+    "MLB": "MLB",
+    "NCAAF": "NCAAF",
+    "CFB": "NCAAF",
+}
+
+
 def _resolve_sport_league(identifier: Optional[str]) -> Optional[str]:
     """
     Resolves a Kalshi ticker (e.g. KXNBAGAME-..., KXNFLGAME-...), Polymarket US slug
@@ -224,6 +233,14 @@ def _resolve_sport_league(identifier: Optional[str]) -> Optional[str]:
         return None
     upper = str(identifier).strip().upper()
     if not upper:
+        return None
+    # Structured Polymarket US sports slugs: AEC-<LEAGUE>-<AWAY>-<HOME>-<DATE>
+    # Resolve strictly from the league segment so team codes like North Florida ('NFL')
+    # inside 'aec-wcbb-tarl-nfl-2026-12-29' never falsely resolve to NFL.
+    if upper.startswith("AEC-"):
+        parts = upper.split("-")
+        if len(parts) >= 2:
+            return _AEC_LEAGUE_MAP.get(parts[1])
         return None
     for league, pattern in _SPORT_LEAGUE_PATTERNS:
         if pattern.search(upper):
