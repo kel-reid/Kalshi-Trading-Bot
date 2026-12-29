@@ -374,6 +374,117 @@ class TestPolymarketUSDiscoveryUrgencyRanking:
         ranked = rank_polymarket_us_markets([stale_finished, long_overtime], max_results=2, now=now)
         assert [c.slug for c in ranked] == ["aec-nfl-5h-overtime", "aec-nfl-old-finished"]
 
+    def test_wcbb_and_team_abbreviation_nfl_never_classify_as_nfl_or_nba(self):
+        from utils.polymarket_us_discovery import classify_sports_league, extract_markets_from_events
+
+        # Exact production regression: North Florida ('nfl') in Women's College Basketball ('wcbb')
+        assert classify_sports_league(
+            "aec-wcbb-tarl-nfl-2026-12-29",
+            title="Tarleton State (W) vs. North Florida (W)",
+        ) is None
+        # Men's CBB with North Florida ('nfl') must classify as ncaab, NOT nfl
+        assert classify_sports_league(
+            "aec-cbb-tarl-nfl-2026-12-29",
+            title="Tarleton State vs. North Florida",
+        ) == "ncaab"
+        # WNBA and explicit women's basketball titles are strictly excluded
+        assert classify_sports_league("aec-wnba-ny-la-2026-07-01", title="Liberty vs Sparks") is None
+        assert classify_sports_league("women-basketball-game", title="Women's Basketball NBA Special") is None
+        # Valid NBA and NFL structured slugs continue classifying accurately
+        assert classify_sports_league("aec-nba-no-tor-2026-12-28-v2") == "nba"
+        assert classify_sports_league("aec-nfl-nyg-det-2026-12-28-v2") == "nfl"
+
+        # config._resolve_sport_league must enforce the same structured AEC-<LEAGUE> boundary
+        assert config._resolve_sport_league("aec-wcbb-tarl-nfl-2026-12-29") is None
+        assert config._resolve_sport_league("aec-cbb-tarl-nfl-2026-12-29") is None
+        assert config._resolve_sport_league("aec-wnba-ny-la-2026-07-01") is None
+        assert config._resolve_sport_league("aec-nfl-nyg-det-2026-12-28-v2") == "NFL"
+        assert config._resolve_sport_league("aec-nba-no-tor-2026-12-28-v2") == "NBA"
+
+        now = datetime.datetime(2026, 12, 29, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        end_iso = (now + datetime.timedelta(hours=4)).isoformat()
+        events = [
+            {
+                "slug": "wcbb-tarl-nfl-2026-12-29",
+                "title": "Tarleton State (W) vs. North Florida (W)",
+                "endDate": end_iso,
+                "markets": [
+                    {
+                        "slug": "aec-wcbb-tarl-nfl-2026-12-29",
+                        "question": "Tarleton State (W) vs. North Florida (W)",
+                        "active": True,
+                        "status": "open",
+                        "sportsMarketTypeV2": "moneyline",
+                        "endDate": end_iso,
+                        "marketSides": [
+                            {"description": "Tarleton State (W)", "long": True, "team": {"abbreviation": "tarl", "league": "wcbb"}},
+                            {"description": "North Florida (W)", "long": False, "team": {"abbreviation": "nfl", "league": "wcbb"}},
+                        ],
+                    }
+                ],
+            },
+            {
+                "slug": "cbb-tarl-nfl-2026-12-29",
+                "title": "Tarleton State vs. North Florida",
+                "endDate": end_iso,
+                "markets": [
+                    {
+                        "slug": "aec-cbb-tarl-nfl-2026-12-29",
+                        "question": "Tarleton State vs. North Florida",
+                        "active": True,
+                        "status": "open",
+                        "sportsMarketTypeV2": "moneyline",
+                        "endDate": end_iso,
+                    }
+                ],
+            },
+            {
+                "slug": "nba-chi-atl-2026-12-29",
+                "title": "Bulls vs Hawks",
+                "endDate": end_iso,
+                "markets": [
+                    {
+                        "slug": "aec-nba-chi-atl-2026-12-29-v2",
+                        "question": "Bulls vs Hawks",
+                        "active": True,
+                        "status": "open",
+                        "sportsMarketTypeV2": "moneyline",
+                        "endDate": end_iso,
+                    }
+                ],
+            },
+        ]
+        extracted = extract_markets_from_events(
+            events, leagues=("nba", "nfl"), moneyline_only=True, now=now
+        )
+        assert [c.slug for c in extracted] == ["aec-nba-chi-atl-2026-12-29-v2"]
+
+        # Isolated side-league guard: slug/title look like NBA, only marketSides[].team.league reveals wnba
+        side_only_excluded = [
+            {
+                "slug": "nba-ny-la-2026-07-01",
+                "title": "New York vs Los Angeles",
+                "endDate": end_iso,
+                "markets": [
+                    {
+                        "slug": "aec-nba-ny-la-2026-07-01",
+                        "question": "New York vs Los Angeles",
+                        "active": True,
+                        "status": "open",
+                        "sportsMarketTypeV2": "moneyline",
+                        "endDate": end_iso,
+                        "marketSides": [
+                            {"description": "New York", "long": True, "team": {"abbreviation": "ny", "league": "wnba"}},
+                            {"description": "Los Angeles", "long": False, "team": {"abbreviation": "la", "league": "wnba"}},
+                        ],
+                    }
+                ],
+            }
+        ]
+        assert extract_markets_from_events(
+            side_only_excluded, leagues=("nba", "nfl"), moneyline_only=True, now=now
+        ) == []
+
 
 class TestKalshiLocallyFilledQuoteClearing:
     @pytest.mark.asyncio

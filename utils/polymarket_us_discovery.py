@@ -22,6 +22,22 @@ from utils.polymarket_discovery import _outcome_matches_team, parse_kalshi_sport
 
 logger = logging.getLogger("PolymarketUSDiscovery")
 
+_SLUG_LEAGUE_ALIASES = {
+    "nba": "nba",
+    "nfl": "nfl",
+    "nhl": "nhl",
+    "mlb": "mlb",
+    "ncaab": "ncaab",
+    "cbb": "ncaab",
+    "ncaaf": "ncaaf",
+    "cfb": "ncaaf",
+}
+
+_EXCLUDED_LEAGUE_PATTERN = re.compile(
+    r"(?<![a-z0-9])(?:wcbb|wnba|ncaaw|wbb|nwsl|pwhl)(?![a-z0-9])|\bwomen'?s\b",
+    re.IGNORECASE,
+)
+
 _LEAGUE_PATTERNS = {
     "nba": re.compile(r"(?<![a-z0-9])nba(?![a-z0-9])", re.IGNORECASE),
     "nfl": re.compile(r"(?<![a-z0-9])nfl(?![a-z0-9])", re.IGNORECASE),
@@ -116,7 +132,15 @@ def classify_sports_league(
     category: str = "",
     tags: Optional[Sequence[Any]] = None,
 ) -> Optional[str]:
-    """Classifies a Polymarket US market/event into a sports league code, or None if non-sports."""
+    """
+    Classifies a Polymarket US market/event into a supported sports league code, or None.
+
+    Parses Polymarket US's structured slug prefix (`aec-<league>-<away>-<home>-<date>`)
+    strictly before any substring fallback so team abbreviations inside other sports
+    (e.g. `aec-wcbb-tarl-nfl-2026-12-29` for North Florida in women's college basketball)
+    never collide with NFL/NBA/etc. Explicitly excludes women's basketball (`wcbb`, `wnba`,
+    `ncaaw`, `wbb`) and other unsupported leagues.
+    """
     tag_strs: List[str] = []
     if tags:
         for t in tags:
@@ -128,6 +152,19 @@ def classify_sports_league(
                         tag_strs.append(str(t[k]))
 
     haystack = " ".join([slug or "", title or "", category or "", *tag_strs])
+    if _EXCLUDED_LEAGUE_PATTERN.search(haystack):
+        return None
+
+    slug_norm = (slug or "").strip().lower()
+    if slug_norm:
+        slug_parts = [p for p in slug_norm.split("-") if p]
+        # Structured Polymarket US sports slugs: aec-<league>-<away>-<home>-<date>
+        if len(slug_parts) >= 2 and slug_parts[0] == "aec":
+            return _SLUG_LEAGUE_ALIASES.get(slug_parts[1])
+        # Direct league-prefixed slugs (e.g. nba-..., nfl-..., wcbb-...)
+        if len(slug_parts) >= 2 and slug_parts[0] in _SLUG_LEAGUE_ALIASES:
+            return _SLUG_LEAGUE_ALIASES[slug_parts[0]]
+
     for league, pattern in _LEAGUE_PATTERNS.items():
         if pattern.search(haystack):
             return league
@@ -240,10 +277,23 @@ def extract_markets_from_events(
                     continue
 
             title = str(mkt.get("question") or mkt.get("title") or event_title or slug).strip()
+            # Also inspect structured team.league metadata on marketSides so unsupported
+            # leagues (e.g., wcbb / wnba) are rejected even if absent from title/tags.
+            side_leagues: List[str] = []
+            raw_sides = mkt.get("marketSides")
+            if isinstance(raw_sides, list):
+                for side in raw_sides:
+                    if isinstance(side, dict):
+                        team = side.get("team")
+                        if isinstance(team, dict) and team.get("league"):
+                            side_leagues.append(str(team["league"]).strip())
+            combined_category = " ".join(
+                p for p in [str(mkt.get("category") or event_category).strip(), *side_leagues] if p
+            )
             league = classify_sports_league(
                 slug=slug,
                 title=f"{event_title} {title}",
-                category=str(mkt.get("category") or event_category),
+                category=combined_category,
                 tags=event_tags,
             )
             if league is None:
