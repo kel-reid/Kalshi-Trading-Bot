@@ -186,6 +186,9 @@ async def run_polymarket_us_orchestrator() -> None:
         POLYMARKET_DANGER_PRICE_LOW,
         POLYMARKET_DRY_RUN,
         POLYMARKET_EXPIRATION_BUFFER_MINUTES,
+        POLYMARKET_EXIT_REPLACE_TOLERANCE_CENTS,
+        POLYMARKET_FAST_INVENTORY_EXIT_ENABLED,
+        POLYMARKET_INVENTORY_EXIT_OFFSET_CENTS,
         POLYMARKET_KALSHI_ANCHOR_ENABLED,
         POLYMARKET_KALSHI_ANCHOR_MAX_AGE_SECONDS,
         POLYMARKET_KALSHI_ANCHOR_MAX_DIVERGENCE_CENTS,
@@ -456,6 +459,9 @@ async def run_polymarket_us_orchestrator() -> None:
                     kalshi_shield_widen_cents=POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS,
                     kalshi_shield_pull_cents=POLYMARKET_KALSHI_SHIELD_PULL_CENTS,
                     kalshi_shield_buffer_cents=POLYMARKET_KALSHI_SHIELD_BUFFER_CENTS,
+                    fast_inventory_exit_enabled=POLYMARKET_FAST_INVENTORY_EXIT_ENABLED,
+                    inventory_exit_offset_cents=POLYMARKET_INVENTORY_EXIT_OFFSET_CENTS,
+                    exit_replace_tolerance_dollars=Decimal(str(POLYMARKET_EXIT_REPLACE_TOLERANCE_CENTS)) / Decimal("100"),
                     dry_run=POLYMARKET_DRY_RUN,
                     end_time=cand.end_time,
                 )
@@ -571,10 +577,20 @@ async def run_polymarket_us_orchestrator() -> None:
                         _get_pooled_session_pnl_cents() <= -float(POLYMARKET_MAX_SESSION_LOSS_CENTS)
                     ):
                         await _drain_and_cancel_active()
-                        print("Polymarket US session stop-loss triggered; halting container without respawning.")
+                        flatten_notes: list[str] = []
+                        if not POLYMARKET_DRY_RUN:
+                            for b in list(active_slots.values()):
+                                if (
+                                    hasattr(b, "flatten_position_on_halt")
+                                    and getattr(b, "net_position", Decimal("0")) != Decimal("0")
+                                ):
+                                    res_note = await b.flatten_position_on_halt(reason="session_stop")
+                                    flatten_notes.append(f"{b.market_slug}: {res_note}")
+                        flatten_suffix = f" | Flattened: {'; '.join(flatten_notes)}" if flatten_notes else ""
+                        print(f"Polymarket US session stop-loss triggered; halting container without respawning.{flatten_suffix}")
                         await send_alert(
                             f"CRITICAL: Polymarket US session stop-loss halted container "
-                            f"(pooled PnL={_get_pooled_session_pnl_cents():+.1f}c, limit=-{POLYMARKET_MAX_SESSION_LOSS_CENTS:.0f}c).",
+                            f"(pooled PnL={_get_pooled_session_pnl_cents():+.1f}c, limit=-{POLYMARKET_MAX_SESSION_LOSS_CENTS:.0f}c).{flatten_suffix}",
                             bypass_throttle=True,
                         )
                         session_halted = True
