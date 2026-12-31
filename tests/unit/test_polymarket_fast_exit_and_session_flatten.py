@@ -207,6 +207,35 @@ class TestFastPassiveInventoryExit:
         assert mode_drop == "normal"
         assert bid_drop == Decimal("0.628")
 
+        # 5. Larger normal-mode adverse move where base A-S quote itself would fall below
+        #    entry - max_loss (long) or rise above entry + max_loss (short): merged closing
+        #    quote MUST still respect the entry loss bound (PR #128 Comment 1).
+        bot_long_big = _make_bot(
+            best_bid=Decimal("0.555"),
+            best_ask=Decimal("0.556"),
+            net_position=Decimal("5"),
+            min_spread_cents=5.0,
+            inventory_exit_offset_cents=0.2,
+            inventory_exit_max_loss_cents=1.0,
+        )
+        bot_long_big.pnl_tracker.record_fill(bot_long_big.market_slug, "buy", "yes", 5.0, 60.0, 0.0)
+        _, ask_big, _, _, mode_big = bot_long_big.compute_target_quotes()
+        assert mode_big == "normal"
+        assert ask_big == Decimal("0.590")  # clamped >= 60.0c - 1.0c (NOT 57.6c)
+
+        bot_short_big = _make_bot(
+            best_bid=Decimal("0.645"),
+            best_ask=Decimal("0.646"),
+            net_position=Decimal("-5"),
+            min_spread_cents=5.0,
+            inventory_exit_offset_cents=0.2,
+            inventory_exit_max_loss_cents=1.0,
+        )
+        bot_short_big.pnl_tracker.record_fill(bot_short_big.market_slug, "sell", "yes", 5.0, 60.0, 0.0)
+        bid_big, _, _, _, mode_sbig = bot_short_big.compute_target_quotes()
+        assert mode_sbig == "normal"
+        assert bid_big == Decimal("0.610")  # clamped <= 60.0c + 1.0c (NOT 62.5c)
+
     def test_kalshi_stale_side_shield_still_ratchets_fast_exit_on_favorable_kalshi_jump(self):
         feed = MagicMock()
         # PM-US mid=43.75c, Kalshi jumped +2.0c to 45.75c while we are LONG 5:
@@ -521,6 +550,27 @@ class TestSessionStopInventoryFlattening:
         bot.private_ws = None
         bot.gateway = MagicMock()
         bot.gateway.get_open_orders.return_value = []
+        # Authoritative GET /v1/order confirms ord-a1 expired unfilled (0 fills), permitting safe retry
+        bot.gateway.get_order.side_effect = [
+            NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                order_id="ord-a1",
+                client_order_id="cid-a1",
+                status="rejected",
+                filled_quantity=Decimal("0"),
+                remaining_quantity=Decimal("0"),
+            ),
+            NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                order_id="ord-a2",
+                client_order_id="cid-a2",
+                status="filled",
+                filled_quantity=Decimal("5"),
+                remaining_quantity=Decimal("0"),
+            ),
+        ]
         bot.gateway.get_orderbook.side_effect = [
             NormalizedOrderbook(
                 venue="polymarket_us",
@@ -539,6 +589,7 @@ class TestSessionStopInventoryFlattening:
             [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))],
             [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))],
             [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))],
+            [],
             [],
         ]
         bot.gateway.place_order.side_effect = [
@@ -659,9 +710,18 @@ class TestSessionStopInventoryFlattening:
         assert code == "unknown" and "unexpected_reversal" in note
         assert bot._ambiguous_order_latch is True
 
-        # 4. Async partial fill (+5 -> +2) -> returns partial WITHOUT latching ambiguous
+        # 4. Async partial fill (+5 -> +2) with authoritative terminal order status -> partial WITHOUT latching
         bot._ambiguous_order_latch = False
         bot.net_position = Decimal("5")
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            order_id="ord-4",
+            client_order_id="cid-4",
+            status="partial",
+            filled_quantity=Decimal("3"),
+            remaining_quantity=Decimal("0"),
+        )
         bot.gateway.get_positions.return_value = [
             NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("2"))
         ]
@@ -669,6 +729,145 @@ class TestSessionStopInventoryFlattening:
         assert code == "partial" and "reconciled_partial" in note
         assert bot._ambiguous_order_latch is False
         assert bot.net_position == Decimal("2")
+
+    @pytest.mark.asyncio
+    async def test_stale_rest_position_after_filled_async_ioc_does_not_submit_second_ioc(self):
+        # PR #128 Comment 2: IOC filled on venue (get_order confirms filled=5), get_open_orders is empty,
+        # but REST get_positions() lags and still returns 5 contracts -> MUST fail closed (ambiguous latch)
+        # and MUST NOT submit a second IOC that could reverse the position!
+        bot = _make_bot(net_position=Decimal("5"))
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+        bot.gateway = MagicMock()
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_orderbook.return_value = bot.orderbook
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            order_id="ord-filled-stale",
+            client_order_id="cid-fs",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-fs",
+            order_id="ord-filled-stale",
+            status="unknown",
+        )
+
+        res = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "stale_position_after_fill" in res
+        assert bot._ambiguous_order_latch is True
+        assert bot._session_stop_flattened is False
+        assert bot.gateway.place_order.call_count == 1  # NO duplicate IOC submitted!
+
+    @pytest.mark.asyncio
+    async def test_session_stop_does_not_trust_ws_local_zero_without_post_ioc_rest_confirmation(self):
+        # PR #128 Comment 3: REST initially confirms 5; during book refresh a delayed WS position frame
+        # drops local net_position to 3; IOC sells 3 (filled) and WS execution drops local net_position to 0
+        # while venue still holds 2. Loop MUST re-check REST (discovering 2) and submit [3, 2]!
+        bot = _make_bot(net_position=Decimal("5"))
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+        bot.gateway = MagicMock()
+
+        venue_pos = [Decimal("5")]
+
+        def _get_positions():
+            if venue_pos[0] == Decimal("0"):
+                return []
+            return [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=venue_pos[0])]
+
+        book_calls = [0]
+
+        def _get_orderbook(_slug):
+            book_calls[0] += 1
+            if book_calls[0] == 1:
+                # Delayed private WS position frame lowers local inventory 5 -> 3 right before IOC sizing
+                bot.net_position = Decimal("3")
+            return bot.orderbook
+
+        submitted_qtys = []
+
+        def _place_order(req):
+            submitted_qtys.append(req.quantity)
+            venue_pos[0] -= req.quantity
+            # Simulate pre-ack private WS fill subtracting filled qty from local net_position (3 -> 0)
+            bot.net_position -= req.quantity
+            return NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                client_order_id="cid",
+                order_id=f"ord-{len(submitted_qtys)}",
+                status="filled",
+                filled_quantity=req.quantity,
+                remaining_quantity=Decimal("0"),
+            )
+
+        bot.gateway.get_positions.side_effect = _get_positions
+        bot.gateway.get_orderbook.side_effect = _get_orderbook
+        bot.gateway.place_order.side_effect = _place_order
+
+        res = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert submitted_qtys == [Decimal("3"), Decimal("2")]
+        assert venue_pos[0] == Decimal("0")
+        assert bot._session_stop_flattened is True
+        assert "SELL 2 YES" in res
+
+    def test_polymarket_us_client_get_order_parses_live_schema(self):
+        from execution.polymarket_us_client import PolymarketUSClient
+
+        client = PolymarketUSClient(auth=MagicMock())
+        resp_filled = MagicMock(status_code=200)
+        resp_filled.json.return_value = {
+            "order": {
+                "id": "ENC81F8037S0",
+                "marketSlug": "aec-nba-phi-pho-2026-12-30-v2",
+                "quantity": 5,
+                "cumQuantity": 5,
+                "leavesQuantity": 0,
+                "state": "ORDER_STATE_FILLED",
+            }
+        }
+        resp_canceled = MagicMock(status_code=200)
+        resp_canceled.json.return_value = {
+            "order": {
+                "id": "ENC81QEG17S5",
+                "marketSlug": "aec-nba-ny-uta-2026-12-30-v2",
+                "quantity": 5,
+                "cumQuantity": 0,
+                "leavesQuantity": 0,
+                "state": "ORDER_STATE_CANCELED",
+            }
+        }
+        resp_open = MagicMock(status_code=200)
+        resp_open.json.return_value = {
+            "order": {
+                "id": "ORD-OPEN",
+                "marketSlug": "aec-nba-ny-uta-2026-12-30-v2",
+                "quantity": 5,
+                "cumQuantity": 1,
+                "leavesQuantity": 4,
+                "state": "ORDER_STATE_PARTIALLY_FILLED",
+            }
+        }
+        resp_404 = MagicMock(status_code=404)
+
+        client._request = MagicMock(side_effect=[resp_filled, resp_canceled, resp_open, resp_404])
+        r1 = client.get_order("ENC81F8037S0")
+        assert r1 is not None and r1.status == "filled" and r1.filled_quantity == Decimal("5") and r1.remaining_quantity == Decimal("0")
+        r2 = client.get_order("ENC81QEG17S5")
+        assert r2 is not None and r2.status == "rejected" and r2.filled_quantity == Decimal("0") and r2.remaining_quantity == Decimal("0")
+        r3 = client.get_order("ORD-OPEN")
+        assert r3 is not None and r3.status == "resting" and r3.filled_quantity == Decimal("1") and r3.remaining_quantity == Decimal("4")
+        assert client.get_order("MISSING") is None
+        assert client.get_order("") is None
 
     @pytest.mark.asyncio
     async def test_flatten_ioc_and_bounded_loop_error_and_exhaustion_branches(self):

@@ -35,6 +35,7 @@ from execution.exchange_gateway import (
     ExchangeGateway,
     NormalizedBookLevel,
     NormalizedOrderRequest,
+    NormalizedOrderResult,
     NormalizedOrderbook,
 )
 from execution.polymarket_us_client import _first_valid_decimal, _to_decimal, parse_intent
@@ -310,6 +311,7 @@ class PolymarketUSMarketMaker:
         self._seen_fill_ids: set[str] = set()
         self._terminal_order_ids: Deque[str] = deque(maxlen=500)
         self._terminal_order_id_set: set[str] = set()
+        self._order_terminal_outcomes: Dict[str, Tuple[str, Optional[Decimal]]] = {}
         self._running: bool = False
         self._stop_event = asyncio.Event()
         self._ambiguous_order_latch: bool = False
@@ -530,13 +532,24 @@ class PolymarketUSMarketMaker:
             levels.append(NormalizedBookLevel(price_dollars=px, quantity=qty))
         return levels
 
-    def _record_terminal_order_id(self, oid: str) -> None:
-        """Retains recent terminal order IDs so pre-ack WS rejections/fills are never installed as resting."""
-        if not oid or oid in self._terminal_order_id_set:
+    def _record_terminal_order_id(
+        self,
+        oid: str,
+        *,
+        status: Optional[str] = None,
+        filled_qty: Optional[Decimal] = None,
+    ) -> None:
+        """Retains recent terminal order IDs and outcomes so pre-ack WS events and async IOCs reconcile safely."""
+        if not oid:
+            return
+        if status is not None:
+            self._order_terminal_outcomes[oid] = (status, filled_qty)
+        if oid in self._terminal_order_id_set:
             return
         if self._terminal_order_ids.maxlen and len(self._terminal_order_ids) >= self._terminal_order_ids.maxlen:
             evicted = self._terminal_order_ids.popleft()
             self._terminal_order_id_set.discard(evicted)
+            self._order_terminal_outcomes.pop(evicted, None)
         self._terminal_order_ids.append(oid)
         self._terminal_order_id_set.add(oid)
 
@@ -671,10 +684,24 @@ class PolymarketUSMarketMaker:
                     "rejected",
                     "order_state_filled",
                     "order_state_canceled",
+                    "order_state_cancelled",
                     "order_state_expired",
                     "order_state_rejected",
                 ):
-                    self._record_terminal_order_id(oid)
+                    cum_qty = _to_decimal(
+                        term_src.get("cumQuantity")
+                        if "cumQuantity" in term_src
+                        else term_src.get("filledQuantity", term_src.get("fill_count"))
+                    )
+                    if state in ("filled", "order_state_filled"):
+                        norm_term = "filled"
+                        if cum_qty is None:
+                            cum_qty = _to_decimal(term_src.get("quantity"))
+                    elif cum_qty is not None and cum_qty > Decimal("0"):
+                        norm_term = "partial"
+                    else:
+                        norm_term = "rejected"
+                    self._record_terminal_order_id(oid, status=norm_term, filled_qty=cum_qty)
                     if oid == self.active_bid_id:
                         self.active_bid_id = self.active_bid_price = self.active_bid_qty = None
                     if oid == self.active_ask_id:
@@ -1190,26 +1217,32 @@ class PolymarketUSMarketMaker:
             if self.net_position > Decimal("0"):
                 raw_exit = (fair_dec + offset_dec) / Decimal("100")
                 fast_ask = (raw_exit / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+                floor_ask: Optional[Decimal] = None
                 if avg_entry_c is not None and max_loss_c is not None:
                     raw_floor = (Decimal(str(avg_entry_c)) - Decimal(str(max_loss_c))) / Decimal("100")
                     floor_ask = (raw_floor / tick).to_integral_value(rounding=ROUND_CEILING) * tick
-                    fast_ask = max(fast_ask, floor_ask)
-                fast_ask = max(fast_ask, best_bid + tick)
-                if min_px <= fast_ask <= max_px:
-                    ask_px = fast_ask if ask_px is None else min(ask_px, fast_ask)
+                merged_ask = fast_ask if ask_px is None else min(ask_px, fast_ask)
+                if floor_ask is not None:
+                    merged_ask = max(merged_ask, floor_ask)
+                merged_ask = max(merged_ask, best_bid + tick)
+                if min_px <= merged_ask <= max_px:
+                    ask_px = merged_ask
                     if bid_px is not None and bid_px >= ask_px:
                         clamped_bid = ask_px - tick
                         bid_px = clamped_bid if clamped_bid >= min_px else None
             else:
                 raw_exit = (fair_dec - offset_dec) / Decimal("100")
                 fast_bid = (raw_exit / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+                ceil_bid: Optional[Decimal] = None
                 if avg_entry_c is not None and max_loss_c is not None:
                     raw_ceil = (Decimal(str(avg_entry_c)) + Decimal(str(max_loss_c))) / Decimal("100")
                     ceil_bid = (raw_ceil / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
-                    fast_bid = min(fast_bid, ceil_bid)
-                fast_bid = min(fast_bid, best_ask - tick)
-                if min_px <= fast_bid <= max_px:
-                    bid_px = fast_bid if bid_px is None else max(bid_px, fast_bid)
+                merged_bid = fast_bid if bid_px is None else max(bid_px, fast_bid)
+                if ceil_bid is not None:
+                    merged_bid = min(merged_bid, ceil_bid)
+                merged_bid = min(merged_bid, best_ask - tick)
+                if min_px <= merged_bid <= max_px:
+                    bid_px = merged_bid
                     if ask_px is not None and ask_px <= bid_px:
                         clamped_ask = bid_px + tick
                         ask_px = clamped_ask if clamped_ask <= max_px else None
@@ -1676,69 +1709,126 @@ class PolymarketUSMarketMaker:
             logger.warning("REST orderbook refresh failed before flatten on %s: %s", self.market_slug, exc)
             return False
 
+    async def _query_terminal_order_outcome(
+        self,
+        order_id: str,
+    ) -> Optional[Tuple[str, Decimal]]:
+        """
+        Returns `(terminal_status, filled_qty)` where `terminal_status in ("filled", "partial", "rejected")`
+        only when the order is conclusively confirmed terminal by either the private WS stream or
+        `gateway.get_order(order_id)`. Returns None if non-terminal, unsupported, or inconclusive.
+        """
+        ws_outcome = self._order_terminal_outcomes.get(order_id)
+        if ws_outcome is not None and ws_outcome[0] in ("filled", "partial", "rejected") and ws_outcome[1] is not None:
+            return ws_outcome[0], ws_outcome[1]
+
+        get_order_fn = getattr(self.gateway, "get_order", None)
+        if not callable(get_order_fn):
+            return None
+        try:
+            ord_res = await asyncio.to_thread(get_order_fn, order_id)
+        except Exception as exc:
+            logger.warning("REST get_order(%s) failed on %s: %s", order_id, self.market_slug, exc)
+            return None
+        if not isinstance(ord_res, NormalizedOrderResult):
+            return None
+        if ord_res.status in ("filled", "partial", "rejected") and ord_res.remaining_quantity <= Decimal("0"):
+            filled = ord_res.filled_quantity if ord_res.filled_quantity is not None else Decimal("0")
+            self._record_terminal_order_id(order_id, status=ord_res.status, filled_qty=filled)
+            return ord_res.status, filled
+        return None
+
     async def _reconcile_async_ioc_outcome(
         self,
         order_id: str,
         prev_abs_pos: Decimal,
         prev_sign: int,
         note: str,
+        max_polls: int = 3,
     ) -> Tuple[str, str]:
         """
         Resolves Polymarket US's asynchronous IOC HTTP 200/201 ack (`{"id": ..., "executions": []}`)
-        by verifying the IOC is not resting in open orders and checking ground-truth REST positions.
-        Fails closed (sets `_ambiguous_order_latch = True`) if verification fails, the order is
-        unexpectedly resting, or position direction unexpectedly flips.
+        safely without risking duplicate IOC submissions on lagged REST position reads:
+        - Never treats an unchanged REST position as proof of `rejected`/`partial` unless `order_id`
+          is conclusively confirmed terminal (via private WS or `GET /v1/order/{id}`) AND REST
+          `get_positions()` reflects that exact fill quantity within bounded polling.
+        - Fails closed (`_ambiguous_order_latch = True`, returns `"unknown"`) on REST errors,
+          unexpectedly resting orders, sign flips, unconfirmed order status, or stale positions.
         """
         delay = (
             max(0.0, float(self.cfg.ioc_reconcile_delay_seconds))
             if math.isfinite(self.cfg.ioc_reconcile_delay_seconds)
             else 0.0
         )
-        if delay > 0.0:
-            await asyncio.sleep(delay)
+        polls = max(1, int(max_polls))
+        last_reason = "order_status_unconfirmed"
 
-        try:
-            open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
-        except Exception as exc:
-            logger.warning("Async IOC open-order check failed on %s: %s", self.market_slug, exc)
-            self._ambiguous_order_latch = True
-            return "unknown", f"{note} [open_order_check_failed]"
+        for _ in range(polls):
+            if delay > 0.0:
+                await asyncio.sleep(delay)
 
-        if not isinstance(open_orders, (list, tuple)):
-            self._ambiguous_order_latch = True
-            return "unknown", f"{note} [open_order_check_invalid]"
+            try:
+                open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+            except Exception as exc:
+                logger.warning("Async IOC open-order check failed on %s: %s", self.market_slug, exc)
+                self._ambiguous_order_latch = True
+                return "unknown", f"{note} [open_order_check_failed]"
 
-        for o in open_orders:
-            if getattr(o, "order_id", None) == order_id:
+            if not isinstance(open_orders, (list, tuple)):
+                self._ambiguous_order_latch = True
+                return "unknown", f"{note} [open_order_check_invalid]"
+
+            still_open = any(getattr(o, "order_id", None) == order_id for o in open_orders)
+            if still_open:
+                last_reason = "still_open"
+                continue
+
+            term_outcome = await self._query_terminal_order_outcome(order_id)
+
+            if not await self._refresh_venue_position_for_flatten():
+                self._ambiguous_order_latch = True
+                return "unknown", f"{note} [pos_reconcile_failed]"
+
+            if self.net_position == Decimal("0"):
+                return "filled", f"{note} -> reconciled_flat"
+
+            cur_sign = 1 if self.net_position > Decimal("0") else -1
+            if cur_sign != prev_sign:
                 logger.error(
-                    "IOC order %s on %s unexpectedly found resting in open orders; latching ambiguous.",
-                    order_id,
+                    "Async IOC reconciliation on %s saw unexpected position sign flip (prev_sign=%d -> pos=%s); latching ambiguous.",
                     self.market_slug,
+                    prev_sign,
+                    self.net_position,
                 )
                 self._ambiguous_order_latch = True
-                return "unknown", f"{note} [still_open]"
+                return "unknown", f"{note} [unexpected_reversal]"
 
-        if not await self._refresh_venue_position_for_flatten():
-            self._ambiguous_order_latch = True
-            return "unknown", f"{note} [pos_reconcile_failed]"
+            if term_outcome is None:
+                last_reason = "order_status_unconfirmed"
+                continue
 
-        if self.net_position == Decimal("0"):
-            return "filled", f"{note} -> reconciled_flat"
+            term_status, term_filled = term_outcome
+            expected_rem_abs = max(Decimal("0"), prev_abs_pos - term_filled)
+            if term_filled > Decimal("0") and abs(self.net_position) > expected_rem_abs:
+                # Order filled (or partially filled), but REST get_positions() has not yet caught up.
+                last_reason = "stale_position_after_fill"
+                continue
 
-        cur_sign = 1 if self.net_position > Decimal("0") else -1
-        if cur_sign != prev_sign:
-            logger.error(
-                "Async IOC reconciliation on %s saw unexpected position sign flip (prev_sign=%d -> pos=%s); latching ambiguous.",
-                self.market_slug,
-                prev_sign,
-                self.net_position,
-            )
-            self._ambiguous_order_latch = True
-            return "unknown", f"{note} [unexpected_reversal]"
+            if term_filled > Decimal("0") or abs(self.net_position) < prev_abs_pos:
+                return "partial", f"{note} -> reconciled_partial(rem={self.net_position})"
+            if term_status == "rejected" and term_filled == Decimal("0"):
+                return "rejected", f"{note} -> reconciled_unfilled"
+            last_reason = "order_status_unconfirmed"
 
-        if abs(self.net_position) < prev_abs_pos:
-            return "partial", f"{note} -> reconciled_partial(rem={self.net_position})"
-        return "rejected", f"{note} -> reconciled_unfilled"
+        logger.error(
+            "Async IOC %s reconciliation on %s inconclusive (%s) after %d polls; latching ambiguous.",
+            order_id,
+            self.market_slug,
+            last_reason,
+            polls,
+        )
+        self._ambiguous_order_latch = True
+        return "unknown", f"{note} [{last_reason}]"
 
     async def _flatten_open_position_ioc(
         self,
@@ -1856,11 +1946,14 @@ class PolymarketUSMarketMaker:
                 refresh_book=True,
                 slippage_cents=attempt_slip,
             )
-            if code == "filled" and self.net_position == Decimal("0"):
-                self._session_stop_flattened = True
-                return last_note
             if code in ("unknown", "ambiguous_hold", "skipped_stale_book", "skipped_no_touch"):
                 return last_note
+            if code == "filled":
+                if not await self._refresh_venue_position_for_flatten():
+                    return "position_reconcile_failed"
+                if self.net_position == Decimal("0"):
+                    self._session_stop_flattened = True
+                    return last_note
 
         # Final post-attempt venue position check to confirm whether the last IOC flattened cleanly
         if await self._refresh_venue_position_for_flatten() and self.net_position == Decimal("0"):

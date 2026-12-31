@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 import uuid
 
 import requests
@@ -607,6 +608,80 @@ class PolymarketUSClient:
                 )
             )
         return result
+
+    def get_order(self, order_id: str) -> Optional[NormalizedOrderResult]:
+        """
+        Retrieves authoritative order status from empirically verified `GET /v1/order/{id}`.
+        Returns None on HTTP 404; raises on unexpected HTTP/JSON errors.
+        """
+        oid = str(order_id or "").strip()
+        if not oid:
+            return None
+        resp = self._request("GET", f"/v1/order/{quote(oid, safe='')}", authenticated=True)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        raw, is_valid_json = _safe_json(resp)
+        if not is_valid_json or not isinstance(raw, dict):
+            raise ValueError("Polymarket US get_order response is not valid JSON.")
+        order_obj = raw["order"] if isinstance(raw.get("order"), dict) else raw
+        slug = str(order_obj.get("marketSlug") or order_obj.get("market_slug") or "").strip()
+        client_order_id = order_obj.get("clientOrderId") or order_obj.get("client_order_id")
+        qty = _first_valid_decimal(order_obj, ("quantity", "count"))
+        filled_qty = _first_valid_decimal(order_obj, ("cumQuantity", "filledQuantity", "fill_count"))
+        remaining_qty = _first_valid_decimal(order_obj, ("leavesQuantity", "remainingQuantity", "remaining_count"))
+        raw_state = str(order_obj.get("state") or order_obj.get("status") or "").strip().lower()
+
+        if raw_state in ("filled", "order_state_filled"):
+            status = "filled"
+            filled_out = filled_qty if filled_qty is not None else (qty if qty is not None else Decimal("0"))
+            remaining_out = Decimal("0")
+        elif raw_state in (
+            "canceled",
+            "cancelled",
+            "expired",
+            "rejected",
+            "order_state_canceled",
+            "order_state_cancelled",
+            "order_state_expired",
+            "order_state_rejected",
+        ):
+            filled_out = filled_qty if filled_qty is not None else Decimal("0")
+            remaining_out = Decimal("0")
+            status = "partial" if filled_out > Decimal("0") else "rejected"
+        elif raw_state in (
+            "new",
+            "open",
+            "resting",
+            "pending_new",
+            "partially_filled",
+            "order_state_new",
+            "order_state_open",
+            "order_state_pending_new",
+            "order_state_partially_filled",
+        ):
+            filled_out = filled_qty if filled_qty is not None else Decimal("0")
+            remaining_out = (
+                remaining_qty
+                if remaining_qty is not None
+                else (max(Decimal("0"), qty - filled_out) if qty is not None else Decimal("0"))
+            )
+            status = "resting"
+        else:
+            status = "unknown"
+            filled_out = filled_qty if filled_qty is not None else Decimal("0")
+            remaining_out = remaining_qty if remaining_qty is not None else Decimal("0")
+
+        return NormalizedOrderResult(
+            venue=self.venue,
+            market_id=slug,
+            order_id=str(order_obj.get("id") or oid),
+            client_order_id=client_order_id,
+            status=status,
+            filled_quantity=filled_out,
+            remaining_quantity=remaining_out,
+            raw=raw,
+        )
 
     def get_positions(self) -> List[NormalizedPosition]:
         """Retrieves active positions from GET /v1/portfolio/positions."""
