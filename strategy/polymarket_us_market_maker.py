@@ -1676,7 +1676,13 @@ class PolymarketUSMarketMaker:
             logger.info("Position already flat after %s sweep on %s; skipping IOC exit.", reason, self.market_slug)
             return "flat", "already_flat"
         if refresh_book:
-            await self._refresh_venue_orderbook_for_flatten()
+            if not await self._refresh_venue_orderbook_for_flatten():
+                logger.warning(
+                    "Skipping %s IOC on %s: REST orderbook refresh failed before flatten.",
+                    reason,
+                    self.market_slug,
+                )
+                return "skipped_stale_book", "skipped_stale_book"
         if self.orderbook is None or self.is_book_stale():
             logger.warning("Skipping %s IOC on %s: orderbook missing or stale after sweep.", reason, self.market_slug)
             return "skipped_stale_book", "skipped_stale_book"

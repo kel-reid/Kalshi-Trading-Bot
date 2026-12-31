@@ -476,6 +476,54 @@ class TestSessionStopInventoryFlattening:
         assert bot.gateway.place_order.call_count == 1
 
     @pytest.mark.asyncio
+    async def test_flatten_position_on_halt_fails_closed_when_rest_book_refresh_fails_even_with_fresh_cache(self):
+        # Cached book is completely fresh (within max_book_age_seconds), but REST get_orderbook fails.
+        # Because refresh_book=True is required on halt, the flatten MUST fail closed without falling
+        # back to the unverified cached touch, and remain retryable once REST book refresh recovers.
+        bot = _make_bot(net_position=Decimal("5"))
+        assert bot.is_book_stale() is False
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+        bot.gateway = MagicMock()
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot.gateway.get_orderbook.side_effect = RuntimeError("rest book unavailable")
+
+        res_fail = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert res_fail == "skipped_stale_book"
+        assert bot._session_stop_flattened is False
+        bot.gateway.place_order.assert_not_called()
+
+        # Once REST book refresh succeeds, a subsequent halt flatten submits the IOC at the fresh REST touch
+        bot.gateway.get_orderbook.side_effect = None
+        bot.gateway.get_orderbook.return_value = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            bids=[NormalizedBookLevel(Decimal("0.425"), Decimal("50"))],
+            asks=[NormalizedBookLevel(Decimal("0.426"), Decimal("50"))],
+        )
+        bot.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))],
+            [],
+        ]
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-ok",
+            order_id="ord-ok",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+
+        res_ok = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "SELL 5 YES @ $0.425" in res_ok
+        assert bot._session_stop_flattened is True
+        assert bot.net_position == Decimal("0")
+        bot.gateway.place_order.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_orchestrator_flattens_sibling_slot_on_session_stop_and_config_compose_wired(self, monkeypatch):
         import main as main_mod
 
