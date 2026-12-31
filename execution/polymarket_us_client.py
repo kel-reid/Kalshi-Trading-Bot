@@ -633,22 +633,36 @@ class PolymarketUSClient:
         raw_state = str(order_obj.get("state") or order_obj.get("status") or "").strip().lower()
 
         if raw_state in ("filled", "order_state_filled"):
-            status = "filled"
-            filled_out = filled_qty if filled_qty is not None else (qty if qty is not None else Decimal("0"))
+            if filled_qty is None and qty is None:
+                status = "unknown"
+                filled_out = Decimal("0")
+                remaining_out = Decimal("0")
+            else:
+                status = "filled"
+                filled_out = filled_qty if filled_qty is not None else qty
+                remaining_out = Decimal("0")
+        elif raw_state in ("rejected", "order_state_rejected"):
+            filled_out = filled_qty if filled_qty is not None else Decimal("0")
             remaining_out = Decimal("0")
+            status = "partial" if filled_out > Decimal("0") else "rejected"
         elif raw_state in (
             "canceled",
             "cancelled",
             "expired",
-            "rejected",
             "order_state_canceled",
             "order_state_cancelled",
             "order_state_expired",
-            "order_state_rejected",
         ):
-            filled_out = filled_qty if filled_qty is not None else Decimal("0")
-            remaining_out = Decimal("0")
-            status = "partial" if filled_out > Decimal("0") else "rejected"
+            if filled_qty is None:
+                # Missing cumulative fill quantity on a canceled/expired order is inconclusive
+                # (a partially filled IOC also transitions to CANCELED/EXPIRED).
+                status = "unknown"
+                filled_out = Decimal("0")
+                remaining_out = Decimal("0")
+            else:
+                filled_out = filled_qty
+                remaining_out = Decimal("0")
+                status = "partial" if filled_out > Decimal("0") else "rejected"
         elif raw_state in (
             "new",
             "open",

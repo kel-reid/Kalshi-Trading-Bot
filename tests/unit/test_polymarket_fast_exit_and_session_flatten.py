@@ -858,8 +858,18 @@ class TestSessionStopInventoryFlattening:
             }
         }
         resp_404 = MagicMock(status_code=404)
+        resp_canceled_no_cum = MagicMock(status_code=200)
+        resp_canceled_no_cum.json.return_value = {
+            "order": {
+                "id": "ORD-CANC-NOCUM",
+                "marketSlug": "aec-nba-ny-uta-2026-12-30-v2",
+                "quantity": 5,
+                "leavesQuantity": 0,
+                "state": "ORDER_STATE_CANCELED",
+            }
+        }
 
-        client._request = MagicMock(side_effect=[resp_filled, resp_canceled, resp_open, resp_404])
+        client._request = MagicMock(side_effect=[resp_filled, resp_canceled, resp_open, resp_404, resp_canceled_no_cum])
         r1 = client.get_order("ENC81F8037S0")
         assert r1 is not None and r1.status == "filled" and r1.filled_quantity == Decimal("5") and r1.remaining_quantity == Decimal("0")
         r2 = client.get_order("ENC81QEG17S5")
@@ -868,6 +878,52 @@ class TestSessionStopInventoryFlattening:
         assert r3 is not None and r3.status == "resting" and r3.filled_quantity == Decimal("1") and r3.remaining_quantity == Decimal("4")
         assert client.get_order("MISSING") is None
         assert client.get_order("") is None
+        r5 = client.get_order("ORD-CANC-NOCUM")
+        assert r5 is not None and r5.status == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_canceled_order_omitting_cum_qty_with_stale_position_fails_closed_without_retry(self):
+        # Follow-up on PR #128 Comment 2: if GET /v1/order/{id} returns ORDER_STATE_CANCELED
+        # without cumQuantity (mapped to status="unknown"), reconciliation MUST treat it as
+        # inconclusive and fail closed when REST position is stale, submitting NO second IOC.
+        from execution.polymarket_us_client import PolymarketUSClient
+
+        client = PolymarketUSClient(auth=MagicMock())
+        resp_canceled_no_cum = MagicMock(status_code=200)
+        resp_canceled_no_cum.json.return_value = {
+            "order": {
+                "id": "ord-canc-nocum",
+                "marketSlug": "aec-nba-chi-atl-2026-12-29-v2",
+                "quantity": 5,
+                "leavesQuantity": 0,
+                "state": "ORDER_STATE_CANCELED",
+            }
+        }
+        client._request = MagicMock(return_value=resp_canceled_no_cum)
+
+        bot = _make_bot(net_position=Decimal("5"))
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+        bot.gateway = MagicMock()
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_orderbook.return_value = bot.orderbook
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot.gateway.get_order.side_effect = client.get_order
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-nocum",
+            order_id="ord-canc-nocum",
+            status="unknown",
+        )
+
+        res = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "order_status_unconfirmed" in res
+        assert bot._ambiguous_order_latch is True
+        assert bot._session_stop_flattened is False
+        assert bot.gateway.place_order.call_count == 1
 
     @pytest.mark.asyncio
     async def test_flatten_ioc_and_bounded_loop_error_and_exhaustion_branches(self):
