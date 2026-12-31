@@ -1920,11 +1920,14 @@ class PolymarketUSMarketMaker:
         self,
         reason: str = "session_stop",
         max_attempts: int = 3,
+        *,
+        mark_session_stop_flattened: bool = True,
     ) -> str:
         """
         Bounded post-sweep IOC flatten loop: reconciles venue inventory via REST before each
         attempt, refreshes the REST orderbook, escalates IOC slippage on retries (`1x -> 2x -> 3x`),
-        and only sets `_session_stop_flattened = True` once REST confirms `net_position == 0`.
+        and only sets `_session_stop_flattened = True` (when `mark_session_stop_flattened=True`)
+        once REST confirms `net_position == 0`.
         """
         attempts = max(1, int(max_attempts))
         base_slip = (
@@ -1937,7 +1940,8 @@ class PolymarketUSMarketMaker:
             if not await self._refresh_venue_position_for_flatten():
                 return "position_reconcile_failed"
             if self.net_position == Decimal("0"):
-                self._session_stop_flattened = True
+                if mark_session_stop_flattened:
+                    self._session_stop_flattened = True
                 return "already_flat" if attempt == 0 else last_note
 
             attempt_slip = min(15.0, base_slip * (attempt + 1))
@@ -1952,12 +1956,14 @@ class PolymarketUSMarketMaker:
                 if not await self._refresh_venue_position_for_flatten():
                     return "position_reconcile_failed"
                 if self.net_position == Decimal("0"):
-                    self._session_stop_flattened = True
+                    if mark_session_stop_flattened:
+                        self._session_stop_flattened = True
                     return last_note
 
         # Final post-attempt venue position check to confirm whether the last IOC flattened cleanly
         if await self._refresh_venue_position_for_flatten() and self.net_position == Decimal("0"):
-            self._session_stop_flattened = True
+            if mark_session_stop_flattened:
+                self._session_stop_flattened = True
             return last_note
         return f"incomplete_after_{attempts}_attempts (remaining_pos={self.net_position}; last={last_note})"
 

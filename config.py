@@ -511,6 +511,21 @@ POLYMARKET_INVENTORY_EXIT_MAX_LOSS_CENTS = _get_float_env("POLYMARKET_INVENTORY_
 POLYMARKET_EXIT_REPLACE_TOLERANCE_CENTS = _get_float_env("POLYMARKET_EXIT_REPLACE_TOLERANCE_CENTS", 0.3, allow_zero=True)
 POLYMARKET_IOC_FLATTEN_SLIPPAGE_CENTS = _get_float_env("POLYMARKET_IOC_FLATTEN_SLIPPAGE_CENTS", 3.0, allow_zero=True)
 
+# Polymarket US Strategy Mode & Event-Driven Kalshi-Lead IOC StatArb (PR #129)
+# "mm" = passive Avellaneda-Stoikov market making; "statarb" = event-driven price-capped Kalshi-lead IOC StatArb
+_raw_pm_strategy_mode = (os.getenv("POLYMARKET_STRATEGY_MODE", "mm") or "mm").strip().lower()
+POLYMARKET_STRATEGY_MODE = _raw_pm_strategy_mode if _raw_pm_strategy_mode in ("mm", "statarb") else "mm"
+POLYMARKET_STATARB_MIN_EDGE_CENTS = _get_float_env("POLYMARKET_STATARB_MIN_EDGE_CENTS", 1.5, allow_zero=False)
+POLYMARKET_STATARB_HOLD_SECONDS = _get_float_env("POLYMARKET_STATARB_HOLD_SECONDS", 5.0, allow_zero=False)
+POLYMARKET_STATARB_COOLDOWN_SECONDS = _get_float_env("POLYMARKET_STATARB_COOLDOWN_SECONDS", 5.0, allow_zero=True)
+POLYMARKET_STATARB_MISS_COOLDOWN_SECONDS = _get_float_env("POLYMARKET_STATARB_MISS_COOLDOWN_SECONDS", 0.5, allow_zero=True)
+POLYMARKET_STATARB_MAX_KALSHI_SPREAD_CENTS = _get_float_env("POLYMARKET_STATARB_MAX_KALSHI_SPREAD_CENTS", 3.0, allow_zero=False)
+POLYMARKET_STATARB_MAX_QUOTE_AGE_SECONDS = _get_float_env("POLYMARKET_STATARB_MAX_QUOTE_AGE_SECONDS", 2.0, allow_zero=False)
+POLYMARKET_STATARB_PRICE_LOW_CENTS = _get_float_env("POLYMARKET_STATARB_PRICE_LOW_CENTS", 20.0, allow_zero=False)
+POLYMARKET_STATARB_PRICE_HIGH_CENTS = _get_float_env("POLYMARKET_STATARB_PRICE_HIGH_CENTS", 80.0, allow_zero=False)
+POLYMARKET_STATARB_MIN_TOUCH_DEPTH = _get_float_env("POLYMARKET_STATARB_MIN_TOUCH_DEPTH", 5.0, allow_zero=False)
+POLYMARKET_STATARB_CAP_OFFSET_CENTS = _get_float_env("POLYMARKET_STATARB_CAP_OFFSET_CENTS", 0.1, allow_zero=True)
+
 # Database Configurations (PostgreSQL)
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
