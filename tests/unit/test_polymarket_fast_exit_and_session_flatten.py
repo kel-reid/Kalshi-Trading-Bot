@@ -630,6 +630,118 @@ class TestSessionStopInventoryFlattening:
         assert bot2.gateway.place_order.call_count == 1
 
     @pytest.mark.asyncio
+    async def test_reconcile_async_ioc_outcome_defensive_branches(self):
+        # 1. Non-zero reconcile delay + get_open_orders exception -> fail closed
+        bot = _make_bot(net_position=Decimal("5"), ioc_reconcile_delay_seconds=0.001)
+        bot.gateway = MagicMock()
+        bot.gateway.get_open_orders.side_effect = RuntimeError("open orders timeout")
+        code, note = await bot._reconcile_async_ioc_outcome("ord-1", Decimal("5"), 1, "base")
+        assert code == "unknown" and "open_order_check_failed" in note
+        assert bot._ambiguous_order_latch is True
+
+        # 2. get_open_orders clear, but REST position refresh fails -> fail closed
+        bot._ambiguous_order_latch = False
+        bot.gateway.get_open_orders.side_effect = None
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_positions.side_effect = RuntimeError("positions timeout")
+        code, note = await bot._reconcile_async_ioc_outcome("ord-2", Decimal("5"), 1, "base")
+        assert code == "unknown" and "pos_reconcile_failed" in note
+        assert bot._ambiguous_order_latch is True
+
+        # 3. Unexpected sign reversal (+5 -> -2) -> fail closed
+        bot._ambiguous_order_latch = False
+        bot.net_position = Decimal("5")
+        bot.gateway.get_positions.side_effect = None
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-2"))
+        ]
+        code, note = await bot._reconcile_async_ioc_outcome("ord-3", Decimal("5"), 1, "base")
+        assert code == "unknown" and "unexpected_reversal" in note
+        assert bot._ambiguous_order_latch is True
+
+        # 4. Async partial fill (+5 -> +2) -> returns partial WITHOUT latching ambiguous
+        bot._ambiguous_order_latch = False
+        bot.net_position = Decimal("5")
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("2"))
+        ]
+        code, note = await bot._reconcile_async_ioc_outcome("ord-4", Decimal("5"), 1, "base")
+        assert code == "partial" and "reconciled_partial" in note
+        assert bot._ambiguous_order_latch is False
+        assert bot.net_position == Decimal("2")
+
+    @pytest.mark.asyncio
+    async def test_flatten_ioc_and_bounded_loop_error_and_exhaustion_branches(self):
+        # 1. Ambiguous latch blocks _flatten_open_position_ioc directly
+        bot = _make_bot(net_position=Decimal("5"))
+        bot.gateway = MagicMock()
+        bot._ambiguous_order_latch = True
+        code, note = await bot._flatten_open_position_ioc("session_stop")
+        assert code == "ambiguous_hold" and note == "blocked_ambiguous_order"
+
+        # 2. Stale book with refresh_book=False skips cleanly
+        bot._ambiguous_order_latch = False
+        bot._last_bid_update_mono = 0.0
+        bot._last_ask_update_mono = 0.0
+        code, note = await bot._flatten_open_position_ioc("underwater_stop_loss", refresh_book=False)
+        assert code == "skipped_stale_book" and note == "skipped_stale_book"
+
+        # 3. Missing touch (fresh timestamps, empty bids) -> skipped_no_touch
+        import time
+        now_m = time.monotonic()
+        bot._last_bid_update_mono = now_m
+        bot._last_ask_update_mono = now_m
+        bot.orderbook = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            bids=[],
+            asks=[NormalizedBookLevel(Decimal("0.438"), Decimal("50"))],
+        )
+        code, note = await bot._flatten_open_position_ioc("underwater_stop_loss", refresh_book=False)
+        assert code == "skipped_no_touch" and note == "skipped_no_touch"
+
+        # 4. place_order exception sets _ambiguous_order_latch and returns unknown
+        bot.orderbook = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            bids=[NormalizedBookLevel(Decimal("0.437"), Decimal("50"))],
+            asks=[NormalizedBookLevel(Decimal("0.438"), Decimal("50"))],
+        )
+        bot.gateway.place_order.side_effect = RuntimeError("network boom")
+        code, note = await bot._flatten_open_position_ioc("underwater_stop_loss", refresh_book=False)
+        assert code == "unknown" and "error=network boom" in note
+        assert bot._ambiguous_order_latch is True
+
+        # 5. _flatten_until_flat_ioc returns position_reconcile_failed when REST positions fail
+        bot._ambiguous_order_latch = False
+        bot.gateway.get_positions.side_effect = RuntimeError("pos err")
+        res_pos_err = await bot._flatten_until_flat_ioc(reason="session_stop", max_attempts=2)
+        assert res_pos_err == "position_reconcile_failed"
+        assert bot._session_stop_flattened is False
+
+        # 6. _flatten_until_flat_ioc exhausts max_attempts on persistent rejections
+        bot.gateway.place_order.reset_mock()
+        bot.gateway.get_positions.side_effect = None
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot.gateway.get_orderbook.return_value = bot.orderbook
+        bot.gateway.place_order.side_effect = None
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-rej",
+            order_id="ord-rej",
+            status="rejected",
+            filled_quantity=Decimal("0"),
+            remaining_quantity=Decimal("0"),
+        )
+        res_exh = await bot._flatten_until_flat_ioc(reason="session_stop", max_attempts=2)
+        assert res_exh.startswith("incomplete_after_2_attempts")
+        assert bot._session_stop_flattened is False
+        assert bot.gateway.place_order.call_count == 2
+
+    @pytest.mark.asyncio
     async def test_flatten_position_on_halt_blocks_blind_retry_on_ambiguous_unknown_ioc(self):
         bot = _make_bot(net_position=Decimal("5"))
         bot._drain_and_sweep = AsyncMock(return_value=True)
