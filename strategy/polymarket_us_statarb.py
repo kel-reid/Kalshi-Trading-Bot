@@ -80,6 +80,7 @@ class _PendingAmbiguousEntry:
     expected_sign: int  # +1 for buy, -1 for sell
     confirmed_filled_qty: Decimal
     opened_mono: float
+    terminal_confirmed: bool = False
 
 
 class PolymarketUSStatArb(PolymarketUSMarketMaker):
@@ -272,27 +273,31 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
         expected_sign: int,
         confirmed_filled_qty: Decimal,
         opened_mono: float,
+        terminal_confirmed: bool = False,
     ) -> None:
         """Sets the ambiguous latch while preserving unresolved entry identity & fill evidence."""
         prev = self._pending_ambiguous_entry
         merged_qty = max(Decimal("0"), confirmed_filled_qty)
+        merged_terminal = bool(terminal_confirmed)
         if prev is not None and prev.order_id == order_id and prev.expected_sign == expected_sign:
             merged_qty = max(merged_qty, prev.confirmed_filled_qty)
+            merged_terminal = merged_terminal or prev.terminal_confirmed
             opened_mono = prev.opened_mono
         self._pending_ambiguous_entry = _PendingAmbiguousEntry(
             order_id=order_id,
             expected_sign=expected_sign,
             confirmed_filled_qty=merged_qty,
             opened_mono=opened_mono,
+            terminal_confirmed=merged_terminal,
         )
         self._ambiguous_order_latch = True
 
     async def _reconcile_ambiguous_orders(self, max_attempts: int = 3) -> bool:
         """
         Ambiguous-order latch recovery that preserves pending entry identity and confirmed fill
-        evidence across cycles. Never clears the latch on an empty open-orders / zero-position
-        snapshot when an entry order's terminal status is still unconfirmed or a confirmed entry
-        fill has not yet appeared in REST positions.
+        evidence across cycles. Never clears the latch until the entry order is conclusively
+        confirmed terminal (even when a partial fill is already reflected in REST) AND REST
+        positions account for the full confirmed fill quantity.
         """
         async with self._trade_lock:
             pending = self._pending_ambiguous_entry
@@ -317,35 +322,48 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                         return False
 
                 confirmed_qty = pending.confirmed_filled_qty
+                terminal_confirmed = pending.terminal_confirmed
                 order_confirmed_unfilled = False
                 if pending.order_id:
-                    term_outcome = await self._query_terminal_order_outcome(pending.order_id)
-                    if term_outcome is None:
-                        if confirmed_qty <= Decimal("0"):
+                    if not terminal_confirmed:
+                        term_outcome = await self._query_terminal_order_outcome(pending.order_id)
+                        if term_outcome is None:
                             logger.warning(
-                                "StatArb ambiguous entry %s on %s still has unconfirmed terminal status; keeping latch.",
+                                "StatArb ambiguous entry %s on %s still has unconfirmed terminal status "
+                                "(known_filled=%s); keeping latch.",
                                 pending.order_id,
                                 self.market_slug,
+                                confirmed_qty,
                             )
                             return False
-                    else:
                         term_status, term_filled = term_outcome
                         if term_filled > confirmed_qty:
                             confirmed_qty = term_filled
-                            self._pending_ambiguous_entry = _PendingAmbiguousEntry(
-                                order_id=pending.order_id,
-                                expected_sign=pending.expected_sign,
-                                confirmed_filled_qty=confirmed_qty,
-                                opened_mono=pending.opened_mono,
-                            )
-                            pending = self._pending_ambiguous_entry
+                        terminal_confirmed = True
+                        self._pending_ambiguous_entry = _PendingAmbiguousEntry(
+                            order_id=pending.order_id,
+                            expected_sign=pending.expected_sign,
+                            confirmed_filled_qty=confirmed_qty,
+                            opened_mono=pending.opened_mono,
+                            terminal_confirmed=True,
+                        )
+                        pending = self._pending_ambiguous_entry
                         if term_status == "rejected" and term_filled == Decimal("0") and confirmed_qty == Decimal("0"):
                             order_confirmed_unfilled = True
                         elif confirmed_qty <= Decimal("0"):
                             return False
+                    elif confirmed_qty <= Decimal("0"):
+                        order_confirmed_unfilled = True
                 elif confirmed_qty <= Decimal("0"):
                     # No order_id and no confirmed fill (e.g. transport exception before ack)
                     order_confirmed_unfilled = True
+                elif not terminal_confirmed:
+                    logger.error(
+                        "StatArb ambiguous entry on %s has nonterminal fill=%s without order_id; keeping latch.",
+                        self.market_slug,
+                        confirmed_qty,
+                    )
+                    return False
 
                 for attempt in range(max(1, int(max_attempts))):
                     version_before = self._private_state_version
@@ -434,6 +452,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
         polls = max(1, int(max_polls))
         last_reason = "order_status_unconfirmed"
         confirmed_filled_qty = max(Decimal("0"), known_filled_qty)
+        terminal_confirmed = False
         entry_mono = time.monotonic() if opened_mono is None else float(opened_mono)
 
         for _ in range(polls):
@@ -448,6 +467,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                     expected_sign=expected_sign,
                     confirmed_filled_qty=confirmed_filled_qty,
                     opened_mono=entry_mono,
+                    terminal_confirmed=terminal_confirmed,
                 )
                 return "unknown", f"{note} [open_order_check_failed]"
             if not isinstance(open_orders, (list, tuple)):
@@ -456,6 +476,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                     expected_sign=expected_sign,
                     confirmed_filled_qty=confirmed_filled_qty,
                     opened_mono=entry_mono,
+                    terminal_confirmed=terminal_confirmed,
                 )
                 return "unknown", f"{note} [open_order_check_invalid]"
 
@@ -464,8 +485,10 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                 continue
 
             term_outcome = await self._query_terminal_order_outcome(order_id)
-            if term_outcome is not None and term_outcome[1] > confirmed_filled_qty:
-                confirmed_filled_qty = term_outcome[1]
+            if term_outcome is not None:
+                terminal_confirmed = True
+                if term_outcome[1] > confirmed_filled_qty:
+                    confirmed_filled_qty = term_outcome[1]
 
             if not await self._refresh_venue_position_for_flatten():
                 self._latch_ambiguous_entry(
@@ -473,6 +496,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                     expected_sign=expected_sign,
                     confirmed_filled_qty=confirmed_filled_qty,
                     opened_mono=entry_mono,
+                    terminal_confirmed=terminal_confirmed,
                 )
                 return "unknown", f"{note} [pos_reconcile_failed]"
 
@@ -494,6 +518,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                         expected_sign=expected_sign,
                         confirmed_filled_qty=confirmed_filled_qty,
                         opened_mono=entry_mono,
+                        terminal_confirmed=True,
                     )
                     return "unknown", f"{note} [unexpected_entry_direction]"
                 if abs(self.net_position) < confirmed_filled_qty:
@@ -521,6 +546,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
             expected_sign=expected_sign,
             confirmed_filled_qty=confirmed_filled_qty,
             opened_mono=entry_mono,
+            terminal_confirmed=terminal_confirmed,
         )
         return "unknown", f"{note} [{last_reason}]"
 
@@ -640,6 +666,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                             expected_sign=expected_sign,
                             confirmed_filled_qty=filled_qty if filled_qty > Decimal("0") else signal.quantity,
                             opened_mono=entry_mono,
+                            terminal_confirmed=True,
                         )
                         return "unknown"
                     self._pending_ambiguous_entry = None
@@ -653,6 +680,7 @@ class PolymarketUSStatArb(PolymarketUSMarketMaker):
                     expected_sign=expected_sign,
                     confirmed_filled_qty=filled_qty if filled_qty > Decimal("0") else signal.quantity,
                     opened_mono=entry_mono,
+                    terminal_confirmed=True,
                 )
                 return "unknown"
 

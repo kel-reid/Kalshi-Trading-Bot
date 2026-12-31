@@ -902,6 +902,80 @@ class TestStatArbExecutionAndExitLifecycle:
         assert await bot_ex.execute_quote_cycle() == "expiring"
         assert bot_ex.net_position == Decimal("0")
 
+    @pytest.mark.asyncio
+    async def test_partial_fill_recovery_keeps_latch_until_order_confirmed_terminal_even_when_rest_reflects_partial(
+        self,
+    ):
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        sig = bot.evaluate_entry_signal(
+            _make_kalshi_quote(bid_c=52.0, ask_c=53.0, updated_mono=bot._last_bid_update_mono),
+            now_mono=bot._last_bid_update_mono,
+        )
+        assert sig is not None
+
+        # Nonterminal partial ack: 2 filled, 3 still remaining; get_order stays nonterminal (remaining=3)
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-part-unc",
+            order_id="ord-part-unc",
+            status="partial",
+            filled_quantity=Decimal("2"),
+            remaining_quantity=Decimal("3"),
+        )
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-part-unc",
+            order_id="ord-part-unc",
+            status="partial",
+            filled_quantity=Decimal("2"),
+            remaining_quantity=Decimal("3"),
+        )
+        # REST position already reflects the initial 2 contracts, while remaining 3 are unconfirmed!
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("2"))
+        ]
+
+        assert await bot._execute_entry_signal(sig) == "unknown"
+        assert bot._ambiguous_order_latch is True
+        assert bot._pending_ambiguous_entry is not None
+        assert bot._pending_ambiguous_entry.confirmed_filled_qty == Decimal("2")
+        assert bot._pending_ambiguous_entry.terminal_confirmed is False
+
+        # Recovery MUST keep the latch set even though REST already reports +2!
+        assert await bot._reconcile_ambiguous_orders() is False
+        assert bot._ambiguous_order_latch is True
+        assert await bot.execute_quote_cycle() == "ambiguous_hold"
+        assert bot._ambiguous_order_latch is True
+
+        # Now order is confirmed terminal with all 5 filled, while REST still only reflects 2 -> MUST stay latched!
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-part-unc",
+            order_id="ord-part-unc",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        assert await bot._reconcile_ambiguous_orders() is False
+        assert bot._ambiguous_order_latch is True
+        assert bot._pending_ambiguous_entry is not None
+        assert bot._pending_ambiguous_entry.terminal_confirmed is True
+        assert bot._pending_ambiguous_entry.confirmed_filled_qty == Decimal("5")
+
+        # Once REST catches up to +5, recovery clears the latch cleanly and transitions to holding
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        assert await bot.execute_quote_cycle() == "holding"
+        assert bot._ambiguous_order_latch is False
+        assert bot._pending_ambiguous_entry is None
+        assert bot.net_position == Decimal("5")
+        assert bot._position_opened_mono is not None
+
 
 class TestStatArbConfigComposeAndOrchestratorWiring:
     @pytest.mark.asyncio
