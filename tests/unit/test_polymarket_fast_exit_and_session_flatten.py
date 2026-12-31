@@ -28,6 +28,7 @@ from execution.exchange_gateway import (
     NormalizedBookLevel,
     NormalizedOrderResult,
     NormalizedOrderbook,
+    NormalizedPosition,
 )
 from strategy.polymarket_us_market_maker import (
     PolymarketUSBotConfig,
@@ -106,7 +107,7 @@ class TestFastPassiveInventoryExit:
         bot_slow = _make_bot(net_position=Decimal("5"), fast_inventory_exit_enabled=False)
 
         f_bid, f_ask, f_bqty, f_aqty, f_mode = bot_fast.compute_target_quotes()
-        s_bid, s_ask, _, _, _ = bot_slow.compute_target_quotes()
+        _s_bid, s_ask, _, _, _ = bot_slow.compute_target_quotes()
 
         assert f_mode == "normal"
         assert f_bid is None and f_bqty == Decimal("0")  # at max_position=5 long
@@ -212,6 +213,42 @@ class TestFastPassiveInventoryExit:
         gw.place_order.assert_called_once()
         assert bot.active_ask_price == Decimal("0.440")
 
+    @pytest.mark.asyncio
+    async def test_sync_side_zero_exit_tolerance_preserves_unchanged_quote_and_replaces_any_move(self):
+        gw = MagicMock()
+        gw.cancel_order.return_value = True
+        gw.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id="aec-nba-chi-atl-2026-12-29-v2",
+            client_order_id="cid-new",
+            order_id="ord-new",
+            status="resting",
+            filled_quantity=Decimal("0"),
+            remaining_quantity=Decimal("5"),
+        )
+        bot = _make_bot(
+            net_position=Decimal("5"),
+            replace_tolerance_dollars=Decimal("0.01"),
+            exit_replace_tolerance_dollars=Decimal("0"),
+        )
+        bot.gateway = gw
+        bot.private_ws = MagicMock(is_connected=True, connect_epoch=1)
+        bot._last_synced_private_epoch = 1
+        bot.active_ask_id = "ord-1"
+        bot.active_ask_price = Decimal("0.440")
+        bot.active_ask_qty = Decimal("5")
+
+        # Identical target price with zero tolerance must preserve resting order (no cancel/replace churn)
+        await bot._sync_side("sell", Decimal("0.440"), Decimal("5"))
+        gw.cancel_order.assert_not_called()
+        gw.place_order.assert_not_called()
+
+        # Any non-zero tick move (even 0.1c) with zero exit tolerance replaces immediately
+        await bot._sync_side("sell", Decimal("0.439"), Decimal("5"))
+        gw.cancel_order.assert_called_once_with("ord-1", bot.market_slug)
+        gw.place_order.assert_called_once()
+        assert bot.active_ask_price == Decimal("0.439")
+
 
 class TestSessionStopInventoryFlattening:
     @pytest.mark.asyncio
@@ -222,6 +259,18 @@ class TestSessionStopInventoryFlattening:
         bot.pnl_tracker.get_or_create_market("other-mkt").realized_pnl_cents = -310.0
 
         bot.gateway = MagicMock()
+        # First REST refresh confirms 5 YES open; post-IOC REST refresh confirms venue flat (0)
+        bot.gateway.get_positions.side_effect = [
+            [
+                NormalizedPosition(
+                    venue="polymarket_us",
+                    market_id=bot.market_slug,
+                    net_quantity=Decimal("5"),
+                )
+            ],
+            [],
+        ]
+        bot.gateway.get_orderbook.return_value = bot.orderbook
         bot.gateway.place_order.return_value = NormalizedOrderResult(
             venue="polymarket_us",
             market_id=bot.market_slug,
@@ -241,6 +290,7 @@ class TestSessionStopInventoryFlattening:
         assert mode == "session_stop"
         assert bot._session_stop_triggered is True
         assert bot._session_stop_flattened is True
+        assert bot.net_position == Decimal("0")
         bot._drain_and_sweep.assert_awaited_once_with(reason="session_stop")
         bot.gateway.place_order.assert_called_once()
         req = bot.gateway.place_order.call_args[0][0]
@@ -252,7 +302,7 @@ class TestSessionStopInventoryFlattening:
         assert req.reduce_only is True
         assert "flatten:" in mock_alert.call_args[0][0]
 
-        # Calling flatten_position_on_halt afterwards must NOT double-submit IOC even before WS echo zeroes net_position
+        # Calling flatten_position_on_halt afterwards must NOT double-submit IOC
         res2 = await bot.flatten_position_on_halt(reason="session_stop")
         assert res2 == "already_flattened"
         assert bot.gateway.place_order.call_count == 1
@@ -272,7 +322,7 @@ class TestSessionStopInventoryFlattening:
                 await bot_unc.execute_quote_cycle()
         bot_unc.gateway.place_order.assert_not_called()
 
-        # 2. Stale orderbook -> sweeps cleanly, skips IOC without crossing stale touch
+        # 2. Stale orderbook + REST book refresh failure -> sweeps cleanly, skips IOC, stays retryable
         bot_stale = _make_bot(net_position=Decimal("5"), max_session_loss_cents=300.0)
         import time
         stale_t = time.monotonic() - 100.0
@@ -280,6 +330,14 @@ class TestSessionStopInventoryFlattening:
         bot_stale._last_ask_update_mono = stale_t
         bot_stale.pnl_tracker.get_or_create_market("other-mkt").realized_pnl_cents = -350.0
         bot_stale.gateway = MagicMock()
+        bot_stale.gateway.get_positions.return_value = [
+            NormalizedPosition(
+                venue="polymarket_us",
+                market_id=bot_stale.market_slug,
+                net_quantity=Decimal("5"),
+            )
+        ]
+        bot_stale.gateway.get_orderbook.side_effect = RuntimeError("rest timeout")
         bot_stale.private_ws = None
         bot_stale._drain_and_sweep = AsyncMock(return_value=True)
         bot_stale._last_reconcile_mono = 1e12
@@ -287,7 +345,135 @@ class TestSessionStopInventoryFlattening:
         with patch("strategy.polymarket_us_market_maker.send_alert", new_callable=AsyncMock):
             mode = await bot_stale.execute_quote_cycle()
         assert mode == "session_stop"
+        assert bot_stale._session_stop_flattened is False
         bot_stale.gateway.place_order.assert_not_called()
+
+        # Once REST book recovers, flatten_position_on_halt CAN still flatten (was NOT latched flattened)
+        fresh_book = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=bot_stale.market_slug,
+            bids=[NormalizedBookLevel(Decimal("0.435"), Decimal("50"))],
+            asks=[NormalizedBookLevel(Decimal("0.436"), Decimal("50"))],
+        )
+        bot_stale.gateway.get_orderbook.side_effect = None
+        bot_stale.gateway.get_orderbook.return_value = fresh_book
+        bot_stale.gateway.get_positions.side_effect = [
+            [
+                NormalizedPosition(
+                    venue="polymarket_us",
+                    market_id=bot_stale.market_slug,
+                    net_quantity=Decimal("5"),
+                )
+            ],
+            [],
+        ]
+        bot_stale.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot_stale.market_slug,
+            client_order_id="cid-recover",
+            order_id="ord-recover",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        recover_res = await bot_stale.flatten_position_on_halt(reason="session_stop")
+        assert "SELL 5 YES @ $0.435" in recover_res
+        assert bot_stale._session_stop_flattened is True
+        assert bot_stale.net_position == Decimal("0")
+
+    @pytest.mark.asyncio
+    async def test_flatten_position_on_halt_refreshes_rest_position_and_book_and_retries_partial_fill(self):
+        # Local bot thinks it is FLAT (0) and its WS book is stale (WS stopped during halt),
+        # but REST reveals a 5-contract fill caught during the cancel sweep!
+        # First IOC partially fills 2 @ $0.436 (3 remaining); second IOC fills remaining 3 @ $0.434.
+        bot = _make_bot(net_position=Decimal("0"))
+        import time
+        stale_t = time.monotonic() - 120.0
+        bot._last_bid_update_mono = stale_t
+        bot._last_ask_update_mono = stale_t
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+
+        bot.gateway = MagicMock()
+        bot.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))],
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("3"))],
+            [],
+        ]
+        bot.gateway.get_orderbook.side_effect = [
+            NormalizedOrderbook(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                bids=[NormalizedBookLevel(Decimal("0.436"), Decimal("2"))],
+                asks=[NormalizedBookLevel(Decimal("0.437"), Decimal("50"))],
+            ),
+            NormalizedOrderbook(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                bids=[NormalizedBookLevel(Decimal("0.434"), Decimal("50"))],
+                asks=[NormalizedBookLevel(Decimal("0.436"), Decimal("50"))],
+            ),
+        ]
+        bot.gateway.place_order.side_effect = [
+            NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                client_order_id="cid-p1",
+                order_id="ord-p1",
+                status="cancelled",
+                filled_quantity=Decimal("2"),
+                remaining_quantity=Decimal("3"),
+            ),
+            NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                client_order_id="cid-p2",
+                order_id="ord-p2",
+                status="filled",
+                filled_quantity=Decimal("3"),
+                remaining_quantity=Decimal("0"),
+            ),
+        ]
+
+        res = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "SELL 3 YES @ $0.434" in res
+        assert bot._session_stop_flattened is True
+        assert bot.net_position == Decimal("0")
+        assert bot.gateway.place_order.call_count == 2
+        req1 = bot.gateway.place_order.call_args_list[0][0][0]
+        req2 = bot.gateway.place_order.call_args_list[1][0][0]
+        assert req1.quantity == Decimal("5") and req1.price_dollars == Decimal("0.436")
+        assert req2.quantity == Decimal("3") and req2.price_dollars == Decimal("0.434")
+
+    @pytest.mark.asyncio
+    async def test_flatten_position_on_halt_blocks_blind_retry_on_ambiguous_unknown_ioc(self):
+        bot = _make_bot(net_position=Decimal("5"))
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+        bot.gateway = MagicMock()
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot.gateway.get_orderbook.return_value = bot.orderbook
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-unk",
+            order_id="ord-unk",
+            status="unknown",
+            filled_quantity=Decimal("0"),
+            remaining_quantity=Decimal("5"),
+        )
+
+        res1 = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "status=unknown" in res1
+        assert bot._ambiguous_order_latch is True
+        assert bot._session_stop_flattened is False
+        assert bot.gateway.place_order.call_count == 1  # MUST NOT blindly retry ambiguous order
+
+        res2 = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert res2 == "blocked_ambiguous_order"
+        assert bot.gateway.place_order.call_count == 1
 
     @pytest.mark.asyncio
     async def test_orchestrator_flattens_sibling_slot_on_session_stop_and_config_compose_wired(self, monkeypatch):
@@ -325,7 +511,7 @@ class TestSessionStopInventoryFlattening:
                 self.cfg = cfg
                 self._stopped = asyncio.Event()
                 self._session_stop_triggered = (cfg.market_slug == "slug-tripped")
-                self.net_position = Decimal("0") if cfg.market_slug == "slug-tripped" else Decimal("5")
+                self.net_position = Decimal("5") if cfg.market_slug == "slug-sibling" else Decimal("0")
 
             def request_stop(self):
                 self._stopped.set()
@@ -344,17 +530,27 @@ class TestSessionStopInventoryFlattening:
 
             async def flatten_position_on_halt(self, reason="session_stop"):
                 flattened_slugs.append((self.market_slug, reason))
+                if self.market_slug == "slug-tripped":
+                    return "already_flattened"
                 self.net_position = Decimal("0")
                 return "submitted reduce-only IOC SELL 5 YES @ $0.437 (status=filled)"
 
         c1 = PolymarketUSMarketCandidate(slug="slug-tripped", title="T", league="nba")
         c2 = PolymarketUSMarketCandidate(slug="slug-sibling", title="S", league="nba")
+        c3 = PolymarketUSMarketCandidate(slug="slug-locally-flat", title="F", league="nba")
+
+        monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 3)
 
         with patch("utils.metrics.start_metrics_server"), \
              patch("main.signal.signal"), \
-             patch("utils.alerting.send_alert", new_callable=AsyncMock), \
-             patch("utils.polymarket_us_discovery.discover_polymarket_us_markets", return_value=[c1, c2]), \
+             patch("utils.alerting.send_alert", new_callable=AsyncMock) as mock_alert, \
+             patch("utils.polymarket_us_discovery.discover_polymarket_us_markets", return_value=[c1, c2, c3]), \
              patch("strategy.polymarket_us_market_maker.PolymarketUSMarketMaker", _FakeSlot):
             await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
 
-        assert flattened_slugs == [("slug-sibling", "session_stop")]
+        # Every live slot (including locally-flat ones!) must have flatten_position_on_halt invoked
+        assert {slug for slug, _ in flattened_slugs} == {"slug-tripped", "slug-sibling", "slug-locally-flat"}
+        assert all(reason == "session_stop" for _, reason in flattened_slugs)
+        alert_msg = mock_alert.call_args[0][0]
+        assert "slug-sibling" in alert_msg
+        assert "slug-tripped" not in alert_msg  # already_flattened omitted from summary

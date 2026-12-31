@@ -580,12 +580,10 @@ async def run_polymarket_us_orchestrator() -> None:
                         flatten_notes: list[str] = []
                         if not POLYMARKET_DRY_RUN:
                             for b in list(active_slots.values()):
-                                if (
-                                    hasattr(b, "flatten_position_on_halt")
-                                    and getattr(b, "net_position", Decimal("0")) != Decimal("0")
-                                ):
+                                if hasattr(b, "flatten_position_on_halt"):
                                     res_note = await b.flatten_position_on_halt(reason="session_stop")
-                                    flatten_notes.append(f"{b.market_slug}: {res_note}")
+                                    if res_note not in ("already_flat", "already_flattened", "dry_run"):
+                                        flatten_notes.append(f"{b.market_slug}: {res_note}")
                         flatten_suffix = f" | Flattened: {'; '.join(flatten_notes)}" if flatten_notes else ""
                         print(f"Polymarket US session stop-loss triggered; halting container without respawning.{flatten_suffix}")
                         await send_alert(
