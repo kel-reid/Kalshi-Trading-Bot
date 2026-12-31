@@ -141,6 +141,7 @@ class TestKalshiAnchorQuoteListeners:
         await feed.attach_match(match)
 
         received = []
+        surviving = []
 
         def _bad_listener(_q):
             raise RuntimeError("boom")
@@ -148,8 +149,12 @@ class TestKalshiAnchorQuoteListeners:
         def _good_listener(q):
             received.append(q)
 
+        def _surviving_listener(q):
+            surviving.append(q)
+
         feed.add_quote_listener(match.pm_slug, _bad_listener)
         feed.add_quote_listener(match.pm_slug, _good_listener)
+        feed.add_quote_listener(match.pm_slug, _surviving_listener)
 
         await feed._handle_ws_message(
             {
@@ -164,6 +169,7 @@ class TestKalshiAnchorQuoteListeners:
             }
         )
         assert len(received) == 1
+        assert len(surviving) == 1
         assert received[0].best_bid_cents == 52.0
         assert received[0].best_ask_cents == 53.0
 
@@ -177,11 +183,13 @@ class TestKalshiAnchorQuoteListeners:
                 "msg": {
                     "market_ticker": match.kalshi_ticker,
                     "side": "yes",
-                    "price": 53,
+                    "price": 52,
                     "delta": 200,
                 },
             }
         )
+        assert len(surviving) == 2  # second quote stayed valid (52/53) and was delivered
+        assert surviving[1].best_bid_size == 300.0
         assert len(received) == 1  # unregistered listener no longer called
 
 
@@ -529,6 +537,371 @@ class TestStatArbExecutionAndExitLifecycle:
         feed.add_quote_listener.assert_called_once_with(bot_life.market_slug, bot_life._on_kalshi_quote_update)
         feed.remove_quote_listener.assert_called_once_with(bot_life.market_slug, bot_life._on_kalshi_quote_update)
 
+    @pytest.mark.asyncio
+    async def test_private_ws_readiness_epoch_reconcile_and_reducing_exits_during_gap(self):
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"), hold_seconds=5.0)
+        fake_priv = MagicMock()
+        fake_priv.is_connected = False
+        fake_priv.connect_epoch = 0
+        bot.private_ws = fake_priv
+        bot._last_synced_private_epoch = 1
+
+        now_m = bot._last_bid_update_mono
+        q = _make_kalshi_quote(bid_c=52.0, ask_c=53.0, updated_mono=now_m)
+        # Disconnected private WS blocks new entries in both evaluation and execution
+        assert bot.evaluate_entry_signal(q, now_mono=now_m) is None
+
+        bot_sig = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        sig = bot_sig.evaluate_entry_signal(q, now_mono=bot_sig._last_bid_update_mono)
+        assert sig is not None
+        assert await bot._execute_entry_signal(sig) == "skipped"
+
+        # Monitor alerts on disconnect and returns private_ws_gap when flat
+        with patch("strategy.polymarket_us_statarb.send_alert", new_callable=AsyncMock) as mock_alert:
+            assert await bot.execute_quote_cycle() == "private_ws_gap"
+            mock_alert.assert_awaited_once()
+        assert bot._last_synced_private_epoch == 0
+
+        # Open position MUST still exit via REST IOC even while private WS is disconnected!
+        bot.net_position = Decimal("5")
+        bot._position_opened_mono = time.monotonic() - 6.0
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.gateway.get_orderbook.return_value = bot.orderbook
+        bot.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))],
+            [],
+        ]
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-gap-exit",
+            order_id="ord-gap-exit",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        assert await bot.execute_quote_cycle() == "statarb_hold_exit"
+        assert bot.net_position == Decimal("0")
+
+        # Reconnect epoch 2: blocked until execute_quote_cycle reconciles epoch 2
+        fake_priv.is_connected = True
+        fake_priv.connect_epoch = 2
+        assert bot.evaluate_entry_signal(q, now_mono=now_m) is None
+
+        bot._cooldown_until_mono = 0.0
+        bot.gateway.get_positions.side_effect = None
+        bot.gateway.get_positions.return_value = []
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_balance.return_value = MagicMock(
+            available_dollars=Decimal("41.0"),
+            total_equity_dollars=Decimal("41.0"),
+        )
+        assert await bot.execute_quote_cycle() == "watching"
+        assert bot._last_synced_private_epoch == 2
+        assert bot.evaluate_entry_signal(q, now_mono=now_m) is not None
+
+    @pytest.mark.asyncio
+    async def test_nonterminal_resting_and_partial_entry_acks_reconcile_instead_of_rejecting(self):
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        sig = bot.evaluate_entry_signal(
+            _make_kalshi_quote(bid_c=52.0, ask_c=53.0, updated_mono=bot._last_bid_update_mono),
+            now_mono=bot._last_bid_update_mono,
+        )
+        assert sig is not None
+
+        # 1. status="resting" with 0 fills and 5 remaining MUST NOT be classified as rejected
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-rest",
+            order_id="ord-rest",
+            status="resting",
+            filled_quantity=Decimal("0"),
+            remaining_quantity=Decimal("5"),
+        )
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_order.return_value = None  # still unconfirmed
+        bot.gateway.get_positions.return_value = []
+
+        res_rest = await bot._execute_entry_signal(sig)
+        assert res_rest == "unknown"
+        assert bot._entries_missed == 0
+        assert bot._ambiguous_order_latch is True
+        assert bot._pending_ambiguous_entry is not None
+        assert bot._pending_ambiguous_entry.order_id == "ord-rest"
+
+        # 2. status="partial" with positive remaining_quantity MUST reconcile by order_id
+        bot2 = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        bot2.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot2.market_slug,
+            client_order_id="cid-part",
+            order_id="ord-part",
+            status="partial",
+            filled_quantity=Decimal("2"),
+            remaining_quantity=Decimal("3"),
+        )
+        bot2.gateway.get_open_orders.return_value = []
+        bot2.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot2.market_slug,
+            client_order_id="cid-part",
+            order_id="ord-part",
+            status="partial",
+            filled_quantity=Decimal("2"),
+            remaining_quantity=Decimal("0"),
+        )
+        bot2.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot2.market_slug, net_quantity=Decimal("2"))
+        ]
+        res_part = await bot2._execute_entry_signal(sig)
+        assert res_part == "partial"
+        assert bot2.net_position == Decimal("2")
+        assert bot2._ambiguous_order_latch is False
+        bot2.gateway.get_order.assert_called_with("ord-part")
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_recovery_preserves_confirmed_entry_fill_until_rest_catches_up(self):
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        sig = bot.evaluate_entry_signal(
+            _make_kalshi_quote(bid_c=52.0, ask_c=53.0, updated_mono=bot._last_bid_update_mono),
+            now_mono=bot._last_bid_update_mono,
+        )
+        assert sig is not None
+
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-lag",
+            order_id="ord-lag",
+            status="unknown",
+        )
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-lag",
+            order_id="ord-lag",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        bot.gateway.get_positions.return_value = []  # REST position still lags at 0
+
+        assert await bot._execute_entry_signal(sig) == "unknown"
+        assert bot._ambiguous_order_latch is True
+        assert bot._pending_ambiguous_entry is not None
+        assert bot._pending_ambiguous_entry.confirmed_filled_qty == Decimal("5")
+
+        # Recovery cycle while REST still returns 0 MUST NOT clear the latch!
+        assert await bot._reconcile_ambiguous_orders() is False
+        assert bot._ambiguous_order_latch is True
+        assert bot._pending_ambiguous_entry is not None
+        assert await bot.execute_quote_cycle() == "ambiguous_hold"
+        assert bot._ambiguous_order_latch is True
+
+        # Once REST catches up and reports +5, recovery clears latch and transitions to holding!
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))
+        ]
+        mode = await bot.execute_quote_cycle()
+        assert mode == "holding"
+        assert bot._ambiguous_order_latch is False
+        assert bot._pending_ambiguous_entry is None
+        assert bot.net_position == Decimal("5")
+        assert bot._position_opened_mono is not None
+
+    @pytest.mark.asyncio
+    async def test_periodic_portfolio_reconciliation_elapsed_and_failure_keeps_exits_active(self):
+        # 1. Elapsed reconcile_interval_seconds invokes _reconcile_portfolio_state() without AttributeError
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        bot._last_reconcile_mono = time.monotonic() - (bot.cfg.reconcile_interval_seconds + 5.0)
+        bot.gateway.get_positions.return_value = []
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_balance.return_value = MagicMock(
+            available_dollars=Decimal("41.0"),
+            total_equity_dollars=Decimal("41.0"),
+        )
+        assert await bot.execute_quote_cycle() == "watching"
+        assert bot._reconcile_healthy is True
+
+        # 2. Failed periodic reconciliation blocks NEW entries while still executing timed exits!
+        bot._last_reconcile_mono = time.monotonic() - (bot.cfg.reconcile_interval_seconds + 5.0)
+        bot.gateway.get_balance.side_effect = RuntimeError("rest balance timeout")
+        assert await bot.execute_quote_cycle() == "reconcile_failed"
+        assert bot._reconcile_healthy is False
+
+        q = _make_kalshi_quote(bid_c=52.0, ask_c=53.0, updated_mono=bot._last_bid_update_mono)
+        assert bot.evaluate_entry_signal(q, now_mono=bot._last_bid_update_mono) is None
+
+        # Open position whose 5s hold has expired MUST still flatten even while reconcile is failing
+        bot.net_position = Decimal("5")
+        bot._position_opened_mono = time.monotonic() - 6.0
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.gateway.get_orderbook.return_value = bot.orderbook
+        bot.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))],
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("5"))],
+            [],
+        ]
+        bot.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-rec-exit",
+            order_id="ord-rec-exit",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        assert await bot.execute_quote_cycle() == "statarb_hold_exit"
+        assert bot.net_position == Decimal("0")
+
+    @pytest.mark.asyncio
+    async def test_monitor_rechecks_exit_reason_inside_trade_lock_preventing_premature_orphan_exit(self):
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"), hold_seconds=5.0)
+        sig = bot.evaluate_entry_signal(
+            _make_kalshi_quote(bid_c=52.0, ask_c=53.0, updated_mono=bot._last_bid_update_mono),
+            now_mono=bot._last_bid_update_mono,
+        )
+        assert sig is not None
+
+        fill_visible = asyncio.Event()
+        release_entry = asyncio.Event()
+
+        async def _slow_submit(_req):
+            # Simulate private WS updating net_position BEFORE entry sets _position_opened_mono
+            bot.net_position = Decimal("5")
+            fill_visible.set()
+            await release_entry.wait()
+            return NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                client_order_id="cid-race",
+                order_id="ord-race",
+                status="filled",
+                filled_quantity=Decimal("5"),
+                remaining_quantity=Decimal("0"),
+            )
+
+        bot._submit_order_tracked = _slow_submit
+        bot._flatten_until_flat_ioc = AsyncMock(return_value="flattened")
+
+        entry_task = asyncio.create_task(bot._execute_entry_signal(sig))
+        await fill_visible.wait()
+        # Start monitor while entry holds _trade_lock and _position_opened_mono is still None
+        monitor_task = asyncio.create_task(bot.execute_quote_cycle())
+        await asyncio.sleep(0.02)
+        release_entry.set()
+
+        entry_res, monitor_res = await asyncio.gather(entry_task, monitor_task)
+        assert entry_res == "filled"
+        assert monitor_res == "holding"
+        bot._flatten_until_flat_ioc.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_recovery_unfilled_mismatch_and_stop_loss_expiry_exits(self):
+        # 1. Pending entry with unconfirmed status keeps latch until GET /v1/order confirms rejected
+        bot = _make_statarb_bot(best_bid=Decimal("0.500"), best_ask=Decimal("0.501"))
+        bot._latch_ambiguous_entry(
+            order_id="ord-unc",
+            expected_sign=1,
+            confirmed_filled_qty=Decimal("0"),
+            opened_mono=time.monotonic(),
+        )
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_order.return_value = None
+        assert await bot._reconcile_ambiguous_orders() is False
+        assert bot._ambiguous_order_latch is True
+
+        # Confirm rejected -> clears latch and pending entry cleanly
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-unc",
+            order_id="ord-unc",
+            status="rejected",
+            filled_quantity=Decimal("0"),
+            remaining_quantity=Decimal("0"),
+        )
+        bot.gateway.get_positions.return_value = []
+        assert await bot._reconcile_ambiguous_orders() is True
+        assert bot._ambiguous_order_latch is False
+        assert bot._pending_ambiguous_entry is None
+
+        # 2. Confirmed fill with opposite-sign REST position keeps latch armed
+        bot._latch_ambiguous_entry(
+            order_id="ord-flip",
+            expected_sign=1,
+            confirmed_filled_qty=Decimal("5"),
+            opened_mono=time.monotonic(),
+        )
+        bot.gateway.get_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot.market_slug,
+            client_order_id="cid-flip",
+            order_id="ord-flip",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        bot.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))
+        ]
+        assert await bot._reconcile_ambiguous_orders() is False
+        assert bot._ambiguous_order_latch is True
+
+        # 3. Stop-loss exit fires before 5s hold expires when underwater beyond threshold
+        bot_sl = _make_statarb_bot(
+            best_bid=Decimal("0.400"),
+            best_ask=Decimal("0.401"),
+            net_position=Decimal("5"),
+            hold_seconds=30.0,
+        )
+        bot_sl._position_opened_mono = time.monotonic()
+        bot_sl.pnl_tracker.record_fill(bot_sl.market_slug, "buy", "yes", 5, 50.0, fee_cents=0.0)
+        bot_sl._drain_and_sweep = AsyncMock(return_value=True)
+        bot_sl.gateway.get_orderbook.return_value = bot_sl.orderbook
+        bot_sl.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot_sl.market_slug, net_quantity=Decimal("5"))],
+            [],
+        ]
+        bot_sl.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot_sl.market_slug,
+            client_order_id="cid-sl",
+            order_id="ord-sl",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        assert await bot_sl.execute_quote_cycle() == "statarb_stop_loss"
+        assert bot_sl.net_position == Decimal("0")
+
+        # 4. Expiring slot with open inventory flattens immediately and returns "expiring"
+        bot_ex = _make_statarb_bot(
+            net_position=Decimal("5"),
+            hold_seconds=30.0,
+            end_time=datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5),
+        )
+        bot_ex._position_opened_mono = time.monotonic()
+        bot_ex._drain_and_sweep = AsyncMock(return_value=True)
+        bot_ex.gateway.get_orderbook.return_value = bot_ex.orderbook
+        bot_ex.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot_ex.market_slug, net_quantity=Decimal("5"))],
+            [],
+        ]
+        bot_ex.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot_ex.market_slug,
+            client_order_id="cid-ex",
+            order_id="ord-ex",
+            status="filled",
+            filled_quantity=Decimal("5"),
+            remaining_quantity=Decimal("0"),
+        )
+        assert await bot_ex.execute_quote_cycle() == "expiring"
+        assert bot_ex.net_position == Decimal("0")
+
 
 class TestStatArbConfigComposeAndOrchestratorWiring:
     @pytest.mark.asyncio
@@ -628,3 +1001,123 @@ class TestStatArbConfigComposeAndOrchestratorWiring:
             await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
 
         assert launched == [(c_matched.slug, True)]
+
+    @pytest.mark.asyncio
+    async def test_statarb_orchestrator_applies_kalshi_eligibility_before_consuming_initial_and_replacement_capacity(
+        self, monkeypatch
+    ):
+        import main as main_mod
+
+        priv = Ed25519PrivateKey.generate()
+        secret_b64 = base64.b64encode(
+            priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+        ).decode("ascii")
+
+        monkeypatch.setattr(config, "POLYMARKET_BOT_ENABLED", True)
+        monkeypatch.setattr(config, "POLYMARKET_DRY_RUN", True)
+        monkeypatch.setattr(config, "POLYMARKET_STRATEGY_MODE", "statarb")
+        monkeypatch.setattr(config, "POLYMARKET_KEY_ID", "pm-test-key")
+        monkeypatch.setattr(config, "POLYMARKET_SECRET_KEY", secret_b64)
+        monkeypatch.setattr(config, "POLYMARKET_TARGET_SLUG", "")
+        monkeypatch.setattr(config, "POLYMARKET_MAX_CONCURRENT_MARKETS", 2)
+
+        c_unmatched_1 = PolymarketUSMarketCandidate(slug="aec-nba-unmatched-1", title="U1", league="nba")
+        c_matched_1 = PolymarketUSMarketCandidate(slug="aec-nba-matched-1", title="M1", league="nba")
+        c_matched_2 = PolymarketUSMarketCandidate(slug="aec-nba-matched-2", title="M2", league="nba")
+        c_unmatched_rep = PolymarketUSMarketCandidate(slug="aec-nba-unmatched-rep", title="UR", league="nba")
+        c_matched_rep = PolymarketUSMarketCandidate(slug="aec-nba-matched-rep", title="MR", league="nba")
+        c_matched_extra = PolymarketUSMarketCandidate(slug="aec-nba-matched-extra", title="ME", league="nba")
+
+        def _mk_match(slug: str, ticker: str) -> PolymarketUSMatch:
+            return PolymarketUSMatch(
+                kalshi_ticker=ticker,
+                pm_slug=slug,
+                league="nba",
+                target_is_long=True,
+                long_team="A",
+                short_team="B",
+                tick_size=Decimal("0.001"),
+                fee_coefficient=0.0,
+                game_start_time=None,
+                end_time=None,
+            )
+
+        all_matches = {
+            c_matched_1.slug: _mk_match(c_matched_1.slug, "K-M1"),
+            c_matched_2.slug: _mk_match(c_matched_2.slug, "K-M2"),
+            c_matched_rep.slug: _mk_match(c_matched_rep.slug, "K-MR"),
+            c_matched_extra.slug: _mk_match(c_matched_extra.slug, "K-ME"),
+        }
+
+        launched: list[str] = []
+        attached: list[str] = []
+        discovery_limits: list[int] = []
+        slot_gates: dict[str, asyncio.Event] = {}
+
+        class _CoordinatedSlot:
+            def __init__(self, client, cfg, **_kwargs):
+                self.market_slug = cfg.market_slug
+                self.cfg = cfg
+                self._session_stop_triggered = False
+                self.net_position = Decimal("0")
+                launched.append(cfg.market_slug)
+                gate = asyncio.Event()
+                slot_gates[cfg.market_slug] = gate
+                if cfg.market_slug == c_matched_1.slug:
+                    # Retire slot 1 immediately to trigger replacement backfill
+                    gate.set()
+                elif cfg.market_slug == c_matched_rep.slug:
+                    # Once replacement launches, trigger clean halt
+                    self._session_stop_triggered = True
+                    gate.set()
+
+            def request_stop(self):
+                slot_gates[self.market_slug].set()
+
+            async def start(self):
+                await slot_gates[self.market_slug].wait()
+
+            async def stop(self):
+                return True
+
+        fake_feed = MagicMock()
+        fake_feed.start = AsyncMock()
+        fake_feed.stop = AsyncMock()
+        fake_feed.detach_slug = AsyncMock()
+
+        async def _record_attach(match):
+            attached.append(match.pm_slug)
+
+        fake_feed.attach_match = AsyncMock(side_effect=_record_attach)
+
+        disc_calls = [0]
+
+        def _fake_discover(_client, *, leagues, limit, moneyline_only):
+            discovery_limits.append(limit)
+            disc_calls[0] += 1
+            if disc_calls[0] == 1:
+                # Top-ranked candidate is unmatched; next 2 are matched; 4th is extra matched
+                return [c_unmatched_1, c_matched_1, c_matched_2, c_matched_extra]
+            # Replacement pool starts with an unmatched candidate before the eligible matched replacement
+            return [c_unmatched_rep, c_matched_rep, c_matched_extra]
+
+        async def _fake_match(cands):
+            return {c.slug: all_matches[c.slug] for c in cands if c.slug in all_matches}
+
+        with patch("utils.metrics.start_metrics_server"), \
+             patch("main.signal.signal"), \
+             patch("utils.alerting.send_alert", new_callable=AsyncMock), \
+             patch("data.kalshi_anchor_feed.has_kalshi_ws_credentials", return_value=True), \
+             patch("data.kalshi_anchor_feed.KalshiAnchorFeed", return_value=fake_feed), \
+             patch("data.kalshi_anchor_feed.discover_kalshi_matches_for_polymarket_candidates_async", side_effect=_fake_match), \
+             patch("utils.polymarket_us_discovery.discover_polymarket_us_markets", side_effect=_fake_discover), \
+             patch("strategy.polymarket_us_statarb.PolymarketUSStatArb", _CoordinatedSlot):
+            await asyncio.wait_for(main_mod.run_polymarket_us_orchestrator(), timeout=3.0)
+
+        # Wider discovery limits used in StatArb mode
+        assert discovery_limits[0] >= 6
+        assert discovery_limits[1] >= 8
+        # Unmatched candidates skipped; full capacity of 2 filled initially, then slot 1 replaced by c_matched_rep
+        assert launched == [c_matched_1.slug, c_matched_2.slug, c_matched_rep.slug]
+        # Never over-attached unselected extra candidates
+        assert attached == [c_matched_1.slug, c_matched_2.slug, c_matched_rep.slug]

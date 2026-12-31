@@ -437,12 +437,17 @@ async def run_polymarket_us_orchestrator() -> None:
                     )
                 ]
             else:
+                discovery_limit = (
+                    max(POLYMARKET_MAX_CONCURRENT_MARKETS * 3, 12)
+                    if is_statarb_mode
+                    else POLYMARKET_MAX_CONCURRENT_MARKETS
+                )
                 try:
                     candidates = await asyncio.to_thread(
                         discover_polymarket_us_markets,
                         client,
                         leagues=POLYMARKET_LEAGUES,
-                        limit=POLYMARKET_MAX_CONCURRENT_MARKETS,
+                        limit=discovery_limit,
                         moneyline_only=True,
                     )
                 except Exception as exc:
@@ -560,25 +565,48 @@ async def run_polymarket_us_orchestrator() -> None:
             if shutdown_event.is_set():
                 break
 
-            selected_cands = candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]
             initial_attached_slugs: list[str] = []
             kalshi_matches: dict[str, object] = {}
-            if kalshi_anchor_feed is not None and selected_cands:
-                try:
-                    kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(selected_cands)
-                except Exception as anchor_exc:
-                    print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
-                    kalshi_matches = {}
-                if shutdown_event.is_set():
-                    break
-                for match in kalshi_matches.values():
+            if is_statarb_mode:
+                selected_cands: list[PolymarketUSMarketCandidate] = []
+                if kalshi_anchor_feed is not None and candidates:
+                    try:
+                        kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(candidates)
+                    except Exception as anchor_exc:
+                        print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
+                        kalshi_matches = {}
                     if shutdown_event.is_set():
                         break
+                    for cand in candidates:
+                        if len(selected_cands) >= POLYMARKET_MAX_CONCURRENT_MARKETS or shutdown_event.is_set():
+                            break
+                        match = kalshi_matches.get(cand.slug)
+                        if match is None:
+                            continue
+                        try:
+                            await kalshi_anchor_feed.attach_match(match)
+                            initial_attached_slugs.append(match.pm_slug)
+                            selected_cands.append(cand)
+                        except Exception as attach_exc:
+                            print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
+            else:
+                selected_cands = candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]
+                if kalshi_anchor_feed is not None and selected_cands:
                     try:
-                        await kalshi_anchor_feed.attach_match(match)
-                        initial_attached_slugs.append(match.pm_slug)
-                    except Exception as attach_exc:
-                        print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
+                        kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(selected_cands)
+                    except Exception as anchor_exc:
+                        print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
+                        kalshi_matches = {}
+                    if shutdown_event.is_set():
+                        break
+                    for match in kalshi_matches.values():
+                        if shutdown_event.is_set():
+                            break
+                        try:
+                            await kalshi_anchor_feed.attach_match(match)
+                            initial_attached_slugs.append(match.pm_slug)
+                        except Exception as attach_exc:
+                            print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
 
             if shutdown_event.is_set():
                 if kalshi_anchor_feed is not None:
@@ -586,16 +614,13 @@ async def run_polymarket_us_orchestrator() -> None:
                         await kalshi_anchor_feed.detach_slug(slug)
                 break
 
-            if is_statarb_mode:
-                attached_set = set(initial_attached_slugs)
-                selected_cands = [c for c in selected_cands if c.slug in attached_set]
-                if not selected_cands:
-                    print(f"No Kalshi-matched Polymarket US markets available for StatArb; retrying in {retry_interval}s...")
-                    try:
-                        await asyncio.wait_for(shutdown_event.wait(), timeout=retry_interval)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
+            if is_statarb_mode and not selected_cands:
+                print(f"No Kalshi-matched Polymarket US markets available for StatArb; retrying in {retry_interval}s...")
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=retry_interval)
+                except asyncio.TimeoutError:
+                    pass
+                continue
 
             active_slots: dict[asyncio.Task, PolymarketUSMarketMaker] = {}
             slot_summaries: list[str] = []
@@ -709,12 +734,17 @@ async def run_polymarket_us_orchestrator() -> None:
                         if open_capacity > 0:
                             active_slugs = {b.market_slug for b in active_slots.values()}
                             excluded = active_slugs | retired_slugs
+                            rep_limit = (
+                                max(POLYMARKET_MAX_CONCURRENT_MARKETS * 3, 12) + len(excluded)
+                                if is_statarb_mode
+                                else POLYMARKET_MAX_CONCURRENT_MARKETS + len(excluded)
+                            )
                             try:
                                 replacements = await asyncio.to_thread(
                                     discover_polymarket_us_markets,
                                     client,
                                     leagues=POLYMARKET_LEAGUES,
-                                    limit=POLYMARKET_MAX_CONCURRENT_MARKETS + len(excluded),
+                                    limit=rep_limit,
                                     moneyline_only=True,
                                 )
                             except Exception as rep_exc:
@@ -724,31 +754,64 @@ async def run_polymarket_us_orchestrator() -> None:
                                 await _drain_and_cancel_active()
                                 session_halted = True
                                 break
-                            spawned_cands: list[PolymarketUSMarketCandidate] = []
+                            eligible_replacements: list[PolymarketUSMarketCandidate] = []
+                            seen_rep_slugs: set[str] = set()
                             for cand in replacements:
-                                if open_capacity <= 0:
-                                    break
-                                if cand.slug in excluded:
+                                if cand.slug in excluded or cand.slug in seen_rep_slugs:
                                     continue
-                                spawned_cands.append(cand)
-                                excluded.add(cand.slug)
-                                open_capacity -= 1
+                                seen_rep_slugs.add(cand.slug)
+                                eligible_replacements.append(cand)
+                            spawned_cands: list[PolymarketUSMarketCandidate] = []
                             rep_attached_slugs: list[str] = []
-                            if kalshi_anchor_feed is not None and spawned_cands:
-                                try:
-                                    rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(spawned_cands)
-                                except Exception as anchor_exc:
-                                    print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
-                                    rep_matches = {}
-                                if not shutdown_event.is_set():
-                                    for match in rep_matches.values():
-                                        if shutdown_event.is_set():
-                                            break
-                                        try:
-                                            await kalshi_anchor_feed.attach_match(match)
-                                            rep_attached_slugs.append(match.pm_slug)
-                                        except Exception as attach_exc:
-                                            print(f"Warning: Kalshi anchor replacement attach failed for {match.pm_slug}: {attach_exc}")
+                            if is_statarb_mode:
+                                if kalshi_anchor_feed is not None and eligible_replacements:
+                                    try:
+                                        rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(
+                                            eligible_replacements
+                                        )
+                                    except Exception as anchor_exc:
+                                        print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
+                                        rep_matches = {}
+                                    if not shutdown_event.is_set():
+                                        for cand in eligible_replacements:
+                                            if len(spawned_cands) >= open_capacity or shutdown_event.is_set():
+                                                break
+                                            match = rep_matches.get(cand.slug)
+                                            if match is None:
+                                                continue
+                                            try:
+                                                await kalshi_anchor_feed.attach_match(match)
+                                                rep_attached_slugs.append(match.pm_slug)
+                                                spawned_cands.append(cand)
+                                                excluded.add(cand.slug)
+                                            except Exception as attach_exc:
+                                                print(
+                                                    f"Warning: Kalshi anchor replacement attach failed for "
+                                                    f"{match.pm_slug}: {attach_exc}"
+                                                )
+                            else:
+                                spawned_cands = eligible_replacements[:open_capacity]
+                                excluded.update(c.slug for c in spawned_cands)
+                                if kalshi_anchor_feed is not None and spawned_cands:
+                                    try:
+                                        rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(
+                                            spawned_cands
+                                        )
+                                    except Exception as anchor_exc:
+                                        print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
+                                        rep_matches = {}
+                                    if not shutdown_event.is_set():
+                                        for match in rep_matches.values():
+                                            if shutdown_event.is_set():
+                                                break
+                                            try:
+                                                await kalshi_anchor_feed.attach_match(match)
+                                                rep_attached_slugs.append(match.pm_slug)
+                                            except Exception as attach_exc:
+                                                print(
+                                                    f"Warning: Kalshi anchor replacement attach failed for "
+                                                    f"{match.pm_slug}: {attach_exc}"
+                                                )
                             if shutdown_event.is_set():
                                 if kalshi_anchor_feed is not None:
                                     for slug in rep_attached_slugs:
@@ -756,9 +819,6 @@ async def run_polymarket_us_orchestrator() -> None:
                                 await _drain_and_cancel_active()
                                 session_halted = True
                                 break
-                            if is_statarb_mode:
-                                rep_attached_set = set(rep_attached_slugs)
-                                spawned_cands = [c for c in spawned_cands if c.slug in rep_attached_set]
                             spawned_summaries: list[str] = []
                             for cand in spawned_cands:
                                 new_bot, new_summary = _build_slot(cand)
