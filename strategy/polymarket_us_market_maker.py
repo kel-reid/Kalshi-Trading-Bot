@@ -83,11 +83,16 @@ class PolymarketUSBotConfig:
     drain_timeout_seconds: float = 10.0
     cancel_verify_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5)
     replace_tolerance_dollars: Decimal = Decimal("0.01")
-    # Fast passive inventory exit (PR #127): pull the reducing/closing side near passive fair/touch
-    # instead of resting a full half-spread behind a 0.1c book while holding directional inventory.
+    # Fast passive inventory exit (PR #127 / #128): pull the reducing/closing side near passive
+    # fair/touch when profitable or within `inventory_exit_max_loss_cents` of entry, avoiding
+    # panic-chasing sudden 1-3s adverse spikes while underwater tighten/stop-loss handle breakouts.
     fast_inventory_exit_enabled: bool = True
     inventory_exit_offset_cents: float = 0.2
+    inventory_exit_max_loss_cents: float = 1.0
     exit_replace_tolerance_dollars: Decimal = Decimal("0.003")
+    # Crossing slippage buffer + async REST settle delay for reduce-only IOC flatten exits (PR #128)
+    ioc_flatten_slippage_cents: float = 3.0
+    ioc_reconcile_delay_seconds: float = 0.35
     # Finished/settled zombie-slot auto-rotation (0 disables hold; rotates when flat at extreme prices)
     settled_price_low_cents: float = 3.0
     settled_price_high_cents: float = 97.0
@@ -936,6 +941,22 @@ class PolymarketUSMarketMaker:
         var = sum((d - mean) ** 2 for d in diffs) / max(1, len(diffs) - 1)
         return max(0.25, min(10.0, math.sqrt(var)))
 
+    def _get_open_position_avg_entry_cents(self) -> Optional[float]:
+        """Returns the weighted average entry price in cents for open costed lots, or None."""
+        if self.net_position == Decimal("0"):
+            return None
+        market = self.pnl_tracker.get_or_create_market(self.market_slug)
+        costed_lots = [
+            l for l in market.open_lots
+            if not l.is_uncosted and l.price_cents is not None and l.count > 0
+        ]
+        if not costed_lots:
+            return None
+        total_cnt = sum(l.count for l in costed_lots)
+        if total_cnt <= 0:
+            return None
+        return sum(l.price_cents * l.count for l in costed_lots) / total_cnt
+
     def _check_underwater_state(self, mid_cents: float) -> str:
         """
         Evaluates per-position underwater thresholds (0 disables the corresponding guard):
@@ -943,14 +964,9 @@ class PolymarketUSMarketMaker:
         - Returns 'tighten' when position_tighten_cents > 0 and adverse excursion >= position_tighten_cents
         - Returns 'normal' otherwise
         """
-        if self.net_position == Decimal("0"):
+        avg_entry = self._get_open_position_avg_entry_cents()
+        if avg_entry is None:
             return "normal"
-        market = self.pnl_tracker.get_or_create_market(self.market_slug)
-        costed_lots = [l for l in market.open_lots if not l.is_uncosted and l.price_cents is not None and l.count > 0]
-        if not costed_lots:
-            return "normal"
-        total_cnt = sum(l.count for l in costed_lots)
-        avg_entry = sum(l.price_cents * l.count for l in costed_lots) / total_cnt
         adverse = (avg_entry - mid_cents) if self.net_position > 0 else (mid_cents - avg_entry)
         if self.cfg.position_stop_loss_cents > 0.0 and adverse >= self.cfg.position_stop_loss_cents:
             return "stop_loss"
@@ -1149,10 +1165,11 @@ class PolymarketUSMarketMaker:
             best_ask=best_ask,
         )
 
-        # Fast passive inventory exit (PR #127): when holding non-zero inventory, pull ONLY the
-        # reducing/closing side toward fair ± inventory_exit_offset_cents (clamped strictly passive
-        # behind the opposing touch and never self-crossing). Runs BEFORE the Kalshi stale-side
-        # shield so favorable Kalshi jumps still ratchet our exit price upward/downward safely.
+        # Fast passive inventory exit (PR #127 / #128): when holding non-zero inventory, pull ONLY
+        # the reducing/closing side toward fair ± inventory_exit_offset_cents, bounded by
+        # `avg_entry ± inventory_exit_max_loss_cents` so sudden 1-3s adverse spikes do not trigger
+        # panic exits at the worst tick (underwater tighten / stop-loss handle genuine breakouts).
+        # Runs BEFORE the Kalshi stale-side shield so favorable Kalshi jumps still ratchet exits.
         if self.cfg.fast_inventory_exit_enabled and self.net_position != Decimal("0"):
             tick = self.cfg.tick_size
             min_px = tick
@@ -1162,11 +1179,21 @@ class PolymarketUSMarketMaker:
                 if math.isfinite(self.cfg.inventory_exit_offset_cents)
                 else 0.0
             )
+            max_loss_c = (
+                max(0.0, float(self.cfg.inventory_exit_max_loss_cents))
+                if math.isfinite(self.cfg.inventory_exit_max_loss_cents)
+                else None
+            )
+            avg_entry_c = self._get_open_position_avg_entry_cents()
             fair_dec = Decimal(str(fair_cents))
             offset_dec = Decimal(str(exit_offset_c))
             if self.net_position > Decimal("0"):
                 raw_exit = (fair_dec + offset_dec) / Decimal("100")
                 fast_ask = (raw_exit / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+                if avg_entry_c is not None and max_loss_c is not None:
+                    raw_floor = (Decimal(str(avg_entry_c)) - Decimal(str(max_loss_c))) / Decimal("100")
+                    floor_ask = (raw_floor / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+                    fast_ask = max(fast_ask, floor_ask)
                 fast_ask = max(fast_ask, best_bid + tick)
                 if min_px <= fast_ask <= max_px:
                     ask_px = fast_ask if ask_px is None else min(ask_px, fast_ask)
@@ -1176,6 +1203,10 @@ class PolymarketUSMarketMaker:
             else:
                 raw_exit = (fair_dec - offset_dec) / Decimal("100")
                 fast_bid = (raw_exit / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+                if avg_entry_c is not None and max_loss_c is not None:
+                    raw_ceil = (Decimal(str(avg_entry_c)) + Decimal(str(max_loss_c))) / Decimal("100")
+                    ceil_bid = (raw_ceil / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+                    fast_bid = min(fast_bid, ceil_bid)
                 fast_bid = min(fast_bid, best_ask - tick)
                 if min_px <= fast_bid <= max_px:
                     bid_px = fast_bid if bid_px is None else max(bid_px, fast_bid)
@@ -1522,22 +1553,9 @@ class PolymarketUSMarketMaker:
             if mode == "session_stop":
                 flatten_note = ""
                 if cleared and not self.cfg.dry_run:
-                    pos_refreshed = await self._refresh_venue_position_for_flatten()
-                    if not pos_refreshed:
-                        flatten_note = " | flatten: position_reconcile_failed"
-                    elif self.net_position == Decimal("0"):
-                        self._session_stop_flattened = True
-                    else:
-                        code, flatten_res = await self._flatten_open_position_ioc(
-                            reason="session_stop", refresh_book=True
-                        )
+                    flatten_res = await self._flatten_until_flat_ioc(reason="session_stop", max_attempts=3)
+                    if flatten_res != "already_flat":
                         flatten_note = f" | flatten: {flatten_res}"
-                        if (
-                            code == "filled"
-                            and await self._refresh_venue_position_for_flatten()
-                            and self.net_position == Decimal("0")
-                        ):
-                            self._session_stop_flattened = True
                 pooled = self._get_pooled_session_pnl_cents()
                 cancel_note = "all open orders cancelled." if cleared else "OPEN ORDER CANCELLATION UNCONFIRMED!"
                 await send_alert(
@@ -1658,14 +1676,80 @@ class PolymarketUSMarketMaker:
             logger.warning("REST orderbook refresh failed before flatten on %s: %s", self.market_slug, exc)
             return False
 
+    async def _reconcile_async_ioc_outcome(
+        self,
+        order_id: str,
+        prev_abs_pos: Decimal,
+        prev_sign: int,
+        note: str,
+    ) -> Tuple[str, str]:
+        """
+        Resolves Polymarket US's asynchronous IOC HTTP 200/201 ack (`{"id": ..., "executions": []}`)
+        by verifying the IOC is not resting in open orders and checking ground-truth REST positions.
+        Fails closed (sets `_ambiguous_order_latch = True`) if verification fails, the order is
+        unexpectedly resting, or position direction unexpectedly flips.
+        """
+        delay = (
+            max(0.0, float(self.cfg.ioc_reconcile_delay_seconds))
+            if math.isfinite(self.cfg.ioc_reconcile_delay_seconds)
+            else 0.0
+        )
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+
+        try:
+            open_orders = await asyncio.to_thread(self.gateway.get_open_orders, self.market_slug)
+        except Exception as exc:
+            logger.warning("Async IOC open-order check failed on %s: %s", self.market_slug, exc)
+            self._ambiguous_order_latch = True
+            return "unknown", f"{note} [open_order_check_failed]"
+
+        if not isinstance(open_orders, (list, tuple)):
+            self._ambiguous_order_latch = True
+            return "unknown", f"{note} [open_order_check_invalid]"
+
+        for o in open_orders:
+            if getattr(o, "order_id", None) == order_id:
+                logger.error(
+                    "IOC order %s on %s unexpectedly found resting in open orders; latching ambiguous.",
+                    order_id,
+                    self.market_slug,
+                )
+                self._ambiguous_order_latch = True
+                return "unknown", f"{note} [still_open]"
+
+        if not await self._refresh_venue_position_for_flatten():
+            self._ambiguous_order_latch = True
+            return "unknown", f"{note} [pos_reconcile_failed]"
+
+        if self.net_position == Decimal("0"):
+            return "filled", f"{note} -> reconciled_flat"
+
+        cur_sign = 1 if self.net_position > Decimal("0") else -1
+        if cur_sign != prev_sign:
+            logger.error(
+                "Async IOC reconciliation on %s saw unexpected position sign flip (prev_sign=%d -> pos=%s); latching ambiguous.",
+                self.market_slug,
+                prev_sign,
+                self.net_position,
+            )
+            self._ambiguous_order_latch = True
+            return "unknown", f"{note} [unexpected_reversal]"
+
+        if abs(self.net_position) < prev_abs_pos:
+            return "partial", f"{note} -> reconciled_partial(rem={self.net_position})"
+        return "rejected", f"{note} -> reconciled_unfilled"
+
     async def _flatten_open_position_ioc(
         self,
         reason: str,
         *,
         refresh_book: bool = False,
+        slippage_cents: Optional[float] = None,
     ) -> Tuple[str, str]:
         """
-        Submits a single reduce-only IOC order at the opposing touch to flatten any open
+        Submits a single reduce-only IOC order crossing the opposing touch (with an optional
+        slippage buffer so fast moves do not leave the IOC unfilled) to flatten any open
         inventory on `self.market_slug`. Callers MUST confirm resting orders are swept first.
         Returns `(status_code, human_note)`.
         """
@@ -1687,10 +1771,27 @@ class PolymarketUSMarketMaker:
             logger.warning("Skipping %s IOC on %s: orderbook missing or stale after sweep.", reason, self.market_slug)
             return "skipped_stale_book", "skipped_stale_book"
         exit_action = "sell" if self.net_position > 0 else "buy"
-        exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
+        touch_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
         exit_qty = abs(self.net_position)
-        if exit_px is None or exit_qty <= Decimal("0"):
+        if touch_px is None or exit_qty <= Decimal("0"):
             return "skipped_no_touch", "skipped_no_touch"
+
+        raw_slip = self.cfg.ioc_flatten_slippage_cents if slippage_cents is None else slippage_cents
+        slip_c = min(15.0, max(0.0, float(raw_slip))) if math.isfinite(raw_slip) else 0.0
+        slip_dollars = Decimal(str(slip_c)) / Decimal("100")
+        tick = self.cfg.tick_size
+        min_px = tick
+        max_px = Decimal("1") - tick
+        if self.net_position > 0:
+            raw_exit = touch_px - slip_dollars
+            exit_px = (raw_exit / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+        else:
+            raw_exit = touch_px + slip_dollars
+            exit_px = (raw_exit / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+        exit_px = max(min_px, min(max_px, exit_px))
+
+        prev_abs_pos = abs(self.net_position)
+        prev_sign = 1 if self.net_position > Decimal("0") else -1
         try:
             res = await self._submit_order_tracked(
                 NormalizedOrderRequest(
@@ -1707,6 +1808,10 @@ class PolymarketUSMarketMaker:
             )
             note = f"submitted reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} (status={res.status})"
             if res.status == "unknown":
+                if res.order_id:
+                    return await self._reconcile_async_ioc_outcome(
+                        res.order_id, prev_abs_pos, prev_sign, note
+                    )
                 self._ambiguous_order_latch = True
                 return "unknown", note
             filled_qty = res.filled_quantity or Decimal("0")
@@ -1720,6 +1825,48 @@ class PolymarketUSMarketMaker:
             logger.error("%s IOC submission raised for %s: %s", reason, self.market_slug, exc)
             self._ambiguous_order_latch = True
             return "unknown", f"submitted reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} (error={exc})"
+
+    async def _flatten_until_flat_ioc(
+        self,
+        reason: str = "session_stop",
+        max_attempts: int = 3,
+    ) -> str:
+        """
+        Bounded post-sweep IOC flatten loop: reconciles venue inventory via REST before each
+        attempt, refreshes the REST orderbook, escalates IOC slippage on retries (`1x -> 2x -> 3x`),
+        and only sets `_session_stop_flattened = True` once REST confirms `net_position == 0`.
+        """
+        attempts = max(1, int(max_attempts))
+        base_slip = (
+            max(0.0, float(self.cfg.ioc_flatten_slippage_cents))
+            if math.isfinite(self.cfg.ioc_flatten_slippage_cents)
+            else 0.0
+        )
+        last_note = "already_flat"
+        for attempt in range(attempts):
+            if not await self._refresh_venue_position_for_flatten():
+                return "position_reconcile_failed"
+            if self.net_position == Decimal("0"):
+                self._session_stop_flattened = True
+                return "already_flat" if attempt == 0 else last_note
+
+            attempt_slip = min(15.0, base_slip * (attempt + 1))
+            code, last_note = await self._flatten_open_position_ioc(
+                reason=reason,
+                refresh_book=True,
+                slippage_cents=attempt_slip,
+            )
+            if code == "filled" and self.net_position == Decimal("0"):
+                self._session_stop_flattened = True
+                return last_note
+            if code in ("unknown", "ambiguous_hold", "skipped_stale_book", "skipped_no_touch"):
+                return last_note
+
+        # Final post-attempt venue position check to confirm whether the last IOC flattened cleanly
+        if await self._refresh_venue_position_for_flatten() and self.net_position == Decimal("0"):
+            self._session_stop_flattened = True
+            return last_note
+        return f"incomplete_after_{attempts}_attempts (remaining_pos={self.net_position}; last={last_note})"
 
     async def flatten_position_on_halt(
         self,
@@ -1748,24 +1895,7 @@ class PolymarketUSMarketMaker:
             self._ambiguous_order_latch = True
             return "cancel_unconfirmed"
 
-        attempts = max(1, int(max_attempts))
-        last_note = "already_flat"
-        for attempt in range(attempts):
-            if not await self._refresh_venue_position_for_flatten():
-                return "position_reconcile_failed"
-            if self.net_position == Decimal("0"):
-                self._session_stop_flattened = True
-                return "already_flat" if attempt == 0 else last_note
-
-            code, last_note = await self._flatten_open_position_ioc(reason=reason, refresh_book=True)
-            if code in ("unknown", "ambiguous_hold", "skipped_stale_book", "skipped_no_touch"):
-                return last_note
-
-        # Final post-attempt venue position check to confirm whether the last IOC flattened cleanly
-        if await self._refresh_venue_position_for_flatten() and self.net_position == Decimal("0"):
-            self._session_stop_flattened = True
-            return last_note
-        return f"incomplete_after_{attempts}_attempts (remaining_pos={self.net_position}; last={last_note})"
+        return await self._flatten_until_flat_ioc(reason=reason, max_attempts=max_attempts)
 
     def _clamp_reducing_qty(self, action: str, target_qty: Decimal) -> Decimal:
         """Clamps a reducing-only order quantity against current live inventory."""

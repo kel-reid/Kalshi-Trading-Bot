@@ -315,7 +315,7 @@ class TestRiskGuardrailsAndExecution:
         gw.place_order.assert_called_once()
         placed_req = gw.place_order.call_args.args[0]
         assert placed_req.action == "sell"
-        assert placed_req.price_dollars == Decimal("0.455")
+        assert placed_req.price_dollars == Decimal("0.425")  # best_bid (0.455) - 3.0c IOC slippage buffer
         assert placed_req.quantity == Decimal("4")
         assert placed_req.time_in_force == "ioc"
         assert placed_req.post_only is False
@@ -1310,7 +1310,7 @@ class TestPR112ReviewHardening:
         ioc_req = gw.place_order.call_args.args[0]
         assert ioc_req.action == "sell"
         assert ioc_req.quantity == Decimal("6")
-        assert ioc_req.price_dollars == Decimal("0.455")
+        assert ioc_req.price_dollars == Decimal("0.425")  # best_bid (0.455) - 3.0c IOC slippage buffer
 
         # Case 2: Position flattens to 0 during cancel sweep -> MUST skip IOC submission entirely!
         gw.place_order.reset_mock()

@@ -26,6 +26,7 @@ import config
 from data.kalshi_anchor_feed import KalshiAnchorQuote
 from execution.exchange_gateway import (
     NormalizedBookLevel,
+    NormalizedOpenOrder,
     NormalizedOrderResult,
     NormalizedOrderbook,
     NormalizedPosition,
@@ -46,8 +47,11 @@ def _make_bot(
     gamma: float = 0.10,
     fast_inventory_exit_enabled: bool = True,
     inventory_exit_offset_cents: float = 0.2,
+    inventory_exit_max_loss_cents: float = 1.0,
     replace_tolerance_dollars: Decimal = Decimal("0.01"),
     exit_replace_tolerance_dollars: Decimal = Decimal("0.003"),
+    ioc_flatten_slippage_cents: float = 3.0,
+    ioc_reconcile_delay_seconds: float = 0.0,
     dry_run: bool = False,
     kalshi_anchor_feed=None,
     max_session_loss_cents: float = 300.0,
@@ -67,7 +71,10 @@ def _make_bot(
         replace_tolerance_dollars=replace_tolerance_dollars,
         fast_inventory_exit_enabled=fast_inventory_exit_enabled,
         inventory_exit_offset_cents=inventory_exit_offset_cents,
+        inventory_exit_max_loss_cents=inventory_exit_max_loss_cents,
         exit_replace_tolerance_dollars=exit_replace_tolerance_dollars,
+        ioc_flatten_slippage_cents=ioc_flatten_slippage_cents,
+        ioc_reconcile_delay_seconds=ioc_reconcile_delay_seconds,
         microprice_enabled=False,
         l2_imbalance_levels=0,
         markout_adaptive_spread_enabled=False,
@@ -143,6 +150,62 @@ class TestFastPassiveInventoryExit:
         fb, fa, _, _, _ = bot_flat.compute_target_quotes()
         assert fb == Decimal("0.480")
         assert fa == Decimal("0.521")
+
+    def test_fast_exit_max_loss_floor_prevents_panic_chasing_adverse_spikes_while_taking_profits(self):
+        # Long 5 @ 60.0c with 5.0c spread and max_loss_cents=1.0:
+        # 1. Book dips -2.0c to 58.0c (1-second NBA spike): fast-exit MUST floor ask at 59.0c
+        #    (entry 60.0c - 1.0c), NOT chase down to 58.2c.
+        bot_long = _make_bot(
+            best_bid=Decimal("0.580"),
+            best_ask=Decimal("0.581"),
+            net_position=Decimal("5"),
+            min_spread_cents=5.0,
+            inventory_exit_offset_cents=0.2,
+            inventory_exit_max_loss_cents=1.0,
+        )
+        bot_long.pnl_tracker.record_fill(bot_long.market_slug, "buy", "yes", 5.0, 60.0, 0.0)
+        _, ask_dip, _, _, mode_dip = bot_long.compute_target_quotes()
+        assert mode_dip == "normal"
+        assert ask_dip == Decimal("0.590")
+
+        # 2. Book rallies +2.0c to 62.0c (in profit): fast-exit pulls ask to 62.3c (fair 62.05 + 0.2)
+        #    instead of resting a full half-spread away at 64.5c.
+        bot_long.orderbook = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=bot_long.market_slug,
+            bids=[NormalizedBookLevel(Decimal("0.620"), Decimal("100"))],
+            asks=[NormalizedBookLevel(Decimal("0.621"), Decimal("100"))],
+        )
+        _, ask_rally, _, _, mode_rally = bot_long.compute_target_quotes()
+        assert mode_rally == "normal"
+        assert ask_rally == Decimal("0.623")
+
+        # Short -5 @ 65.1c with 5.0c spread and max_loss_cents=1.0:
+        # 3. Book spikes +2.4c against us to 67.5c: fast-exit MUST cap bid at 66.1c (entry + 1.0c),
+        #    NOT chase up to 67.3c.
+        bot_short = _make_bot(
+            best_bid=Decimal("0.675"),
+            best_ask=Decimal("0.676"),
+            net_position=Decimal("-5"),
+            min_spread_cents=5.0,
+            inventory_exit_offset_cents=0.2,
+            inventory_exit_max_loss_cents=1.0,
+        )
+        bot_short.pnl_tracker.record_fill(bot_short.market_slug, "sell", "yes", 5.0, 65.1, 0.0)
+        bid_spike, _, _, _, mode_spike = bot_short.compute_target_quotes()
+        assert mode_spike == "normal"
+        assert bid_spike == Decimal("0.661")
+
+        # 4. Book drops +2.1c in our favor to 63.0c: fast-exit pulls bid to 62.8c immediately.
+        bot_short.orderbook = NormalizedOrderbook(
+            venue="polymarket_us",
+            market_id=bot_short.market_slug,
+            bids=[NormalizedBookLevel(Decimal("0.630"), Decimal("100"))],
+            asks=[NormalizedBookLevel(Decimal("0.631"), Decimal("100"))],
+        )
+        bid_drop, _, _, _, mode_drop = bot_short.compute_target_quotes()
+        assert mode_drop == "normal"
+        assert bid_drop == Decimal("0.628")
 
     def test_kalshi_stale_side_shield_still_ratchets_fast_exit_on_favorable_kalshi_jump(self):
         feed = MagicMock()
@@ -295,7 +358,7 @@ class TestSessionStopInventoryFlattening:
         bot.gateway.place_order.assert_called_once()
         req = bot.gateway.place_order.call_args[0][0]
         assert req.action == "sell"
-        assert req.price_dollars == Decimal("0.437")
+        assert req.price_dollars == Decimal("0.407")  # best_bid (0.437) - 3.0c IOC slippage buffer
         assert req.quantity == Decimal("5")
         assert req.time_in_force == "ioc"
         assert req.post_only is False
@@ -377,7 +440,7 @@ class TestSessionStopInventoryFlattening:
             remaining_quantity=Decimal("0"),
         )
         recover_res = await bot_stale.flatten_position_on_halt(reason="session_stop")
-        assert "SELL 5 YES @ $0.435" in recover_res
+        assert "SELL 5 YES @ $0.405" in recover_res  # 0.435 - 3.0c slippage
         assert bot_stale._session_stop_flattened is True
         assert bot_stale.net_position == Decimal("0")
 
@@ -436,14 +499,135 @@ class TestSessionStopInventoryFlattening:
         ]
 
         res = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
-        assert "SELL 3 YES @ $0.434" in res
+        assert "SELL 3 YES @ $0.374" in res  # attempt 2 escalates slippage to 6.0c (0.434 - 0.060)
         assert bot._session_stop_flattened is True
         assert bot.net_position == Decimal("0")
         assert bot.gateway.place_order.call_count == 2
         req1 = bot.gateway.place_order.call_args_list[0][0][0]
         req2 = bot.gateway.place_order.call_args_list[1][0][0]
-        assert req1.quantity == Decimal("5") and req1.price_dollars == Decimal("0.436")
-        assert req2.quantity == Decimal("3") and req2.price_dollars == Decimal("0.434")
+        assert req1.quantity == Decimal("5") and req1.price_dollars == Decimal("0.406")  # 0.436 - 3c
+        assert req2.quantity == Decimal("3") and req2.price_dollars == Decimal("0.374")  # 0.434 - 6c
+
+    @pytest.mark.asyncio
+    async def test_flatten_position_on_halt_reconciles_async_unknown_ioc_and_escalates_slippage(self):
+        # Empirically observed Polymarket US IOC behavior: HTTP 200 returns {"id": ..., "executions": []}
+        # which maps to status="unknown" with an order_id.
+        # Attempt 1 (SHORT -5, best_ask=0.558 -> BUY @ 0.588 with 3c slippage): async ack, REST shows
+        # order NOT open and position STILL -5 (expired unfilled) -> MUST NOT wedge ambiguous latch!
+        # Attempt 2 (best_ask=0.590 -> BUY @ 0.650 with 6c escalated slippage): async ack, REST shows
+        # order NOT open and position now 0 -> resolves filled and marks _session_stop_flattened=True!
+        bot = _make_bot(net_position=Decimal("-5"), ioc_flatten_slippage_cents=3.0)
+        bot._drain_and_sweep = AsyncMock(return_value=True)
+        bot.private_ws = None
+        bot.gateway = MagicMock()
+        bot.gateway.get_open_orders.return_value = []
+        bot.gateway.get_orderbook.side_effect = [
+            NormalizedOrderbook(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                bids=[NormalizedBookLevel(Decimal("0.557"), Decimal("50"))],
+                asks=[NormalizedBookLevel(Decimal("0.558"), Decimal("50"))],
+            ),
+            NormalizedOrderbook(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                bids=[NormalizedBookLevel(Decimal("0.589"), Decimal("50"))],
+                asks=[NormalizedBookLevel(Decimal("0.590"), Decimal("50"))],
+            ),
+        ]
+        bot.gateway.get_positions.side_effect = [
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))],
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))],
+            [NormalizedPosition(venue="polymarket_us", market_id=bot.market_slug, net_quantity=Decimal("-5"))],
+            [],
+        ]
+        bot.gateway.place_order.side_effect = [
+            NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                client_order_id="cid-a1",
+                order_id="ord-a1",
+                status="unknown",
+            ),
+            NormalizedOrderResult(
+                venue="polymarket_us",
+                market_id=bot.market_slug,
+                client_order_id="cid-a2",
+                order_id="ord-a2",
+                status="unknown",
+            ),
+        ]
+
+        res = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "reconciled_flat" in res
+        assert bot._session_stop_flattened is True
+        assert bot._ambiguous_order_latch is False
+        assert bot.net_position == Decimal("0")
+        assert bot.gateway.place_order.call_count == 2
+        req1 = bot.gateway.place_order.call_args_list[0][0][0]
+        req2 = bot.gateway.place_order.call_args_list[1][0][0]
+        assert req1.action == "buy" and req1.price_dollars == Decimal("0.588")
+        assert req2.action == "buy" and req2.price_dollars == Decimal("0.650")
+
+    @pytest.mark.asyncio
+    async def test_async_unknown_ioc_latches_ambiguous_if_order_still_open_or_missing_order_id(self):
+        # Case 1: order_id unexpectedly appears in open orders -> MUST latch ambiguous and refuse retry
+        bot1 = _make_bot(net_position=Decimal("5"))
+        bot1._drain_and_sweep = AsyncMock(return_value=True)
+        bot1.private_ws = None
+        bot1.gateway = MagicMock()
+        bot1.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot1.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot1.gateway.get_orderbook.return_value = bot1.orderbook
+        bot1.gateway.get_open_orders.return_value = [
+            NormalizedOpenOrder(
+                venue="polymarket_us",
+                market_id=bot1.market_slug,
+                order_id="ord-stuck",
+                client_order_id="cid-stuck",
+                action="sell",
+                side="yes",
+                price_dollars=Decimal("0.407"),
+                quantity=Decimal("5"),
+                remaining_quantity=Decimal("5"),
+                status="resting",
+            )
+        ]
+        bot1.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot1.market_slug,
+            client_order_id="cid-stuck",
+            order_id="ord-stuck",
+            status="unknown",
+        )
+        res1 = await bot1.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "still_open" in res1
+        assert bot1._ambiguous_order_latch is True
+        assert bot1._session_stop_flattened is False
+        assert bot1.gateway.place_order.call_count == 1
+
+        # Case 2: status="unknown" with order_id=None (HTTP 5xx / transport ambiguity) -> MUST latch ambiguous
+        bot2 = _make_bot(net_position=Decimal("5"))
+        bot2._drain_and_sweep = AsyncMock(return_value=True)
+        bot2.private_ws = None
+        bot2.gateway = MagicMock()
+        bot2.gateway.get_positions.return_value = [
+            NormalizedPosition(venue="polymarket_us", market_id=bot2.market_slug, net_quantity=Decimal("5"))
+        ]
+        bot2.gateway.get_orderbook.return_value = bot2.orderbook
+        bot2.gateway.place_order.return_value = NormalizedOrderResult(
+            venue="polymarket_us",
+            market_id=bot2.market_slug,
+            client_order_id="cid-500",
+            order_id=None,
+            status="unknown",
+        )
+        res2 = await bot2.flatten_position_on_halt(reason="session_stop", max_attempts=3)
+        assert "status=unknown" in res2
+        assert bot2._ambiguous_order_latch is True
+        assert bot2._session_stop_flattened is False
+        assert bot2.gateway.place_order.call_count == 1
 
     @pytest.mark.asyncio
     async def test_flatten_position_on_halt_blocks_blind_retry_on_ambiguous_unknown_ioc(self):
@@ -518,7 +702,7 @@ class TestSessionStopInventoryFlattening:
         )
 
         res_ok = await bot.flatten_position_on_halt(reason="session_stop", max_attempts=3)
-        assert "SELL 5 YES @ $0.425" in res_ok
+        assert "SELL 5 YES @ $0.395" in res_ok  # 0.425 - 3.0c slippage
         assert bot._session_stop_flattened is True
         assert bot.net_position == Decimal("0")
         bot.gateway.place_order.assert_called_once()
@@ -532,7 +716,9 @@ class TestSessionStopInventoryFlattening:
         for var in (
             "POLYMARKET_FAST_INVENTORY_EXIT_ENABLED",
             "POLYMARKET_INVENTORY_EXIT_OFFSET_CENTS",
+            "POLYMARKET_INVENTORY_EXIT_MAX_LOSS_CENTS",
             "POLYMARKET_EXIT_REPLACE_TOLERANCE_CENTS",
+            "POLYMARKET_IOC_FLATTEN_SLIPPAGE_CENTS",
         ):
             assert hasattr(config, var), f"Missing {var} in config.py"
             assert var in pm_section, f"Missing {var} in docker-compose.yml"
