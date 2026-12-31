@@ -83,6 +83,11 @@ class PolymarketUSBotConfig:
     drain_timeout_seconds: float = 10.0
     cancel_verify_delays: Tuple[float, ...] = (0.15, 0.25, 0.4, 0.5)
     replace_tolerance_dollars: Decimal = Decimal("0.01")
+    # Fast passive inventory exit (PR #127): pull the reducing/closing side near passive fair/touch
+    # instead of resting a full half-spread behind a 0.1c book while holding directional inventory.
+    fast_inventory_exit_enabled: bool = True
+    inventory_exit_offset_cents: float = 0.2
+    exit_replace_tolerance_dollars: Decimal = Decimal("0.003")
     # Finished/settled zombie-slot auto-rotation (0 disables hold; rotates when flat at extreme prices)
     settled_price_low_cents: float = 3.0
     settled_price_high_cents: float = 97.0
@@ -304,6 +309,7 @@ class PolymarketUSMarketMaker:
         self._stop_event = asyncio.Event()
         self._ambiguous_order_latch: bool = False
         self._session_stop_triggered: bool = False
+        self._session_stop_flattened: bool = False
         self._last_synced_private_epoch: int = 0
         self._last_reconcile_mono: float = 0.0
         self._private_state_version: int = 0
@@ -1143,6 +1149,40 @@ class PolymarketUSMarketMaker:
             best_ask=best_ask,
         )
 
+        # Fast passive inventory exit (PR #127): when holding non-zero inventory, pull ONLY the
+        # reducing/closing side toward fair ± inventory_exit_offset_cents (clamped strictly passive
+        # behind the opposing touch and never self-crossing). Runs BEFORE the Kalshi stale-side
+        # shield so favorable Kalshi jumps still ratchet our exit price upward/downward safely.
+        if self.cfg.fast_inventory_exit_enabled and self.net_position != Decimal("0"):
+            tick = self.cfg.tick_size
+            min_px = tick
+            max_px = Decimal("1") - tick
+            exit_offset_c = (
+                max(0.0, float(self.cfg.inventory_exit_offset_cents))
+                if math.isfinite(self.cfg.inventory_exit_offset_cents)
+                else 0.0
+            )
+            fair_dec = Decimal(str(fair_cents))
+            offset_dec = Decimal(str(exit_offset_c))
+            if self.net_position > Decimal("0"):
+                raw_exit = (fair_dec + offset_dec) / Decimal("100")
+                fast_ask = (raw_exit / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+                fast_ask = max(fast_ask, best_bid + tick)
+                if min_px <= fast_ask <= max_px:
+                    ask_px = fast_ask if ask_px is None else min(ask_px, fast_ask)
+                    if bid_px is not None and bid_px >= ask_px:
+                        clamped_bid = ask_px - tick
+                        bid_px = clamped_bid if clamped_bid >= min_px else None
+            else:
+                raw_exit = (fair_dec - offset_dec) / Decimal("100")
+                fast_bid = (raw_exit / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+                fast_bid = min(fast_bid, best_ask - tick)
+                if min_px <= fast_bid <= max_px:
+                    bid_px = fast_bid if bid_px is None else max(bid_px, fast_bid)
+                    if ask_px is not None and ask_px <= bid_px:
+                        clamped_ask = bid_px + tick
+                        ask_px = clamped_ask if clamped_ask <= max_px else None
+
         # Asymmetric Kalshi stale-side shield: widens or pulls our exposed side the instant
         # Kalshi diverges materially from Polymarket US before HFTs sweep our resting quote.
         if self.cfg.kalshi_shield_enabled and fv_est is not None:
@@ -1480,12 +1520,30 @@ class PolymarketUSMarketMaker:
                 )
                 return mode
             if mode == "session_stop":
+                flatten_note = ""
+                if cleared and not self.cfg.dry_run:
+                    pos_refreshed = await self._refresh_venue_position_for_flatten()
+                    if not pos_refreshed:
+                        flatten_note = " | flatten: position_reconcile_failed"
+                    elif self.net_position == Decimal("0"):
+                        self._session_stop_flattened = True
+                    else:
+                        code, flatten_res = await self._flatten_open_position_ioc(
+                            reason="session_stop", refresh_book=True
+                        )
+                        flatten_note = f" | flatten: {flatten_res}"
+                        if (
+                            code == "filled"
+                            and await self._refresh_venue_position_for_flatten()
+                            and self.net_position == Decimal("0")
+                        ):
+                            self._session_stop_flattened = True
                 pooled = self._get_pooled_session_pnl_cents()
                 cancel_note = "all open orders cancelled." if cleared else "OPEN ORDER CANCELLATION UNCONFIRMED!"
                 await send_alert(
                     f"CRITICAL: Polymarket US SESSION STOP-LOSS triggered on {self.market_slug} "
                     f"(pooled PnL={pooled:+.1f}c <= -{self.cfg.max_session_loss_cents:.0f}c). "
-                    f"Halting quoting — {cancel_note}",
+                    f"Halting quoting — {cancel_note}{flatten_note}",
                     bypass_throttle=True,
                 )
             if not cleared:
@@ -1510,44 +1568,11 @@ class PolymarketUSMarketMaker:
                 )
                 self._ambiguous_order_latch = True
                 return "ambiguous_hold"
-            # Recompute exit side, quantity, and touch price AFTER cancel-settlement polling
-            # in case fills arrived while resting orders were cancelling.
-            if self.net_position == Decimal("0"):
-                logger.info("Position already flat after stop-loss sweep on %s; skipping IOC exit.", self.market_slug)
-                return mode
-            if self.orderbook is None or self.is_book_stale():
-                logger.warning("Skipping stop-loss IOC on %s: orderbook missing or stale after sweep.", self.market_slug)
-                return mode
-            exit_action = "sell" if self.net_position > 0 else "buy"
-            exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
-            exit_qty = abs(self.net_position)
-            if exit_px is not None and exit_qty > Decimal("0"):
-                outcome_note = "unknown"
-                try:
-                    res = await self._submit_order_tracked(
-                        NormalizedOrderRequest(
-                            market_id=self.market_slug,
-                            action=exit_action,
-                            side="yes",
-                            price_dollars=exit_px,
-                            quantity=exit_qty,
-                            order_type="limit",
-                            time_in_force="ioc",
-                            post_only=False,
-                            reduce_only=True,
-                        )
-                    )
-                    outcome_note = f"status={res.status}"
-                    if res.status == "unknown":
-                        self._ambiguous_order_latch = True
-                except Exception as exc:
-                    outcome_note = f"error={exc}"
-                    logger.error("Stop-loss IOC submission raised for %s: %s", self.market_slug, exc)
-                    self._ambiguous_order_latch = True
+            code, outcome_note = await self._flatten_open_position_ioc(reason="underwater_stop_loss")
+            if code not in ("flat", "skipped_stale_book", "skipped_no_touch", "ambiguous_hold"):
                 await send_alert(
                     f"WARNING: Polymarket US underwater stop-loss on {self.market_slug}: "
-                    f"submitted reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} "
-                    f"(net_pos={self.net_position}, {outcome_note})."
+                    f"{outcome_note} (net_pos={self.net_position})."
                 )
             return mode
 
@@ -1574,6 +1599,173 @@ class PolymarketUSMarketMaker:
         self._write_heartbeat()
         self._publish_metrics()
         return mode
+
+    async def _refresh_venue_position_for_flatten(self, max_attempts: int = 3) -> bool:
+        """Refreshes ground-truth venue inventory via REST before sizing or confirming an IOC flatten."""
+        try:
+            for _ in range(max(1, int(max_attempts))):
+                version_before = self._private_state_version
+                positions = await asyncio.to_thread(self.gateway.get_positions)
+                if not isinstance(positions, (list, tuple)):
+                    return False
+                if self._private_state_version != version_before:
+                    continue
+                matched_pos = Decimal("0")
+                for pos in positions:
+                    if getattr(pos, "market_id", None) == self.market_slug:
+                        matched_pos = Decimal(str(pos.net_quantity))
+                        break
+                if matched_pos != self.net_position:
+                    logger.info(
+                        "Post-sweep REST position refresh on %s: local=%s -> venue=%s",
+                        self.market_slug,
+                        self.net_position,
+                        matched_pos,
+                    )
+                    self.net_position = matched_pos
+                    self.pnl_tracker.reconcile_inventory(self.market_slug, float(matched_pos))
+                    self._private_state_version += 1
+                return True
+            logger.warning(
+                "REST position refresh before flatten on %s raced private WS updates after %d attempts.",
+                self.market_slug,
+                max_attempts,
+            )
+            return False
+        except Exception as exc:
+            logger.warning("REST position refresh failed before flatten on %s: %s", self.market_slug, exc)
+            return False
+
+    async def _refresh_venue_orderbook_for_flatten(self) -> bool:
+        """Refreshes the live orderbook via REST so stopped WS feeds do not leave a stale touch."""
+        try:
+            book = await asyncio.to_thread(self.gateway.get_orderbook, self.market_slug)
+            if (
+                not isinstance(book, NormalizedOrderbook)
+                or book.best_bid is None
+                or book.best_ask is None
+                or book.best_bid >= book.best_ask
+            ):
+                return False
+            self.orderbook = book
+            now_mono = time.monotonic()
+            self._last_bid_update_mono = now_mono
+            self._last_ask_update_mono = now_mono
+            self._bid_depth_real = bool(book.bids)
+            self._ask_depth_real = bool(book.asks)
+            return True
+        except Exception as exc:
+            logger.warning("REST orderbook refresh failed before flatten on %s: %s", self.market_slug, exc)
+            return False
+
+    async def _flatten_open_position_ioc(
+        self,
+        reason: str,
+        *,
+        refresh_book: bool = False,
+    ) -> Tuple[str, str]:
+        """
+        Submits a single reduce-only IOC order at the opposing touch to flatten any open
+        inventory on `self.market_slug`. Callers MUST confirm resting orders are swept first.
+        Returns `(status_code, human_note)`.
+        """
+        if self._ambiguous_order_latch:
+            logger.warning("Refusing %s IOC on %s: ambiguous order latch is active.", reason, self.market_slug)
+            return "ambiguous_hold", "blocked_ambiguous_order"
+        if self.net_position == Decimal("0"):
+            logger.info("Position already flat after %s sweep on %s; skipping IOC exit.", reason, self.market_slug)
+            return "flat", "already_flat"
+        if refresh_book:
+            if not await self._refresh_venue_orderbook_for_flatten():
+                logger.warning(
+                    "Skipping %s IOC on %s: REST orderbook refresh failed before flatten.",
+                    reason,
+                    self.market_slug,
+                )
+                return "skipped_stale_book", "skipped_stale_book"
+        if self.orderbook is None or self.is_book_stale():
+            logger.warning("Skipping %s IOC on %s: orderbook missing or stale after sweep.", reason, self.market_slug)
+            return "skipped_stale_book", "skipped_stale_book"
+        exit_action = "sell" if self.net_position > 0 else "buy"
+        exit_px = self.orderbook.best_bid if self.net_position > 0 else self.orderbook.best_ask
+        exit_qty = abs(self.net_position)
+        if exit_px is None or exit_qty <= Decimal("0"):
+            return "skipped_no_touch", "skipped_no_touch"
+        try:
+            res = await self._submit_order_tracked(
+                NormalizedOrderRequest(
+                    market_id=self.market_slug,
+                    action=exit_action,
+                    side="yes",
+                    price_dollars=exit_px,
+                    quantity=exit_qty,
+                    order_type="limit",
+                    time_in_force="ioc",
+                    post_only=False,
+                    reduce_only=True,
+                )
+            )
+            note = f"submitted reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} (status={res.status})"
+            if res.status == "unknown":
+                self._ambiguous_order_latch = True
+                return "unknown", note
+            filled_qty = res.filled_quantity or Decimal("0")
+            rem_qty = res.remaining_quantity if res.remaining_quantity is not None else max(Decimal("0"), exit_qty - filled_qty)
+            if res.status == "filled" and rem_qty <= Decimal("0") and filled_qty >= exit_qty:
+                return "filled", note
+            if filled_qty > Decimal("0"):
+                return "partial", note
+            return "rejected", note
+        except Exception as exc:
+            logger.error("%s IOC submission raised for %s: %s", reason, self.market_slug, exc)
+            self._ambiguous_order_latch = True
+            return "unknown", f"submitted reduce-only IOC {exit_action.upper()} {exit_qty} YES @ ${exit_px} (error={exc})"
+
+    async def flatten_position_on_halt(
+        self,
+        reason: str = "session_stop",
+        max_attempts: int = 3,
+    ) -> str:
+        """
+        Safely sweeps resting orders, reconciles post-sweep venue inventory and orderbook via
+        REST, and performs bounded reduce-only IOC recovery attempts until venue inventory is
+        confirmed flat (without blindly retrying ambiguous/unknown submissions).
+        """
+        if self.cfg.dry_run:
+            return "dry_run"
+        if self._session_stop_flattened:
+            return "already_flattened"
+        if self._ambiguous_order_latch:
+            return "blocked_ambiguous_order"
+
+        cleared = await self._drain_and_sweep(reason=f"{reason}_flatten")
+        if not cleared:
+            logger.error(
+                "Halt flatten cancel verification failed for %s (%s); refusing to submit IOC exit.",
+                self.market_slug,
+                reason,
+            )
+            self._ambiguous_order_latch = True
+            return "cancel_unconfirmed"
+
+        attempts = max(1, int(max_attempts))
+        last_note = "already_flat"
+        for attempt in range(attempts):
+            if not await self._refresh_venue_position_for_flatten():
+                return "position_reconcile_failed"
+            if self.net_position == Decimal("0"):
+                self._session_stop_flattened = True
+                return "already_flat" if attempt == 0 else last_note
+
+            code, last_note = await self._flatten_open_position_ioc(reason=reason, refresh_book=True)
+            if code in ("unknown", "ambiguous_hold", "skipped_stale_book", "skipped_no_touch"):
+                return last_note
+
+        # Final post-attempt venue position check to confirm whether the last IOC flattened cleanly
+        if await self._refresh_venue_position_for_flatten() and self.net_position == Decimal("0"):
+            self._session_stop_flattened = True
+            return last_note
+        return f"incomplete_after_{attempts}_attempts (remaining_pos={self.net_position}; last={last_note})"
 
     def _clamp_reducing_qty(self, action: str, target_qty: Decimal) -> Decimal:
         """Clamps a reducing-only order quantity against current live inventory."""
@@ -1631,12 +1823,21 @@ class PolymarketUSMarketMaker:
                 or (not is_bid and shield_min_ask is not None and cur_px < shield_min_ask)
             )
         )
+        is_reducing_side = (
+            (is_bid and self.net_position < Decimal("0"))
+            or (not is_bid and self.net_position > Decimal("0"))
+        )
+        effective_tolerance = (
+            min(self.cfg.replace_tolerance_dollars, self.cfg.exit_replace_tolerance_dollars)
+            if (is_reducing_side and self.cfg.fast_inventory_exit_enabled)
+            else self.cfg.replace_tolerance_dollars
+        )
         if (
             cur_id is not None
             and cur_px is not None
             and cur_qty == target_qty
             and not violates_shield
-            and abs(cur_px - target_px) < self.cfg.replace_tolerance_dollars
+            and (cur_px == target_px or abs(cur_px - target_px) < effective_tolerance)
         ):
             return
 
