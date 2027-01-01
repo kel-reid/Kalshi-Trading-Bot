@@ -171,3 +171,72 @@ def test_kalshi_anchor_matcher_filters_ncaaf_to_power4_and_cfp():
     matches = discover_kalshi_matches_for_polymarket_candidates([c_p4, c_g6], markets_fetcher=_fake_fetcher)
     assert list(matches.keys()) == ["aec-cfb-tx-wake-2027-01-01"]
     assert matches["aec-cfb-tx-wake-2027-01-01"].kalshi_ticker == "KXNCAAFGAME-27JAN01TEXWAKE-TEX"
+
+
+def test_fetch_eligible_markets_preserves_event_title_for_cfp_allowlist(monkeypatch):
+    import datetime
+    from unittest.mock import MagicMock
+    from data.kalshi_anchor_feed import discover_kalshi_matches_for_polymarket_candidates
+    from utils.market_api import fetch_eligible_markets
+    from utils.polymarket_us_discovery import PolymarketUSMarketCandidate
+
+    future_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {
+        "events": [
+            {
+                "event_ticker": "KXNCAAFGAME-27JAN01BSUPSU",
+                "title": "Rose Bowl: Boise State vs Penn State",
+                "sub_title": "BSU vs PSU (Jan 1)",
+                "markets": [
+                    {
+                        "ticker": "KXNCAAFGAME-27JAN01BSUPSU-PSU",
+                        "title": "Penn State wins",
+                        "status": "open",
+                        "expected_expiration_time": future_exp,
+                    },
+                ],
+            },
+            {
+                "event_ticker": "KXNCAAFGAME-27JAN02MEMLT",
+                "title": "Memphis vs Louisiana Tech",
+                "sub_title": "MEM vs LT (Jan 2)",
+                "markets": [
+                    {
+                        "ticker": "KXNCAAFGAME-27JAN02MEMLT-MEM",
+                        "title": "Memphis wins",
+                        "status": "open",
+                        "expected_expiration_time": future_exp,
+                    },
+                ],
+            },
+        ],
+        "cursor": None,
+    }
+    monkeypatch.setattr("utils.market_api.requests.get", MagicMock(return_value=fake_resp))
+
+    eligible = fetch_eligible_markets(limit=20, series_ticker="KXNCAAFGAME")
+    by_ticker = {m["ticker"]: m for m in eligible}
+    assert by_ticker["KXNCAAFGAME-27JAN01BSUPSU-PSU"]["event_title"] == "Rose Bowl: Boise State vs Penn State"
+    assert is_allowed_ncaaf_market(by_ticker["KXNCAAFGAME-27JAN01BSUPSU-PSU"]) is True
+    assert is_allowed_ncaaf_market(by_ticker["KXNCAAFGAME-27JAN02MEMLT-MEM"]) is False
+
+    c_cfp = PolymarketUSMarketCandidate(
+        slug="aec-cfb-bsu-psu-2027-01-01",
+        title="Boise State vs Penn State",
+        league="ncaaf",
+        game_start_time=datetime.datetime(2027, 1, 1, 22, 0, tzinfo=datetime.timezone.utc),
+        raw={
+            "marketSides": [
+                {"long": True, "description": "Penn State", "team": {"name": "Penn State Nittany Lions", "abbreviation": "PSU"}},
+                {"long": False, "description": "Boise State", "team": {"name": "Boise State Broncos", "abbreviation": "BSU"}},
+            ]
+        },
+    )
+    matches = discover_kalshi_matches_for_polymarket_candidates(
+        [c_cfp],
+        markets_fetcher=lambda **kwargs: fetch_eligible_markets(**kwargs),
+    )
+    assert list(matches.keys()) == ["aec-cfb-bsu-psu-2027-01-01"]
+    assert matches["aec-cfb-bsu-psu-2027-01-01"].kalshi_ticker == "KXNCAAFGAME-27JAN01BSUPSU-PSU"
