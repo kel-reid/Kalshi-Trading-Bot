@@ -85,3 +85,89 @@ def test_non_ncaaf_markets_unaffected():
         "ticker": "KXNFLGAME-26DEC10MINNE-NE",
         "title": "Vikings vs. Patriots",
     }) is True
+
+
+def test_kalshi_events_abbreviated_dated_subtitles():
+    # Live Kalshi /events API populates subtitle with short ticker codes + date suffix
+    assert is_allowed_ncaaf_market({
+        "ticker": "KXNCAAFGAME-27JAN01TEXWAKE-TEX",
+        "title": "Texas wins",
+        "subtitle": "TEX vs WAKE (Jan 1)",
+    }) is True
+    assert is_allowed_ncaaf_market({
+        "ticker": "KXNCAAFGAME-27JAN01BYUUGA-UGA",
+        "title": "Georgia wins",
+        "subtitle": "BYU vs UGA (Jan 1)",
+    }) is True
+    assert is_allowed_ncaaf_market({
+        "ticker": "KXNCAAFGAME-27JAN02OKLAWIS-OKLA",
+        "title": "Oklahoma wins",
+        "subtitle": "OKLA vs WIS (Jan 2)",
+    }) is True
+    assert is_allowed_ncaaf_market({
+        "ticker": "KXNCAAFGAME-27JAN02ISULSU-ISU",
+        "title": "Iowa St. wins",
+        "subtitle": "ISU vs LSU (Jan 2)",
+    }) is True
+
+    # Non-Power-4 abbreviated dated subtitles MUST remain rejected
+    assert is_allowed_ncaaf_market({
+        "ticker": "KXNCAAFGAME-27JAN02MEMLT-MEM",
+        "title": "Memphis wins",
+        "subtitle": "MEM vs LT (Jan 2)",
+    }) is False
+    assert is_allowed_ncaaf_market({
+        "ticker": "KXNCAAFGAME-27JAN02OHIONDSU-OHIO",
+        "title": "Ohio wins",
+        "subtitle": "OHIO vs NDSU (Jan 2)",
+    }) is False
+
+
+def test_kalshi_anchor_matcher_filters_ncaaf_to_power4_and_cfp():
+    import datetime
+    from data.kalshi_anchor_feed import discover_kalshi_matches_for_polymarket_candidates
+    from utils.polymarket_us_discovery import PolymarketUSMarketCandidate
+
+    c_p4 = PolymarketUSMarketCandidate(
+        slug="aec-cfb-tx-wake-2027-01-01",
+        title="Texas vs Wake Forest",
+        league="ncaaf",
+        game_start_time=datetime.datetime(2027, 1, 2, 1, 0, tzinfo=datetime.timezone.utc),
+        raw={
+            "marketSides": [
+                {"long": True, "description": "Texas", "team": {"name": "Texas Longhorns", "abbreviation": "TEX"}},
+                {"long": False, "description": "Wake Forest", "team": {"name": "Wake Forest Demon Deacons", "abbreviation": "WAKE"}},
+            ]
+        },
+    )
+    c_g6 = PolymarketUSMarketCandidate(
+        slug="aec-cfb-mphs-loutch-2027-01-02",
+        title="Memphis vs Louisiana Tech",
+        league="ncaaf",
+        game_start_time=datetime.datetime(2027, 1, 2, 20, 30, tzinfo=datetime.timezone.utc),
+        raw={
+            "marketSides": [
+                {"long": True, "description": "Memphis", "team": {"name": "Memphis Tigers", "abbreviation": "MEM"}},
+                {"long": False, "description": "Louisiana Tech", "team": {"name": "Louisiana Tech Bulldogs", "abbreviation": "LT"}},
+            ]
+        },
+    )
+
+    def _fake_fetcher(*, limit=200, series_ticker=None):
+        assert series_ticker == "KXNCAAFGAME"
+        return [
+            {
+                "ticker": "KXNCAAFGAME-27JAN01TEXWAKE-TEX",
+                "title": "Texas wins",
+                "subtitle": "TEX vs WAKE (Jan 1)",
+            },
+            {
+                "ticker": "KXNCAAFGAME-27JAN02MEMLT-MEM",
+                "title": "Memphis wins",
+                "subtitle": "MEM vs LT (Jan 2)",
+            },
+        ]
+
+    matches = discover_kalshi_matches_for_polymarket_candidates([c_p4, c_g6], markets_fetcher=_fake_fetcher)
+    assert list(matches.keys()) == ["aec-cfb-tx-wake-2027-01-01"]
+    assert matches["aec-cfb-tx-wake-2027-01-01"].kalshi_ticker == "KXNCAAFGAME-27JAN01TEXWAKE-TEX"
