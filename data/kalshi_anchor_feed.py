@@ -281,6 +281,7 @@ class KalshiAnchorFeed:
         self._matches_by_slug: Dict[str, PolymarketUSMatch] = {}
         self._slugs_by_ticker: Dict[str, List[str]] = {}
         self._quotes_by_slug: Dict[str, KalshiAnchorQuote] = {}
+        self._quote_listeners_by_slug: Dict[str, List[Callable[[KalshiAnchorQuote], None]]] = {}
         self._last_msg_mono_by_ticker: Dict[str, float] = {}
         self._subscribed_tickers: set[str] = set()
         self._seq_by_sid: Dict[int, int] = {}
@@ -306,6 +307,32 @@ class KalshiAnchorFeed:
     def get_match(self, pm_slug: str) -> Optional[PolymarketUSMatch]:
         """Returns the attached `PolymarketUSMatch` for `pm_slug`, or None."""
         return self._matches_by_slug.get(pm_slug)
+
+    def add_quote_listener(
+        self,
+        pm_slug: str,
+        callback: Callable[[KalshiAnchorQuote], None],
+    ) -> None:
+        """Registers a synchronous callback fired immediately on live Kalshi WS quote updates for `pm_slug`."""
+        if not pm_slug or not callable(callback):
+            return
+        listeners = self._quote_listeners_by_slug.setdefault(pm_slug, [])
+        if callback not in listeners:
+            listeners.append(callback)
+
+    def remove_quote_listener(
+        self,
+        pm_slug: str,
+        callback: Callable[[KalshiAnchorQuote], None],
+    ) -> None:
+        """Unregisters a previously added quote listener for `pm_slug`."""
+        listeners = self._quote_listeners_by_slug.get(pm_slug)
+        if not listeners:
+            return
+        if callback in listeners:
+            listeners.remove(callback)
+        if not listeners:
+            self._quote_listeners_by_slug.pop(pm_slug, None)
 
     async def start(self) -> None:
         """Starts the background Kalshi WebSocket connection loop (idempotent)."""
@@ -391,7 +418,7 @@ class KalshiAnchorFeed:
         else:
             # Ticker already subscribed; build quote for the newly attached slug using the
             # ticker's recorded last Kalshi WS message timestamp (never fabricating freshness).
-            self._refresh_ticker_quotes(ticker, target_slugs=(match.pm_slug,))
+            self._refresh_ticker_quotes(ticker, target_slugs=(match.pm_slug,), notify_listeners=False)
 
     def _remove_ticker_from_sid_tracking(self, kalshi_ticker: str) -> None:
         empty_sids: List[int] = []
@@ -510,6 +537,7 @@ class KalshiAnchorFeed:
         *,
         updated_mono: Optional[float] = None,
         target_slugs: Optional[Sequence[str]] = None,
+        notify_listeners: bool = True,
     ) -> None:
         slugs = list(target_slugs) if target_slugs is not None else list(self._slugs_by_ticker.get(kalshi_ticker) or ())
         if not slugs:
@@ -536,6 +564,16 @@ class KalshiAnchorFeed:
             )
             if quote is not None:
                 self._quotes_by_slug[pm_slug] = quote
+                if notify_listeners:
+                    for listener in list(self._quote_listeners_by_slug.get(pm_slug, ())):
+                        try:
+                            listener(quote)
+                        except Exception as exc:
+                            logger.warning(
+                                "[KALSHI ANCHOR] Quote listener raised for %s: %s",
+                                pm_slug,
+                                exc,
+                            )
             else:
                 self._quotes_by_slug.pop(pm_slug, None)
 

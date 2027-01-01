@@ -226,6 +226,17 @@ async def run_polymarket_us_orchestrator() -> None:
         POLYMARKET_PRICE_VELOCITY_WINDOW_SECONDS,
         POLYMARKET_RISK_GAMMA,
         POLYMARKET_SECRET_KEY,
+        POLYMARKET_STATARB_CAP_OFFSET_CENTS,
+        POLYMARKET_STATARB_COOLDOWN_SECONDS,
+        POLYMARKET_STATARB_HOLD_SECONDS,
+        POLYMARKET_STATARB_MAX_KALSHI_SPREAD_CENTS,
+        POLYMARKET_STATARB_MAX_QUOTE_AGE_SECONDS,
+        POLYMARKET_STATARB_MIN_EDGE_CENTS,
+        POLYMARKET_STATARB_MIN_TOUCH_DEPTH,
+        POLYMARKET_STATARB_MISS_COOLDOWN_SECONDS,
+        POLYMARKET_STATARB_PRICE_HIGH_CENTS,
+        POLYMARKET_STATARB_PRICE_LOW_CENTS,
+        POLYMARKET_STRATEGY_MODE,
         POLYMARKET_TARGET_SLUG,
         POLYMARKET_US_GATEWAY_BASE_URL,
         POLYMARKET_US_TRADING_BASE_URL,
@@ -238,6 +249,10 @@ async def run_polymarket_us_orchestrator() -> None:
         PolymarketUSBotConfig,
         PolymarketUSKillSwitch,
         PolymarketUSMarketMaker,
+    )
+    from strategy.polymarket_us_statarb import (
+        PolymarketUSStatArb,
+        PolymarketUSStatArbConfig,
     )
     from utils.alerting import send_alert
     from utils.metrics import start_metrics_server
@@ -253,6 +268,7 @@ async def run_polymarket_us_orchestrator() -> None:
     )
     for _logger_name in (
         "PolymarketUSMarketMaker",
+        "PolymarketUSStatArb",
         "PolymarketUSWS",
         "PolymarketUSClient",
         "PolymarketUSDiscovery",
@@ -298,9 +314,11 @@ async def run_polymarket_us_orchestrator() -> None:
     global_killer = PolymarketUSKillSwitch(client, market_slug=None)
     session_pnl_tracker = PnLTracker()
 
+    is_statarb_mode = POLYMARKET_STRATEGY_MODE == "statarb"
     # Optional read-only Kalshi WS Fair-Value Anchor shared across all Polymarket US slots
+    # (REQUIRED in statarb mode; fail closed if Kalshi credentials are absent).
     kalshi_anchor_feed = None
-    if POLYMARKET_KALSHI_ANCHOR_ENABLED:
+    if is_statarb_mode or POLYMARKET_KALSHI_ANCHOR_ENABLED:
         from data.kalshi_anchor_feed import (
             KalshiAnchorFeed,
             discover_kalshi_matches_for_polymarket_candidates_async,
@@ -310,11 +328,23 @@ async def run_polymarket_us_orchestrator() -> None:
         if has_kalshi_ws_credentials():
             kalshi_anchor_feed = KalshiAnchorFeed()
             await kalshi_anchor_feed.start()
-            print(
-                f"Kalshi Fair-Value Anchor enabled for Polymarket US "
-                f"(weight={POLYMARKET_KALSHI_ANCHOR_WEIGHT:.2f}, shadow={POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE}, "
-                f"shield={POLYMARKET_KALSHI_SHIELD_ENABLED} widen={POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS}c "
-                f"pull={POLYMARKET_KALSHI_SHIELD_PULL_CENTS}c)"
+            if is_statarb_mode:
+                print(
+                    f"Kalshi Lead Feed enabled for Polymarket US StatArb "
+                    f"(min_edge={POLYMARKET_STATARB_MIN_EDGE_CENTS}c, hold={POLYMARKET_STATARB_HOLD_SECONDS}s, "
+                    f"max_k_spread={POLYMARKET_STATARB_MAX_KALSHI_SPREAD_CENTS}c, "
+                    f"band={POLYMARKET_STATARB_PRICE_LOW_CENTS:.0f}-{POLYMARKET_STATARB_PRICE_HIGH_CENTS:.0f}c)"
+                )
+            else:
+                print(
+                    f"Kalshi Fair-Value Anchor enabled for Polymarket US "
+                    f"(weight={POLYMARKET_KALSHI_ANCHOR_WEIGHT:.2f}, shadow={POLYMARKET_KALSHI_ANCHOR_SHADOW_MODE}, "
+                    f"shield={POLYMARKET_KALSHI_SHIELD_ENABLED} widen={POLYMARKET_KALSHI_SHIELD_WIDEN_CENTS}c "
+                    f"pull={POLYMARKET_KALSHI_SHIELD_PULL_CENTS}c)"
+                )
+        elif is_statarb_mode:
+            raise ValueError(
+                "POLYMARKET_STRATEGY_MODE=statarb requires Kalshi WS credentials (KALSHI_API_KEY and KALSHI_PRIVATE_KEY)."
             )
         else:
             print(
@@ -329,10 +359,17 @@ async def run_polymarket_us_orchestrator() -> None:
         )
 
     mode_label = "DRY-RUN" if POLYMARKET_DRY_RUN else "LIVE"
-    print(
-        f"Starting Polymarket US Market Maker ({mode_label}) | leagues={POLYMARKET_LEAGUES} "
-        f"| max_markets={POLYMARKET_MAX_CONCURRENT_MARKETS} | min_spread={POLYMARKET_MIN_SPREAD_CENTS}c"
-    )
+    if is_statarb_mode:
+        print(
+            f"Starting Polymarket US Kalshi-Lead StatArb ({mode_label}) | leagues={POLYMARKET_LEAGUES} "
+            f"| max_markets={POLYMARKET_MAX_CONCURRENT_MARKETS} | min_edge={POLYMARKET_STATARB_MIN_EDGE_CENTS}c "
+            f"| hold={POLYMARKET_STATARB_HOLD_SECONDS}s"
+        )
+    else:
+        print(
+            f"Starting Polymarket US Market Maker ({mode_label}) | leagues={POLYMARKET_LEAGUES} "
+            f"| max_markets={POLYMARKET_MAX_CONCURRENT_MARKETS} | min_spread={POLYMARKET_MIN_SPREAD_CENTS}c"
+        )
 
     retry_interval = 30
     try:
@@ -400,12 +437,17 @@ async def run_polymarket_us_orchestrator() -> None:
                     )
                 ]
             else:
+                discovery_limit = (
+                    max(POLYMARKET_MAX_CONCURRENT_MARKETS * 3, 12)
+                    if is_statarb_mode
+                    else POLYMARKET_MAX_CONCURRENT_MARKETS
+                )
                 try:
                     candidates = await asyncio.to_thread(
                         discover_polymarket_us_markets,
                         client,
                         leagues=POLYMARKET_LEAGUES,
-                        limit=POLYMARKET_MAX_CONCURRENT_MARKETS,
+                        limit=discovery_limit,
                         moneyline_only=True,
                     )
                 except Exception as exc:
@@ -475,6 +517,43 @@ async def run_polymarket_us_orchestrator() -> None:
                 }
                 if kalshi_anchor_feed is not None:
                     slot_kwargs["kalshi_anchor_feed"] = kalshi_anchor_feed
+                if is_statarb_mode:
+                    statarb_cfg = PolymarketUSStatArbConfig(
+                        market_slug=cand.slug,
+                        tick_size=cand.tick_size,
+                        gamma=POLYMARKET_RISK_GAMMA,
+                        min_spread_cents=slot_min_spread,
+                        order_size=Decimal(str(POLYMARKET_ORDER_SIZE)),
+                        order_dollars=Decimal(str(POLYMARKET_ORDER_DOLLARS)),
+                        max_position_contracts=Decimal(str(POLYMARKET_MAX_POSITION_CONTRACTS)),
+                        max_quote_position_ratio=POLYMARKET_MAX_QUOTE_POSITION_RATIO,
+                        danger_price_low_cents=POLYMARKET_DANGER_PRICE_LOW,
+                        danger_price_high_cents=POLYMARKET_DANGER_PRICE_HIGH,
+                        position_tighten_cents=slot_tighten,
+                        position_stop_loss_cents=slot_stop_loss,
+                        max_session_loss_cents=POLYMARKET_MAX_SESSION_LOSS_CENTS,
+                        expiration_buffer_minutes=POLYMARKET_EXPIRATION_BUFFER_MINUTES,
+                        ioc_flatten_slippage_cents=POLYMARKET_IOC_FLATTEN_SLIPPAGE_CENTS,
+                        statarb_min_edge_cents=POLYMARKET_STATARB_MIN_EDGE_CENTS,
+                        statarb_hold_seconds=POLYMARKET_STATARB_HOLD_SECONDS,
+                        statarb_cooldown_seconds=POLYMARKET_STATARB_COOLDOWN_SECONDS,
+                        statarb_miss_cooldown_seconds=POLYMARKET_STATARB_MISS_COOLDOWN_SECONDS,
+                        statarb_max_kalshi_spread_cents=POLYMARKET_STATARB_MAX_KALSHI_SPREAD_CENTS,
+                        statarb_max_quote_age_seconds=POLYMARKET_STATARB_MAX_QUOTE_AGE_SECONDS,
+                        statarb_price_low_cents=POLYMARKET_STATARB_PRICE_LOW_CENTS,
+                        statarb_price_high_cents=POLYMARKET_STATARB_PRICE_HIGH_CENTS,
+                        statarb_min_touch_depth=Decimal(str(POLYMARKET_STATARB_MIN_TOUCH_DEPTH)),
+                        statarb_cap_offset_cents=POLYMARKET_STATARB_CAP_OFFSET_CENTS,
+                        dry_run=POLYMARKET_DRY_RUN,
+                        end_time=cand.end_time,
+                    )
+                    bot = PolymarketUSStatArb(client, statarb_cfg, **slot_kwargs)
+                    summary = (
+                        f"{cand.slug} (statarb edge>={POLYMARKET_STATARB_MIN_EDGE_CENTS:.1f}c, "
+                        f"hold={POLYMARKET_STATARB_HOLD_SECONDS:.1f}s, stop={slot_stop_loss:.1f}c)"
+                    )
+                    return bot, summary
+
                 bot = PolymarketUSMarketMaker(
                     client,
                     cfg,
@@ -486,30 +565,62 @@ async def run_polymarket_us_orchestrator() -> None:
             if shutdown_event.is_set():
                 break
 
-            selected_cands = candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]
             initial_attached_slugs: list[str] = []
-            if kalshi_anchor_feed is not None and selected_cands:
-                try:
-                    kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(selected_cands)
-                except Exception as anchor_exc:
-                    print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
-                    kalshi_matches = {}
-                if shutdown_event.is_set():
-                    break
-                for match in kalshi_matches.values():
+            kalshi_matches: dict[str, object] = {}
+            if is_statarb_mode:
+                selected_cands: list[PolymarketUSMarketCandidate] = []
+                if kalshi_anchor_feed is not None and candidates:
+                    try:
+                        kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(candidates)
+                    except Exception as anchor_exc:
+                        print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
+                        kalshi_matches = {}
                     if shutdown_event.is_set():
                         break
+                    for cand in candidates:
+                        if len(selected_cands) >= POLYMARKET_MAX_CONCURRENT_MARKETS or shutdown_event.is_set():
+                            break
+                        match = kalshi_matches.get(cand.slug)
+                        if match is None:
+                            continue
+                        try:
+                            await kalshi_anchor_feed.attach_match(match)
+                            initial_attached_slugs.append(match.pm_slug)
+                            selected_cands.append(cand)
+                        except Exception as attach_exc:
+                            print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
+            else:
+                selected_cands = candidates[:POLYMARKET_MAX_CONCURRENT_MARKETS]
+                if kalshi_anchor_feed is not None and selected_cands:
                     try:
-                        await kalshi_anchor_feed.attach_match(match)
-                        initial_attached_slugs.append(match.pm_slug)
-                    except Exception as attach_exc:
-                        print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
+                        kalshi_matches = await discover_kalshi_matches_for_polymarket_candidates_async(selected_cands)
+                    except Exception as anchor_exc:
+                        print(f"Warning: Kalshi anchor match discovery failed: {anchor_exc}")
+                        kalshi_matches = {}
+                    if shutdown_event.is_set():
+                        break
+                    for match in kalshi_matches.values():
+                        if shutdown_event.is_set():
+                            break
+                        try:
+                            await kalshi_anchor_feed.attach_match(match)
+                            initial_attached_slugs.append(match.pm_slug)
+                        except Exception as attach_exc:
+                            print(f"Warning: Kalshi anchor attach failed for {match.pm_slug}: {attach_exc}")
 
             if shutdown_event.is_set():
                 if kalshi_anchor_feed is not None:
                     for slug in initial_attached_slugs:
                         await kalshi_anchor_feed.detach_slug(slug)
                 break
+
+            if is_statarb_mode and not selected_cands:
+                print(f"No Kalshi-matched Polymarket US markets available for StatArb; retrying in {retry_interval}s...")
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=retry_interval)
+                except asyncio.TimeoutError:
+                    pass
+                continue
 
             active_slots: dict[asyncio.Task, PolymarketUSMarketMaker] = {}
             slot_summaries: list[str] = []
@@ -623,12 +734,17 @@ async def run_polymarket_us_orchestrator() -> None:
                         if open_capacity > 0:
                             active_slugs = {b.market_slug for b in active_slots.values()}
                             excluded = active_slugs | retired_slugs
+                            rep_limit = (
+                                max(POLYMARKET_MAX_CONCURRENT_MARKETS * 3, 12) + len(excluded)
+                                if is_statarb_mode
+                                else POLYMARKET_MAX_CONCURRENT_MARKETS + len(excluded)
+                            )
                             try:
                                 replacements = await asyncio.to_thread(
                                     discover_polymarket_us_markets,
                                     client,
                                     leagues=POLYMARKET_LEAGUES,
-                                    limit=POLYMARKET_MAX_CONCURRENT_MARKETS + len(excluded),
+                                    limit=rep_limit,
                                     moneyline_only=True,
                                 )
                             except Exception as rep_exc:
@@ -638,31 +754,64 @@ async def run_polymarket_us_orchestrator() -> None:
                                 await _drain_and_cancel_active()
                                 session_halted = True
                                 break
-                            spawned_cands: list[PolymarketUSMarketCandidate] = []
+                            eligible_replacements: list[PolymarketUSMarketCandidate] = []
+                            seen_rep_slugs: set[str] = set()
                             for cand in replacements:
-                                if open_capacity <= 0:
-                                    break
-                                if cand.slug in excluded:
+                                if cand.slug in excluded or cand.slug in seen_rep_slugs:
                                     continue
-                                spawned_cands.append(cand)
-                                excluded.add(cand.slug)
-                                open_capacity -= 1
+                                seen_rep_slugs.add(cand.slug)
+                                eligible_replacements.append(cand)
+                            spawned_cands: list[PolymarketUSMarketCandidate] = []
                             rep_attached_slugs: list[str] = []
-                            if kalshi_anchor_feed is not None and spawned_cands:
-                                try:
-                                    rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(spawned_cands)
-                                except Exception as anchor_exc:
-                                    print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
-                                    rep_matches = {}
-                                if not shutdown_event.is_set():
-                                    for match in rep_matches.values():
-                                        if shutdown_event.is_set():
-                                            break
-                                        try:
-                                            await kalshi_anchor_feed.attach_match(match)
-                                            rep_attached_slugs.append(match.pm_slug)
-                                        except Exception as attach_exc:
-                                            print(f"Warning: Kalshi anchor replacement attach failed for {match.pm_slug}: {attach_exc}")
+                            if is_statarb_mode:
+                                if kalshi_anchor_feed is not None and eligible_replacements:
+                                    try:
+                                        rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(
+                                            eligible_replacements
+                                        )
+                                    except Exception as anchor_exc:
+                                        print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
+                                        rep_matches = {}
+                                    if not shutdown_event.is_set():
+                                        for cand in eligible_replacements:
+                                            if len(spawned_cands) >= open_capacity or shutdown_event.is_set():
+                                                break
+                                            match = rep_matches.get(cand.slug)
+                                            if match is None:
+                                                continue
+                                            try:
+                                                await kalshi_anchor_feed.attach_match(match)
+                                                rep_attached_slugs.append(match.pm_slug)
+                                                spawned_cands.append(cand)
+                                                excluded.add(cand.slug)
+                                            except Exception as attach_exc:
+                                                print(
+                                                    f"Warning: Kalshi anchor replacement attach failed for "
+                                                    f"{match.pm_slug}: {attach_exc}"
+                                                )
+                            else:
+                                spawned_cands = eligible_replacements[:open_capacity]
+                                excluded.update(c.slug for c in spawned_cands)
+                                if kalshi_anchor_feed is not None and spawned_cands:
+                                    try:
+                                        rep_matches = await discover_kalshi_matches_for_polymarket_candidates_async(
+                                            spawned_cands
+                                        )
+                                    except Exception as anchor_exc:
+                                        print(f"Warning: Kalshi anchor replacement match discovery failed: {anchor_exc}")
+                                        rep_matches = {}
+                                    if not shutdown_event.is_set():
+                                        for match in rep_matches.values():
+                                            if shutdown_event.is_set():
+                                                break
+                                            try:
+                                                await kalshi_anchor_feed.attach_match(match)
+                                                rep_attached_slugs.append(match.pm_slug)
+                                            except Exception as attach_exc:
+                                                print(
+                                                    f"Warning: Kalshi anchor replacement attach failed for "
+                                                    f"{match.pm_slug}: {attach_exc}"
+                                                )
                             if shutdown_event.is_set():
                                 if kalshi_anchor_feed is not None:
                                     for slug in rep_attached_slugs:
