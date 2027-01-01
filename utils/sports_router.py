@@ -117,22 +117,34 @@ NCAAF_CFP_KEYWORDS = (
     "peach bowl",
 )
 
-# Short Kalshi ticker team codes (used only if title matchup cannot be parsed).
+# Short Kalshi ticker team codes (used for abbreviated subtitles and ticker fallback).
 NCAAF_ALLOWED_TICKER_CODES = frozenset({
-    "ALA", "ARK", "AUB", "FLA", "UGA", "UK", "LSU", "MSST", "MIZZ", "OU", "MISS", "SCAR", "TENN", "TEX", "TAMU", "VAN",
-    "ILL", "IND", "IOWA", "MD", "MICH", "MSU", "MINN", "NEB", "NW", "OSU", "ORE", "PSU", "PUR", "RUT", "UCLA", "USC", "WASH", "WIS",
+    "ALA", "BAMA", "ARK", "AUB", "FLA", "UGA", "UK", "LSU", "MSST", "MIZZ", "MIZ", "OU", "OKLA", "MISS", "SCAR", "TENN", "TEX", "TAMU", "VAN", "VAND",
+    "ILL", "IND", "IOWA", "MD", "MICH", "MSU", "MINN", "NEB", "NW", "OSU", "OHST", "ORE", "OREG", "PSU", "PUR", "RUT", "UCLA", "USC", "WASH", "WIS", "WISC",
     "BC", "CAL", "CLEM", "DUKE", "FSU", "GT", "LOU", "MIA", "NCST", "UNC", "PITT", "SMU", "STAN", "SYR", "UVA", "VT", "WAKE",
-    "ARIZ", "ASU", "BAY", "BYU", "CIN", "COLO", "HOU", "ISU", "KU", "KSU", "OKST", "TCU", "TTU", "UCF", "UTAH", "WVU",
+    "ARIZ", "ASU", "BAY", "BYU", "CIN", "COLO", "HOU", "ISU", "IAST", "KU", "KANS", "KSU", "OKST", "TCU", "TTU", "UCF", "UTAH", "WVU",
     "ND", "ARMY", "NAVY",
 })
 
 
 def _normalize_ncaaf_team(raw: str) -> str:
     text = raw.strip().lower()
+    # Strip parenthetical calendar dates from Kalshi event subtitles like "BYU vs UGA (Jan 1)"
+    # while preserving disambiguators such as "Miami (FL)".
+    text = re.sub(
+        r"\(\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:,\s*\d{4})?\s*\)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"\b(winner|moneyline|football|game|spread|total|wins\s+by.*)\b", "", text)
     text = re.sub(r"[?!.,:;]+$", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+def _is_allowed_ncaaf_token(token: str) -> bool:
+    return token in NCAAF_ALLOWED_SCHOOLS or token.upper() in NCAAF_ALLOWED_TICKER_CODES
 
 
 def _split_ncaaf_matchup(text: str) -> Optional[Tuple[str, str]]:
@@ -170,7 +182,7 @@ def is_allowed_ncaaf_market(market: dict) -> bool:
         pair = _split_ncaaf_matchup(str(market.get(field) or ""))
         if pair is not None:
             left, right = pair
-            return left in NCAAF_ALLOWED_SCHOOLS and right in NCAAF_ALLOWED_SCHOOLS
+            return _is_allowed_ncaaf_token(left) and _is_allowed_ncaaf_token(right)
 
     # Fallback: parse exact ticker matchup suffix (e.g. KXNCAAFGAME-26DEC12NAVYARMY-ARMY)
     m = re.match(r"^KXNCAAF[A-Z]+-\d{2}[A-Z]{3}\d{2}([A-Z]+)-([A-Z]+)$", ticker)

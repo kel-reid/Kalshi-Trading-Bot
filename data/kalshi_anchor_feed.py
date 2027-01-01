@@ -29,6 +29,7 @@ from utils.polymarket_us_discovery import (
     PolymarketUSMarketCandidate,
     match_kalshi_to_polymarket_us,
 )
+from utils.sports_router import is_allowed_ncaaf_market
 
 logger = logging.getLogger("KalshiAnchorFeed")
 
@@ -197,6 +198,8 @@ def discover_kalshi_matches_for_polymarket_candidates(
         tickers: List[str] = []
         for m in raw_markets:
             if not isinstance(m, dict):
+                continue
+            if series == "KXNCAAFGAME" and not is_allowed_ncaaf_market(m):
                 continue
             t = str(m.get("ticker") or "").strip()
             if t and t not in seen:

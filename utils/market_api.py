@@ -101,6 +101,8 @@ def fetch_eligible_markets(
                     e_title = e.get("title", "")
                     e_sub = e.get("sub_title") or e.get("subtitle", "")
                     for m in e.get("markets", []):
+                        if not m.get("event_title") and e_title:
+                            m["event_title"] = e_title
                         if not m.get("title") and e_title:
                             m["title"] = e_title
                         if not m.get("subtitle") and e_sub:
